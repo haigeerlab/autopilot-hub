@@ -5,7 +5,7 @@
 - [x] Task 1：发布范围、模块归属与需求分组
   - 验证：R1
   - 文件：`pipeline/release_gate.py`、`tests/test_release_gate.py`
-- [ ] Task 2：路线判定、版本号与确认解析
+- [x] Task 2：路线判定、版本号与确认解析
   - 验证：R2、R3、R4
   - 文件：`pipeline/release_gate.py`、`tests/test_release_gate.py`
 - [ ] Task 3：上限的授权放宽与最终档位
