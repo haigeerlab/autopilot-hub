@@ -2,7 +2,7 @@
 
 测试命令：`scripts/validate.sh --quick`（日常）；`scripts/validate.sh && PYTHON=/usr/bin/python3 scripts/validate.sh`（推送前）
 
-- [ ] Task 1：发布范围、模块归属与需求分组
+- [x] Task 1：发布范围、模块归属与需求分组
   - 验证：R1
   - 文件：`pipeline/release_gate.py`、`tests/test_release_gate.py`
 - [ ] Task 2：路线判定、版本号与确认解析
