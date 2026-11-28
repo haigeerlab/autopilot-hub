@@ -8,10 +8,10 @@
 - [x] Task 2：路线判定、版本号与确认解析
   - 验证：R2、R3、R4
   - 文件：`pipeline/release_gate.py`、`tests/test_release_gate.py`
-- [ ] Task 3：上限的授权放宽与最终档位
+- [x] Task 3：上限的授权放宽与最终档位
   - 验证：R5
   - 文件：`pipeline/limits.py`、`pipeline/engine.py`、`tests/test_limits.py`、`tests/test_engine.py`
-- [ ] Checkpoint 1（report）：R1～R5 通过
+- [x] Checkpoint 1（report）：R1～R5 通过（2026-11-28：test_release_gate 53 项、AuthorizedCapTest＋FinalLevelTest 18 项，limits／engine／release_gate／templates 合计 147 项，validate.sh --quick 通过）
 - [ ] Task 4：引擎新入口、资格、新模板与清单
   - 验证：R9（TargetOrderTest）、R16
   - 文件：`pipeline/engine.py`、`pipeline/templates/plugin-auto.yml`、`orchestrator/cli.py`、`tests/test_engine.py`、`tests/test_pipeline.py`

@@ -6,7 +6,9 @@ import hashlib
 import io as text_io
 import json
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -14,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from admission import decide
 from orchestrator.flow import block, rest_comment
-from pipeline import engine, model
+from pipeline import engine, limits, model
 
 REPO = "haigeerlab/autopilot-sandbox"
 COMMIT = "a" * 40
@@ -203,6 +205,103 @@ class DecisionTest(unittest.TestCase):
                 self.assertEqual(state, "execute" if enough else "waiting")
                 if not enough:
                     self.assertEqual(reason, f"当前发布档位 {current} 低于这一步需要的 {needed}，要你确认后才做")
+
+
+class FinalLevelTest(unittest.TestCase):
+    own = "haigeerlab/spec-guard-plugin"
+    kb = "haigeerlab/kb-plugin"
+    pipeline = {"class": "plugin", "steps": []}
+    fallback_reason = "上限文件缺失、读不懂或不是 v2，发布最高到 prepare"
+
+    def setUp(self):
+        v1 = {"schema": "autopilot.release-limits/v1", "pipeline_own": [self.own],
+              "repo_caps": {self.kb: "auto-confirm"}, "sandbox_repos": []}
+        v2 = dict(v1, schema="autopilot.release-limits/v2", release_repos=[self.own, self.kb])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "release-limits.json"
+            missing = limits.load_limits(path)
+            path.write_text(json.dumps(dict(v2, authorized_cap="auto")), encoding="utf-8")
+            invalid = limits.load_limits(path)
+        self.assertIsNone(missing)
+        self.assertIsNone(invalid)
+        self.policies = {"v1": v1, "v2 with cap": dict(v2, authorized_cap="auto-confirm"),
+                         "v2 without cap": v2, "missing": missing, "invalid": invalid}
+
+    def assert_route_levels(self, route, phase, confirmed, *, own_with_cap, own_without_cap, kb,
+                            fallback="prepare", raw="auto"):
+        expected = {"v2 with cap": (own_with_cap, kb), "v2 without cap": (own_without_cap, kb),
+                    "v1": (fallback, fallback), "missing": (fallback, fallback), "invalid": (fallback, fallback)}
+        for name, policy in self.policies.items():
+            for repo, expected_level in zip((self.own, self.kb), expected[name]):
+                with self.subTest(policy=name, repo=repo, route=route, phase=phase, confirmed=confirmed, raw=raw):
+                    level, reasons = engine.final_level(route, phase, confirmed, raw, self.pipeline, policy,
+                                                        repo=repo)
+                    self.assertEqual(level, expected_level)
+                    if name.startswith("v2"):
+                        self.assertNotIn(self.fallback_reason, reasons)
+                    else:
+                        self.assertIn(self.fallback_reason, reasons)
+
+    def test_auto_route(self):
+        self.assert_route_levels("auto", "before", False, own_with_cap="auto-confirm", own_without_cap="prepare",
+                                 kb="auto-confirm")
+
+    def test_confirm_route_before_confirmation(self):
+        self.assert_route_levels("confirm", "before", False, own_with_cap="prepare", own_without_cap="prepare",
+                                 kb="prepare")
+
+    def test_confirm_route_after_confirmation(self):
+        self.assert_route_levels("confirm", "before", True, own_with_cap="auto-confirm", own_without_cap="prepare",
+                                 kb="auto-confirm")
+
+    def test_human_route_before_handoff(self):
+        for confirmed in (False, True):
+            self.assert_route_levels("human", "before", confirmed, own_with_cap="human", own_without_cap="human",
+                                     kb="human", fallback="human")
+
+    def test_human_route_after_handoff_before_confirmation(self):
+        self.assert_route_levels("human", "handoff", False, own_with_cap="prepare", own_without_cap="prepare",
+                                 kb="prepare")
+
+    def test_human_route_after_handoff_and_confirmation(self):
+        self.assert_route_levels("human", "handoff", True, own_with_cap="auto-confirm", own_without_cap="prepare",
+                                 kb="auto-confirm")
+
+    def test_explicit_human_level_still_caps_unconfirmed_routes(self):
+        for route, phase in (("confirm", "before"), ("human", "handoff")):
+            self.assert_route_levels(route, phase, False, own_with_cap="human", own_without_cap="human",
+                                     kb="human", fallback="human", raw="human")
+
+    def test_authorized_route_still_respects_explicit_human_repo_cap(self):
+        policy = dict(self.policies["v2 with cap"], repo_caps={self.own: "human", self.kb: "human"})
+        for repo in (self.own, self.kb):
+            with self.subTest(repo=repo):
+                level, reasons = engine.final_level("auto", "before", False, "auto", self.pipeline, policy, repo=repo)
+                self.assertEqual(level, "human")
+                self.assertTrue(any("仓库上限为 human" in reason for reason in reasons))
+
+    def test_authorized_route_requests_auto_confirm_even_for_auto_capable_pipeline(self):
+        pipeline = {"class": "site", "rollback": True, "steps": [step("rollback")]}
+        self.assertEqual(engine.final_level("auto", "before", False, "auto", pipeline, self.policies["v2 with cap"],
+                                            repo="haigeerlab/other"),
+                         ("auto-confirm", []))
+
+    def test_checklist_marks_waiting_steps_and_explains_insufficient_level(self):
+        level, reasons = engine.final_level("auto", "before", False, "auto", self.pipeline, None, repo=self.kb)
+        steps = [step("prepare", auto_when="release: prepare"), step(),
+                 step("ask", run="ask: 等用户", by="human"), step("human", by="human"),
+                 step("external", by="external"), step("missing-condition", auto_when=None)]
+        before = copy.deepcopy(steps)
+        prepared, publish, *manual = engine.checklist_steps(steps, level, reasons)
+
+        self.assertEqual(prepared, dict(steps[0], needsUser=False, reason=None))
+        self.assertIs(publish["needsUser"], True)
+        self.assertIn("当前发布档位 prepare 低于这一步需要的 auto-confirm", publish["reason"])
+        self.assertIn(self.fallback_reason, publish["reason"])
+        for original, annotated in zip(steps[2:], manual):
+            with self.subTest(step=original["id"]):
+                self.assertEqual(annotated, dict(original, needsUser=True, reason=engine.decision(original, level)[1]))
+        self.assertEqual(steps, before)
 
 
 class ExecutionTest(unittest.TestCase):

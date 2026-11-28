@@ -8,7 +8,7 @@ from urllib.parse import quote
 from admission.decide import trusted
 from checkup import yamlsub
 from orchestrator.flow import SG_CAPABILITY_MAP, Stop, base_file, block, read_sg_config, rest_comment
-from pipeline.limits import effective_level, load_limits
+from pipeline.limits import V2_SCHEMA, effective_level, load_limits
 from pipeline.model import LEVELS
 
 START = "autopilot-release"
@@ -46,6 +46,26 @@ def read_release_level(io, repo, base_ref, notes):
     return "human"
 
 
+def final_level(route, phase, confirmed, raw, pipeline, limits, *, repo):
+    """Return the new release level and its reasons using a validated limits policy.
+
+    For a human route, phase is "handoff" once the remote tag has been handed over.
+    """
+    if route in ("auto", "confirm") or (route == "human" and phase == "handoff"):
+        if route == "auto" or confirmed is True:
+            level, reason = effective_level(repo, "auto-confirm", pipeline, limits, authorized=True)
+        else:
+            level, reason = effective_level(repo, raw, pipeline, limits)
+            level = min(level, "prepare", key=LEVELS.index)
+    else:
+        level, reason = "human", None
+    reasons = [reason] if reason and limits is not None else []
+    if limits is None or limits.get("schema") != V2_SCHEMA:
+        level = min(level, "prepare", key=LEVELS.index)
+        reasons.append("上限文件缺失、读不懂或不是 v2，发布最高到 prepare")
+    return level, reasons
+
+
 def decision(step, level):
     """Return execute/waiting and the human-facing reason for one validated step."""
     command = step["run"]
@@ -62,6 +82,19 @@ def decision(step, level):
     if LEVELS.index(level) >= LEVELS.index(needed):
         return "execute", None
     return "waiting", "当前发布档位 %s 低于这一步需要的 %s，要你确认后才做" % (level, needed)
+
+
+def checklist_steps(steps, level, level_reasons=()):
+    """Copy resolved steps with their waiting status and reason for the checklist."""
+    annotated = []
+    level_reason = "；".join(level_reasons)
+    for step in steps:
+        status, reason = decision(step, level)
+        needs_user = status == "waiting"
+        if needs_user and level_reason and decision(step, LEVELS[-1])[0] == "execute":
+            reason = f"{reason}。{level_reason}"
+        annotated.append(dict(step, needsUser=needs_user, reason=reason))
+    return annotated
 
 
 def payload(body, name):
