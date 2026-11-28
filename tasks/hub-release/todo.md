@@ -12,7 +12,7 @@
   - 验证：R5
   - 文件：`pipeline/limits.py`、`pipeline/engine.py`、`tests/test_limits.py`、`tests/test_engine.py`
 - [x] Checkpoint 1（report）：R1～R5 通过（2026-11-28：test_release_gate 53 项、AuthorizedCapTest＋FinalLevelTest 18 项，limits／engine／release_gate／templates 合计 147 项，validate.sh --quick 通过）
-- [ ] Task 4：引擎新入口、资格、新模板与清单
+- [x] Task 4：引擎新入口、资格、新模板与清单
   - 验证：R9（TargetOrderTest）、R16
   - 文件：`pipeline/engine.py`、`pipeline/templates/plugin-auto.yml`、`orchestrator/cli.py`、`tests/test_engine.py`、`tests/test_pipeline.py`
 - [ ] Task 5：建 tag、推 tag、等 Release 守卫步骤
