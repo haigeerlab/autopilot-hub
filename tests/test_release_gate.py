@@ -185,8 +185,10 @@ class ScopeAndGroupTest(unittest.TestCase):
         scope = self.scope({TARGET: [pr]}, {1: [evidence(pr, "standalone")]})
         result = self.group([module("standalone", design=None, status="in_progress"), module("unrelated")],
                             scope, {})
-        self.assertIsNone(result["route"])
+        self.assertEqual((result["status"], result["route"]), ("stop", None))
         self.assertEqual(result["other_unfinished"], [])
+        self.assertEqual(result["reason"], "需求未做完，这次不发")
+        self.assertIn("模块在能力图上的状态不是 done", result["modules"]["standalone"]["reasons"])
 
     def test_incomplete_group_stops_even_if_another_module_would_require_confirmation(self):
         grouped = pull(1, TARGET)
@@ -443,6 +445,11 @@ class RouteTest(unittest.TestCase):
 
 
 class VersionTest(unittest.TestCase):
+    def test_hyphenated_breaking_change_footer_bumps_major_version(self):
+        pr = pull(1, TARGET, title="fix: 更改接口", body="说明\n\nBREAKING-CHANGE: 旧参数已删除")
+        result = gate.next_version("v1.2.3", [pr])
+        self.assertEqual((result["version"], result["major_bump"], result["route"]), ("2.0.0", True, None))
+
     def test_title_bang_body_breaking_change_feat_and_fix(self):
         for title, body, expected, major in (
             ("fix(core)!: 更改接口", "", "2.0.0", True),

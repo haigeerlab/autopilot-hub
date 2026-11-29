@@ -1,5 +1,6 @@
 """Release engine with hub-owned caps; remote and execution I/O use the caller."""
 import contextlib
+from datetime import timedelta
 import hashlib
 import json
 import re
@@ -292,17 +293,25 @@ def _push_tag(io, repo, version, target, clone, oid):
 
 
 def _latest_release_run(rows, version, target, pushed_at):
+    earliest = pushed_at - timedelta(seconds=120) if pushed_at is not None else None
     matched = []
+    invalid_created_at = False
     for run in rows:
         if (run.get("head_branch"), run.get("head_sha")) != (f"v{version}", target):
             continue
-        if pushed_at is not None and timestamp(run.get("created_at")) < pushed_at:
+        try:
+            created_at = timestamp(run.get("created_at"))
+        except ApiError:
+            invalid_created_at = True
+            continue
+        if earliest is not None and created_at < earliest:
             continue
         fields = (run.get("id"), run.get("run_number"), run.get("run_attempt"))
         if any(type(value) is not int or value < 1 for value in fields) or not run.get("status"):
             raise Stop("await-release", "GitHub 返回的 release-tag.yml 运行数据不完整")
         matched.append(run)
-    return max(matched, key=lambda run: (run["run_number"], run["run_attempt"]), default=None)
+    latest = max(matched, key=lambda run: (run["run_number"], run["run_attempt"]), default=None)
+    return latest, invalid_created_at
 
 
 def await_release(io, repo, version, target, *, creator=None, handoff=False):
@@ -310,11 +319,13 @@ def await_release(io, repo, version, target, *, creator=None, handoff=False):
     step = "await-release"
     deadline = io.monotonic() + RELEASE_AWAIT_TIMEOUT
     waiting = "release-tag.yml 运行未出现"
+    skipped_invalid_created_at = False
 
     def remaining():
         seconds = deadline - io.monotonic()
         if seconds <= 0:
-            raise Stop(step, f"等 Release 就绪超过 30 分钟：{waiting}")
+            details = "；已忽略 created_at 缺失或无法解析的运行" if skipped_invalid_created_at else ""
+            raise Stop(step, f"等 Release 就绪超过 30 分钟：{waiting}{details}")
         return seconds
 
     with io.release_await_io(repo) as reader:
@@ -332,7 +343,8 @@ def await_release(io, repo, version, target, *, creator=None, handoff=False):
                     raise Stop(step, f"找不到本地流程创建的 Release v{version}")
                 break
             rows = reader.release_workflow_runs(repo, timeout=remaining())
-            run = _latest_release_run(rows, version, target, pushed_at)
+            run, invalid_created_at = _latest_release_run(rows, version, target, pushed_at)
+            skipped_invalid_created_at |= invalid_created_at
             if run is None:
                 waiting = "release-tag.yml 运行未出现"
             else:
@@ -382,11 +394,14 @@ def _comment(io, repo, issue, record):
     io.api(f"repos/{repo}/issues/{issue}/comments", "POST", {"body": text + "\n\n" + block(STEP, record)})
 
 
-def _run_steps(io, repo, issue, steps, records, decide_step, execute_step, *, confirmed_step=None, confirm=None):
+def _run_steps(io, repo, issue, steps, records, decide_step, execute_step, *, confirmed_step=None, confirm=None,
+               before_step=None):
     for step in steps:
         identifier = step["id"]
         if records.get(identifier, {}).get("status") == "done":
             continue
+        if before_step is not None:
+            before_step()
         action, reason = decide_step(step)
         if identifier == confirmed_step:
             action, reason = "execute", None
@@ -447,7 +462,8 @@ def _outcome(repo, notes, code, result, reason, *, issue, url, level, level_raw,
                  "level_cap_reason": level_cap_reason, "resume_command": resume_command}, **extra)
 
 
-def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=None, dry_run=False):
+def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=None, dry_run=False,
+        refresh_release_token=None):
     """Run or resume a release, returning a printable result with its CLI exit code."""
     notes, issue, url, level = [], resume, None, None
     level_raw, level_cap_reason = None, None
@@ -479,7 +495,8 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
                 raise Stop("repo", "发版新入口只适用于试点仓库")
             return _run_target(io, canonical, info, bot, limits, start=start, issue=resume,
                                target=target.lower() if target is not None else None,
-                               tag=tag, cli_version=version, confirm=confirm, dry_run=dry_run, notes=notes)
+                               tag=tag, cli_version=version, confirm=confirm, dry_run=dry_run, notes=notes,
+                               refresh_release_token=refresh_release_token)
         if start:
             issue = resume
             url = f"https://github.com/{repo}/issues/{issue}"
@@ -673,7 +690,7 @@ def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, 
         is_ancestor=work.release_is_ancestor, read_comments=pr_comments, bot=bot)
     if groups["status"] == "stop":
         blocked = [f"{member}（{'；'.join(groups['modules'][member]['reasons'])}）"
-                   for group in groups["groups"].values() for member in group["blocked_members"]]
+                   for member in groups["blocked_modules"]]
         raise Stop("scope", f"{groups['reason']}：{'、'.join(blocked)}")
 
     previous_tag = previous["tag"]
@@ -898,7 +915,8 @@ def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmat
         raise Stop("push-tag", "推前复核发现发版确认失效：" + result["reason"])
 
 
-def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_version, confirm, dry_run, notes):
+def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_version, confirm, dry_run, notes,
+                refresh_release_token):
     version, route, previous = None, None, None
     level, level_raw, cap_reason = None, None, None
     url = f"https://github.com/{repo}/issues/{issue}" if issue else None
@@ -1061,7 +1079,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                         raise Stop(identifier, str(error)) from error
 
                 record = _run_steps(io, repo, issue, steps, records, decide_step, execute,
-                                    confirmed_step=confirmed_step, confirm=confirm)
+                                    confirmed_step=confirmed_step, confirm=confirm, before_step=refresh_release_token)
             if record is not None:
                 return outcome(1, record["status"], record["reason"], allow_confirm=record["id"] in manual_steps)
             # Task 6: persist finishing and make completion effects individually recoverable.

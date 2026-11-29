@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -965,11 +966,12 @@ class LocalReleaseIOTest(unittest.TestCase):
                 io.release_comment_edited_at({"node_id": "IC_123"})
 
     def test_release_repository_steps_receive_fixed_target_and_version(self):
-        import subprocess
         from orchestrator import cli
         work = cli.Work.__new__(cli.Work)
         work.root = "/fake/clone"
-        with mock.patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+        with mock.patch.object(cli.subprocess, "Popen") as run, \
+                mock.patch.object(cli, "_stop_delegate_group", return_value=True):
+            run.return_value.wait.return_value = 0
             work.run_release("prepare", "1.2.3", PILOT, 9, target=COMMIT)
         env = run.call_args.kwargs["env"]
         self.assertEqual((env["AUTOPILOT_VERSION"], env["AUTOPILOT_RELEASE_VERSION"],
@@ -1367,6 +1369,13 @@ class TargetOrderTest(unittest.TestCase):
         self.assertEqual(self.io.writes(), [])
         self.assertEqual(self.io.ran, [])
 
+    def test_unfinished_standalone_module_is_named_in_stop_reason(self):
+        self.io.modules[0].update(overallDesign=None, status="in_progress")
+        result = self.start()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("需求未做完，这次不发：one（模块在能力图上的状态不是 done）", result["reason"])
+        self.assertEqual(self.io.writes(), [])
+
     def test_release_tag_does_not_count_itself_as_previous(self):
         self.io.tags.append(("v8.0.0", COMMIT))
         result = self.start(target=None, tag="v8.0.0")
@@ -1566,6 +1575,45 @@ class TargetOrderTest(unittest.TestCase):
         self.assertEqual([r[0] for r in self.io.ran], [s["run"] for s in self.io.pipeline["steps"][:4]])
         self.assertEqual(self.io.isolated_commands, [(self.io.pipeline["steps"][4]["run"], VERSION, PILOT, 9, COMMIT)])
 
+    def test_cli_renews_token_before_step_after_fifty_minutes(self):
+        from orchestrator import cli
+
+        issued, revoked, used = [], [], {}
+        commands = {s["run"]: s["id"] for s in self.io.pipeline["steps"]}
+        run_release = TargetWork.run_release
+
+        def mint(repo, permissions):
+            self.assertEqual((repo, permissions), (PILOT, {"contents": "read", "issues": "write"}))
+            token = f"installation-{len(issued) + 1}"
+            issued.append(token)
+            return token
+
+        def local_io(token, delegate):
+            self.io.token = token
+            return self.io
+
+        def run_step(work, command, *args, **kwargs):
+            identifier = commands[command]
+            used[identifier] = (self.io.elapsed, self.io.token, tuple(revoked))
+            if identifier in ("full-test", "prepare"):
+                self.io.elapsed += 26 * 60
+            return run_release(work, command, *args, **kwargs)
+
+        with mock.patch.object(cli.tokens, "mint", side_effect=mint), \
+                mock.patch.object(cli.tokens, "revoke", side_effect=revoked.append), \
+                mock.patch.object(cli, "LocalIO", side_effect=local_io), \
+                mock.patch.object(TargetWork, "run_release", new=run_step), \
+                contextlib.redirect_stdout(text_io.StringIO()), contextlib.redirect_stderr(text_io.StringIO()):
+            code = cli.main(["release", "--repo", PILOT, "--target", COMMIT])
+        self.assertEqual(code, 1)  # The fake publish command does not create a tag.
+        elapsed, current, revoked_before_approve = used["approve"]
+        previous = used["prepare"][1]
+        self.assertEqual(elapsed, 52 * 60)
+        self.assertNotEqual(current, previous)
+        self.assertIn(previous, revoked_before_approve)
+        self.assertNotIn(current, revoked_before_approve)
+        self.assertCountEqual(revoked, issued)
+
     def test_internal_push_and_await_guards_never_execute_pipeline_shell_commands(self):
         self.io.valid_tag = True
         self.io.release_runs = [self.io.workflow_run(head_branch=f"v{VERSION}", created_at=NOW, conclusion="failure")]
@@ -1705,6 +1753,31 @@ class TagLocalTest(unittest.TestCase):
             self.assertEqual(clone.git("cat-file", "-t", oid).strip(), "tag")
             self.assertEqual(clone.git("rev-parse", f"{oid}^{{commit}}").strip(), target)
         self.assertIsNone(self.git.io.release_remote_tag(PILOT, VERSION))
+
+    def test_publish_cleans_up_background_process_on_exit_and_timeout(self):
+        from orchestrator import cli
+
+        for background_output, command, exit_code in ((">/dev/null 2>&1", self.VALID, 0),
+                                                       ("", self.VALID, 0),
+                                                       ("", "printf 'partial\\n'; wait", 124)):
+            with self.subTest(background_output=background_output, exit_code=exit_code):
+                background = f"/bin/sleep 60 {background_output} & echo $! > background.pid; "
+                target = self.git.publish_source(background + command)
+                with self.git.io.release_tag_checkout(PILOT, target) as clone, \
+                        mock.patch.object(cli, "RELEASE_TIMEOUT", 2):
+                    pid_file = Path(clone.root) / "background.pid"
+                    try:
+                        record, _ = self.build(clone, target)
+                        self.assertEqual(record["exit"], exit_code)
+                        if exit_code == 124:
+                            self.assertIn("partial", record["evidence"]["stdout"]["tail"])
+                            self.assertIn("命令超过 30 分钟，已停止", record["evidence"]["stdout"]["tail"])
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(pid_file.read_text()), 0)
+                    finally:
+                        if pid_file.exists():
+                            with contextlib.suppress(ProcessLookupError):
+                                os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
     def test_rejects_extra_moved_deleted_lightweight_and_wrong_target_tags(self):
         from orchestrator.flow import Stop
@@ -1996,6 +2069,23 @@ class AwaitReleaseTest(unittest.TestCase):
             "target": COMMIT, "tagObject": TAG_OBJECT, "pushedAt": NOW, "done": False,
         })
 
+    def test_hub_push_accepts_run_with_thirty_seconds_clock_skew(self):
+        self.intent()
+        self.io.release_runs = [release_run(created_at="2026-11-22T00:59:30Z")]
+        self.assertTrue(self.await_release()["ready"])
+        self.assertEqual(self.io.sleeps, [])
+
+    def test_runs_without_parseable_creation_time_are_skipped_until_timeout(self):
+        from orchestrator.flow import Stop
+
+        self.intent()
+        self.io.release_runs = [TargetIO.workflow_run(head_branch=f"v{VERSION}"),
+                                release_run(id=12, created_at="unreadable")]
+        with self.assertRaisesRegex(Stop, "30 分钟.*运行未出现.*created_at"):
+            self.await_release()
+        self.assertEqual(self.io.elapsed, 1800)
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+
     def test_uses_latest_matching_run_and_attempt_and_records_readiness(self):
         self.intent()
         self.io.release_runs += [
@@ -2004,7 +2094,7 @@ class AwaitReleaseTest(unittest.TestCase):
             release_run(id=13, run_number=4, run_attempt=2),
             release_run(id=14, run_number=5, head_branch="main", conclusion="failure"),
             release_run(id=15, run_number=6, head_sha=self.io.previous, conclusion="failure"),
-            release_run(id=16, run_number=7, created_at="2026-11-22T00:59:59Z", conclusion="failure"),
+            release_run(id=16, run_number=7, created_at="2026-11-22T00:57:59Z", conclusion="failure"),
         ]
         result = self.await_release()
         self.assertEqual(result, self.io.released_get(PILOT, VERSION))

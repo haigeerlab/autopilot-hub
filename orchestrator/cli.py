@@ -213,15 +213,34 @@ def _release_command_env(environment, version, repo, issue, target):
 
 def _release_command(root, command, environment, version, repo, issue, target):
     env = _release_command_env(environment, version, repo, issue, target)
+    args = ["/bin/sh", "-c", command]
+    timeout_message = "\n命令超过 30 分钟，已停止"
     try:
-        result = subprocess.run(["/bin/sh", "-c", command], cwd=root, env=env,
+        if target is not None:
+            # A background child inheriting stdout must not delay cleanup after the shell exits.
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as capture:
+                process = subprocess.Popen(args, cwd=root, env=env, stdout=capture, stderr=subprocess.STDOUT,
+                                           stdin=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    exit_code = process.wait(timeout=RELEASE_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    exit_code = None
+                finally:
+                    if not _stop_delegate_group(process):
+                        raise flow.Stop("release", "无法确认发布命令的进程组已退出")
+                capture.seek(0)
+                output = capture.read()
+                if exit_code is None:
+                    return {"exit": 124, "output": output + timeout_message}
+                return {"exit": exit_code, "output": output}
+        result = subprocess.run(args, cwd=root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 errors="replace", stdin=subprocess.DEVNULL, timeout=RELEASE_TIMEOUT)
     except subprocess.TimeoutExpired as error:
         output = error.output or ""
         if isinstance(output, bytes):
             output = output.decode("utf-8", errors="replace")
-        return {"exit": 124, "output": output + "\n命令超过 30 分钟，已停止"}
+        return {"exit": 124, "output": output + timeout_message}
     except OSError as error:
         raise flow.Stop("release", "发布命令无法启动：%s" % error) from error
     return {"exit": result.returncode, "output": result.stdout}
@@ -1576,8 +1595,24 @@ def release(args):
         print("autopilot: 换不出机器人令牌：%s" % error, file=sys.stderr)
         return 2
     try:
-        result = engine.run(LocalIO(token, None), args.repo, args.version, target=args.target, tag=args.tag,
-                            resume=args.resume, confirm=args.confirm, dry_run=args.dry_run)
+        io = LocalIO(token, None)
+
+        def refresh_release_token():
+            nonlocal token
+            previous = token
+            try:
+                token = tokens.mint(args.repo, permissions)
+            except (tokens.TokenError, OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+                raise flow.Stop("release", "无法续签发布机器人令牌") from error
+            io.token = token
+            try:
+                tokens.revoke(previous)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise flow.Stop("release", "无法撤销旧的发布机器人令牌") from error
+
+        result = engine.run(io, args.repo, args.version, target=args.target, tag=args.tag,
+                            resume=args.resume, confirm=args.confirm, dry_run=args.dry_run,
+                            refresh_release_token=refresh_release_token)
     except (ApiError, OSError, ValueError) as error:
         print("autopilot: 发布环境或流程校验失败：%s" % error, file=sys.stderr)
         return 2

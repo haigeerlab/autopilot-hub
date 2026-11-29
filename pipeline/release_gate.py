@@ -222,17 +222,23 @@ def group_requirements(modules, scope, read_files, *, target, history_prs, is_an
             if module["reasons"]:
                 group["blocked_members"].append(module_id)
 
-    blocked = any(group["blocked_members"] for group in groups.values())
+    blocked_modules = [member for group in groups.values() for member in group["blocked_members"]]
+    for module_id in sorted(ungrouped - missing):
+        module = facts[module_id]
+        if module["status"] != "done":
+            module["reasons"].append("模块在能力图上的状态不是 done")
+            blocked_modules.append(module_id)
     reason = None
-    if blocked:
+    if blocked_modules:
         reason = "需求未做完，这次不发"
     elif other:
         reason = "没有总体方案的发布模块需要确认其余未完成模块是否属于本次需求"
     elif missing:
         reason = "发布范围内有模块未出现在目标提交的能力图上"
-    return {"status": "stop" if blocked else "continue", "reason": reason,
-            "route": "confirm" if not blocked and (other or missing) else None,
-            "modules": facts, "groups": groups, "other_unfinished": list(other.values()), "prs": prs}
+    return {"status": "stop" if blocked_modules else "continue", "reason": reason,
+            "route": "confirm" if not blocked_modules and (other or missing) else None,
+            "modules": facts, "groups": groups, "blocked_modules": blocked_modules,
+            "other_unfinished": list(other.values()), "prs": prs}
 
 
 _PYTHON = re.compile(r"python(?:[0-9]+(?:\.[0-9]+)?)?")
@@ -410,7 +416,7 @@ def next_version(last_version, prs, cli_version=None):
             result["reasons"].append(f"PR #{pr['number']} 标题不合 F1，按修订号计：{title!r}")
             continue
         header = match.group().rsplit(": ", 1)[0]
-        if header.endswith("!") or "BREAKING CHANGE:" in (pr.get("body") or ""):
+        if header.endswith("!") or re.search(r"BREAKING[ -]CHANGE:", pr.get("body") or ""):
             bump = 2
         elif header.split("(", 1)[0] == "feat":
             bump = max(bump, 1)
