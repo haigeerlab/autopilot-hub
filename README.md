@@ -20,6 +20,10 @@ autopilot-hub 替各插件仓库做两件事：
 - **未归属模块的 PR** 由普通 `run` 执行仓库检查和风险分级。仓库检查通过就写 `autopilot/verified`；风险分级不过（T3、T4、`human_only`）也照样写，原因记进路线原因。这类 PR 固定走 `manual`，由你合并。
 - **巡检与暂停**由本机 `watch` 负责。PR 提交变化、验证状态失效或等待超时时，关闭排队中的自动合并并暂停，合并后补 `autopilot:auto-merged` 标签与跟进 issue。环境问题最多重跑两次，CI 配置错误暂停交人处理，PR 测试失败由负责会话分析。已移交巡检的仓库主干因测试失败变红时，watch 先在本机收紧仓库，再关闭该仓库排队中的自动合并、开降级 issue、尝试开收窄 PR，最后通知用户。收窄 PR 由人合并。主干 CI 通过时，watch 在 `~/.autopilot/watch-state.json` 的 `runs` 里记录目标提交和可核对的关联 PR 与验证证据，供发布模块读取。
   常规巡检令牌的 Contents 权限为只读。关闭自动合并时按仓库另申请具有 Contents 和 Pull requests 写权限的短期令牌，使用后立即撤销。关闭失败会在下一轮重试。
+- **hub-release（自动发版，进行中）** 提供 `orchestrator/cli.py release --repo R --target SHA [--version V]` 和人批交接 `orchestrator/cli.py release --repo R --tag vX.Y.Z`。试点以 `release-limits.json` v2 的 `release_repos` 为准，缺少可用的 v2 文件时用内置的五个插件仓库和沙盒（`spec-guard-plugin`、`module-crew`、`delegate-plugin`、`agent-relay`、`kb-plugin`、`autopilot-sandbox`）。试点拒绝用旧入口 `--version` 单独发起新发版，名单外仓库与站点模板照旧。
+  hub 核对发布范围、模块归属和相关需求是否做完并已合入目标提交，按范围内 PR 标题的 F1 规则算版本号，再核对提前授权是否有效（触及 T4、升主版本或取不到开工基线时作废），选 `auto`、`confirm` 或 `human` 路线。跟踪 issue 记录步骤清单和指纹，仓库所有者用 `确认发版 <指纹前 8 位>` 确认，暂停后用 `继续发版 <seq> [从 <步骤>]` 续跑。
+  hub 在隔离克隆里建并核对附注 tag，在克隆 B 按对象 ID 推送，仅推 tag 时签发 App 写令牌。等 `release-tag.yml` 成功并核对 Release 后继续。`watch-state.json` 的 `releases`、`released`、`lastReleasedSha` 记录进度、已发版本和上次发版提交，每仓库用锁串行发版。试点仓库开启 `watchMainRed` 后，主干变绿时由 watch 把提交入队，按冻结、收紧、巡检暂停、主干失败和未关闭降级 issue 等守卫决定是否启动或续跑。等人超过 24 小时暂停，通知先进待发队列。
+  **当前上限文件仍是 v1，新入口最终档位最高 `prepare`，不会自动推 tag。** 放宽要等最后一个实现 PR（T4）。[规格](spec/hub-release.md)
 - **AI 操作用例**使用 delegate 0.13.2 或以上版本。Claude Code 作者对应 Codex 后端，已批模块的每条 `ai-operate` 用例在独立的一次性克隆里执行一轮，验证报告保留结果、证据、delegate 结果文件中的 `authorization` 和 hub 算出的完整授权文件 SHA-256。先用 `python3 -B orchestrator/cli.py authorize --repo owner/name --quote "用户原话" --session "记录会话"` 记录你打开该仓库自动路时的原话。收回授权用 `python3 -B orchestrator/cli.py authorize --repo owner/name --revoke`。缺少可用授权、授权来源不匹配、作者是 Codex、未提供作者宿主、delegate 不可用、要人回答或结果无法解析时，用例转人工。
 - **切片 1**（已退役，见切片 7）：原先准入脚本读取 repo-readiness 的接入结论、算信任上限；该部分已删除。规格留作历史：[docs/spec/slice-1.md](docs/spec/slice-1.md)。
 - **切片 2**：出事时自动开 `autopilot:degrade` issue（撤回 autopilot 的 PR、它合并后主干变红、手动打 `autopilot:regression` 或 `autopilot:freeze`），只要有一个未关闭的降级 issue，准入就报“不会自动合并”；关闭 issue 即解除。规格见 [docs/spec/slice-2.md](docs/spec/slice-2.md)。
@@ -90,6 +94,20 @@ launchctl bootout gui/$UID "$HOME/Library/LaunchAgents/com.haigeerlab.autopilot-
 - [ ] 先升钉到包含未归属模块 PR 验证改动的 hub 提交，再将 `autopilot/verified` 设为主干必需检查，来源限定为 hub 的 GitHub App，并要求 PR 分支与主干保持同步。主干规则用规则集（rulesets）设置；用旧版分支保护的话，App 还要有 Administration 只读权限才读得到。
 - [ ] 新流程模块的开发会话在写代码前登记作者：`python3 -B <spec-guard>/hooks/verification.py author --project <仓库检出> --module <模块>`，否则合并前验证会因 author-unknown 停下。
 - [ ] 先在沙盒跑通自动合并和主干测试失败后的收紧流程。
+
+### 打开自动发版之前
+
+逐仓库核对以下事项。
+
+- [ ] `.github/autopr/interface.yml` 登记了 `release_publish`，只在本地创建指向 `AUTOPILOT_RELEASE_TARGET` 的附注 tag `v<版本>`，版本取自 `AUTOPILOT_RELEASE_VERSION`。也登记了流水线用到的其他入口，如 `check`、`release_prepare`、`install_local`、`verify_install`、`release_record`。
+- [ ] `.github/workflows/release-tag.yml` 在推送 `v*` tag 时创建 Release。spec-guard 补上前只能人批，由会话用 `release.py publish` 创建 Release。补上后，`release.py publish` 只推 tag、核对 Release，由 workflow 统一创建。
+- [ ] GitHub 上有生效的 tag 规则集限制创建 `v*` tag，只允许 hub App（ID 5863659）和仓库所有者本人绕过。**你本人要按「用户」加入绕过名单。使用「仓库管理员」角色时 hub 判为人批。**
+- [ ] hub App 已安装到该仓库。
+- [ ] spec-guard 的 `/map --json` 提供模块完成状态、`takeover.release` 和 `takeover.releasePreauth`。旧版缺 `takeover.releasePreauth` 时按没有提前授权处理。
+- [ ] 要由 watch 自动发起发版时，该仓库已打开 `watchMainRed`。
+- [ ] `release-limits.json` 已升 v2，`release_repos` 已列入该仓库，并已配置 `authorized_cap: "auto-confirm"`（Task 10 之后）。
+- [ ] 沙盒已配置发布流水线，并先跑通一次自动发版和一次停下确认的发版。再核对各插件仓库的 `release-tag.yml` 能由 App 推送的 `v*` tag 触发并创建 Release。
+- [ ] 已用旧版 spec-guard 验证缺 `takeover.releasePreauth` 时会停下确认，并记录用户的验收原话。
 
 ## 规则
 

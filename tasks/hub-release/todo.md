@@ -29,7 +29,7 @@
   - 验证：R12、R13
   - 文件：`pipeline/engine.py`、`orchestrator/cli.py`、`orchestrator/watch.py`、`tests/test_engine.py`、`tests/test_watch.py`
 - [x] Checkpoint 3（report）：R9～R13、R17 通过（2026-11-30：R12＋R13 24 项；R17 test_orchestrator／watch／state／classify 327 项；engine 等六组 281 项，含 R9～R11 各类；validate.sh --quick 通过）
-- [ ] Task 9：README、CHANGELOG、职责边界
+- [x] Task 9：README、CHANGELOG、职责边界
   - 验证：R18
   - 文件：`README.md`、`README.en.md`、`CHANGELOG.md`、`CLAUDE.md`、`AGENTS.md`
 - [ ] Checkpoint 4（gate）：推送并开实现 PR 二（Task 6～9），用户说「合并」
