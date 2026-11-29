@@ -1148,6 +1148,7 @@ class TargetIO(FakeIO):
     def __init__(self):
         super().__init__()
         self.repo = PILOT
+        self.degrade_issues = []
         self.full_name = "HaigeerLab/Autopilot-Sandbox"
         self.owner = {"type": "User", "id": 7}
         self.previous = "b" * 40
@@ -1299,6 +1300,8 @@ class TargetIO(FakeIO):
         if method == "GET":
             if path.casefold() == "repos/" + self.repo:
                 return {"full_name": self.full_name, "default_branch": "main", "owner": self.owner}
+            if path.endswith("/issues?labels=autopilot:degrade&state=open&per_page=100"):
+                return self.degrade_issues
             if path.endswith("/pulls?per_page=100") and "/commits/" in path:
                 return [self.pr]
             if path.endswith("/issues/12/comments?per_page=100"):

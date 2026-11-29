@@ -22,7 +22,7 @@
 - [x] Task 6：发版状态、锁、幂等与收尾
   - 验证：R11（RecoveryTest）
   - 文件：`orchestrator/state.py`、`pipeline/engine.py`、`tests/test_state.py`、`tests/test_engine.py`
-- [ ] Task 7：watch 接入
+- [x] Task 7：watch 接入
   - 验证：R9（ReleaseQueueTest）、R10、R11（ReleaseResumeTest）、R17
   - 文件：`orchestrator/watch.py`、`orchestrator/state.py`、`orchestrator/cli.py`、`tests/test_watch.py`
 - [ ] Task 8：人批交接与通知

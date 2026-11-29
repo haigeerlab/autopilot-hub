@@ -13,7 +13,7 @@ from degrade.run import ApiError, NotFound
 from orchestrator.flow import (SG_CAPABILITY_MAP, VERIFIED, Stop, base_file, block, read_sg_config,
                                rest_comment, verified_requirements)
 from orchestrator.state import IDLE_RELEASE_STATES, RELEASE_STATE_WAIT, StateLockedError
-from orchestrator.watch import clean_detail, timestamp
+from orchestrator.watch import clean_detail, release_guard, timestamp
 from pipeline import release_gate
 from pipeline.limits import V2_SCHEMA, effective_level, load_limits, release_repos
 from pipeline.model import LEVELS
@@ -552,7 +552,7 @@ class _ReleaseClaim:
         self.pid = os.getpid()
 
     @contextlib.contextmanager
-    def take(self, issue):
+    def take(self, issue, preflight):
         with self.state.release_lock(self.repo):
             if _pid_alive(self.state.get_repo(self.repo).get("legacyReleasePid")):
                 raise _ReleaseBusy("release", "本仓库已有旧入口进程正在发版")
@@ -561,6 +561,8 @@ class _ReleaseClaim:
             self.terminal = (phase if issue is not None and issue == tracked_issue and record.get("target") == self.target
                              and phase in ("done", "covered") else None)
             if self.terminal is None:
+                if phase in IDLE_RELEASE_STATES:
+                    preflight()
                 self._acquire(record, issue)
         if self.terminal is not None:
             yield self
@@ -614,9 +616,11 @@ class _ReleaseClaim:
             if any(record.get(key) != value for key, value in fields.items()):
                 self.state.set_release(self.repo, **fields)
 
-    def before_step(self, step):
-        # Task 7 will check the in-progress watch guards here.
+    def before_step(self, io, step):
         self.update(step=step)
+        reason = release_guard(self.state, self.repo, io)
+        if reason:
+            raise Stop(step, f"发版守卫：{reason}")
 
     def release_unstarted(self):
         """Leave a preflight result eligible for candidate rechecking."""
@@ -802,8 +806,15 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
                 return _run_target(io, canonical, info, bot, limits, **options)
             if dry_run:
                 return _run_target(io, canonical, info, bot, limits, **options)
-            # Task 7 will check the preflight watch guards before taking a fresh claim.
-            with _ReleaseClaim(state, canonical, target).take(resume) as claim:
+            def preflight():
+                reason = release_guard(state, canonical, io)
+                if reason:
+                    detail = f"等守卫解除：{reason}"
+                    io.ledger(dict(event="watch-release-blocked", repo=canonical, target=target,
+                                   reason=detail, at=io.now()))
+                    raise _ReleaseBusy("release", detail)
+
+            with _ReleaseClaim(state, canonical, target).take(resume, preflight) as claim:
                 record = claim.previous
                 if claim.terminal is not None:
                     url = f"https://github.com/{canonical}/issues/{resume}"
@@ -1434,7 +1445,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             journal.step_comment(record)
 
     def before_step(identifier):
-        claim.before_step(identifier)
+        claim.before_step(io, identifier)
         if refresh_release_token is not None:
             refresh_release_token()
 
@@ -1571,7 +1582,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                     confirmed_step = pending["id"]
                 else:
                     record = dict(records[pending["id"]], status="done", reason=None, confirmed_words=confirm)
-                    claim.before_step(record["id"])
+                    claim.before_step(io, record["id"])
                     save_record(record)
                     records[pending["id"]] = record
 

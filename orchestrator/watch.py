@@ -1,8 +1,10 @@
 """Reconcile GitHub auto-merge and CI with the local watch state."""
 
 from datetime import datetime, timedelta
+from functools import lru_cache
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -10,13 +12,15 @@ from urllib.parse import urlencode
 
 from degrade import run as degrade
 from orchestrator import classify, flow, token
-from orchestrator.state import REPAIR_LIMIT
+from orchestrator.state import IDLE_RELEASE_STATES, REPAIR_LIMIT, StateLockedError
+from pipeline import limits, release_gate
 
 
 REPO = re.compile(r"[\w.-]+/[\w.-]+")
 PR_TARGET = re.compile(rf"({REPO.pattern})(?:#(\d+))?")
 ACTIVE_PRS = ("automerge-requested", "automerge-on")
 TIMEOUT = timedelta(minutes=60)
+RELEASE_HUMAN_TIMEOUT = timedelta(hours=24)
 RECOVERY = "重新运行 autopilot run 并通过验证"
 WATCH_ERRORS = (degrade.ApiError, flow.Stop, token.TokenError, OSError, subprocess.TimeoutExpired)
 
@@ -88,7 +92,7 @@ def pages(payload, field):
 def checked_run(run):
     if (not isinstance(run, dict) or type(run.get("id")) is not int
             or type(run.get("run_attempt", 1)) is not int or run.get("run_attempt", 1) < 1
-            or not run.get("head_sha") or not run.get("status")):
+            or not isinstance(run.get("head_sha"), str) or not run["head_sha"] or not run.get("status")):
         raise degrade.ApiError("GitHub 返回的 CI 运行数据不完整")
     return run
 
@@ -103,10 +107,101 @@ def timestamp(stamp):
     raise degrade.ApiError("GitHub 或 watch 状态缺少有效时间")
 
 
-class Watch:
-    """One round under the caller's WatchState lock; remote I/O is injected by the CLI."""
+def main_run_records(repo, records):
+    for key, record in records.items():
+        name, run_id, attempt = key.rsplit(":", 2)
+        if name.casefold() == repo and record.get("event") == "push":
+            yield (int(run_id), int(attempt)), record
 
-    def __init__(self, state, config, io_for, *, followups, disable_automerge, narrow, ledger, ledger_events):
+
+def main_run_blocks_release(record):
+    return bool(record.get("pause")) or record.get("state") in ("paused", "red-classified", "rerun")
+
+
+def main_run_recovery(io, repo, records):
+    """Match a failed attempt against later successful attempts in the same history."""
+    successes = sorted(((key, row) for key, row in records if row.get("state") == "green"), reverse=True)
+
+    @lru_cache(maxsize=None)
+    def ancestor(older, newer):
+        return older == newer or io.release_is_ancestor(repo, older, newer)
+
+    @lru_cache(maxsize=None)
+    def main_workflows(target):
+        return io.release_main_workflows(repo, target)
+
+    @lru_cache(maxsize=None)
+    def workflow_name(run_id):
+        return io.release_workflow_name(repo, run_id)
+
+    def recovered(failed_key, failure):
+        workflow_id = failure.get("workflow_id")
+        for key, success in successes:
+            if key[0] == failed_key[0]:
+                later = key[1] > failed_key[1]
+            elif failure.get("startedAt") and success.get("startedAt"):
+                later = (timestamp(success["startedAt"]), key) > (timestamp(failure["startedAt"]), failed_key)
+            else:
+                later = key > failed_key
+            if not later or (workflow_id is not None and success.get("workflow_id") != workflow_id):
+                continue
+            if not ancestor(failure["headSha"], success["headSha"]):
+                continue
+            if workflow_id is None:
+                name = success.get("workflow_name") or workflow_name(key[0])
+                if not name or name not in main_workflows(success["headSha"]):
+                    continue
+            return True
+        return False
+
+    return recovered
+
+
+def release_guard(state, repo, io):
+    """Return the first active watch hold on a release, or None."""
+    repo = release_gate.canonical_repo(repo)
+
+    def snapshot():
+        data = state.read()
+        record = data["repos"].get(repo, {})
+        return data["frozen"], record.get("narrowed"), record.get("pause"), list(main_run_records(repo, data["runs"]))
+
+    inputs = snapshot()
+    issues_checked = False
+    while True:
+        frozen, narrowed, paused, runs = inputs
+        if frozen:
+            return "冻结状态尚未解除"
+        if narrowed:
+            return "收紧状态尚未解除"
+        if paused:
+            return "巡检暂停：" + (paused.get("reason") or "仓库巡检出错")
+
+        recovered = main_run_recovery(io, repo, runs)
+        for (run_id, attempt), run in runs:
+            if main_run_blocks_release(run) and not recovered((run_id, attempt), run):
+                workflow = run.get("workflow_id") or "主 CI（旧记录）"
+                reason = (run.get("pause") or {}).get("reason") or run.get("reason") or "主干运行未通过"
+                return f"工作流 {workflow} 的运行 {run_id}/{attempt} 尚无后继成功：{reason}"
+
+        if not issues_checked:
+            issues = flow.active_degrade_issues(io, repo)
+            if issues:
+                numbers = "、".join(f"#{issue['number']}" for issue in issues if type(issue["number"]) is int)
+                return "降级 issue 尚未关闭" + (f"（{numbers}）" if numbers else "")
+            issues_checked = True
+        # Watch can record a new hold while a remote read is in flight.
+        latest = snapshot()
+        if latest == inputs:
+            return None
+        inputs = latest
+
+
+class Watch:
+    """Inspect PRs and CI under the watch lock, then dispatch releases outside it."""
+
+    def __init__(self, state, config, io_for, *, followups, disable_automerge, narrow, ledger, ledger_events,
+                 spawn_release):
         self.state = state
         self.config = config
         self.io_for = io_for
@@ -114,6 +209,7 @@ class Watch:
         self.disable_automerge = disable_automerge
         self.narrow = narrow
         self.ledger = ledger
+        self.spawn_release = spawn_release
         self.logged = {row.get("key") for row in ledger_events() if isinstance(row, dict)}
         self.failed = False
 
@@ -418,13 +514,15 @@ class Watch:
             if self.inspect_ci_run(io, repo, run, number=number, pr_record=record) == "paused":
                 break
 
-    def inspect_ci_run(self, io, repo, summary, *, number=None, pr_record=None, base=None):
+    def inspect_ci_run(self, io, repo, summary, *, number=None, pr_record=None, base=None, queue_release=False):
         run_id, attempt = summary["id"], summary.get("run_attempt", 1)
         old = self.state.get_run(repo, run_id, attempt) or {}
         if old.get("state") not in (None, "pending") and not old.get("retry"):
             return old["state"]
 
         fields = dict(event=summary["event"], headSha=summary["head_sha"], pr=number, reruns=attempt - 1)
+        if summary.get("workflow_id") is not None:
+            fields["workflow_id"] = summary["workflow_id"]
         try:
             run = checked_run(io.api(f"repos/{repo}/actions/runs/{run_id}"))
             if (run["id"], run.get("event"), run["head_sha"]) != (run_id, summary["event"], summary["head_sha"]):
@@ -436,7 +534,15 @@ class Watch:
 
             key = f"{repo}:{run_id}:{attempt}:{run['head_sha']}"
             fields.update(reruns=attempt - 1, retry=False, pause=None)
+            if run.get("workflow_id") is not None:
+                fields["workflow_id"] = run["workflow_id"]
+            if base:
+                fields.update(workflow_name=run.get("name"),
+                              startedAt=run.get("run_started_at") or run.get("created_at"))
             result = self.classify_ci(io, repo, run, key, fields, number, pr_record, base)
+            if queue_release and result == "green":
+                # A pending run may already be behind the cursor. Persist its candidate before marking it terminal.
+                self.state.enqueue_release_candidate(repo, run["head_sha"].lower())
             self.state.set_run(repo, run_id, attempt, **fields, state=result)
             return result
         except WATCH_ERRORS as exc:
@@ -622,6 +728,8 @@ class Watch:
         return fields
 
     def inspect_main(self, io, repo):
+        canonical = release_gate.canonical_repo(repo)
+        pilot = canonical in limits.release_repos(limits.load_limits())
         cursor = self.state.get_cursor(repo)
         if cursor is not None:
             for key, intent in self.state.pending_intents().items():
@@ -652,16 +760,32 @@ class Watch:
                 known[int(run_id)] = max(known.get(int(run_id), 0), int(attempt))
         # A run can still be in flight while newer IDs are observed.
         listed = {run["id"] for run in runs}
+        recovery = None
         for run_id, attempt in known.items():
             record = records[f"{repo}:{run_id}:{attempt}"]
-            if run_id not in listed and (record.get("state") in ("pending", "rerun") or record.get("retry")):
+            if run_id in listed:
+                continue
+            pending = record.get("state") in ("pending", "rerun") or record.get("retry")
+            if not pending:
+                if not pilot or not main_run_blocks_release(record):
+                    continue
+                if recovery is None:
+                    recovery = main_run_recovery(io, canonical, list(main_run_records(canonical, records)))
+                if recovery((run_id, attempt), record):
+                    continue
+            try:
                 live = checked_run(io.api(f"repos/{repo}/actions/runs/{run_id}"))
-                if live.get("event") == "push" and live.get("head_branch") == base:
-                    runs.append(live)
+            except degrade.NotFound:
+                if pending:
+                    raise
+                continue
+            if (live.get("event") == "push" and live.get("head_branch") == base
+                    and (pending or live.get("run_attempt", 1) > attempt)):
+                runs.append(live)
 
         for run in sorted(runs, key=lambda item: item["id"]):
             run_id = run["id"]
-            if self.inspect_ci_run(io, repo, run, base=base) == "retry":
+            if self.inspect_ci_run(io, repo, run, base=base, queue_release=pilot) == "retry":
                 break
             cursor = max(cursor, run_id)
         return cursor
@@ -708,6 +832,153 @@ class Watch:
                 key = item["key"]
                 self.state.pause_notification(key, reason, "下次 watch 重试通知")
                 self.event(key + ":delivery-error", "watch-notification-error", detail=reason)
+
+    def release_candidates(self, io, repo, record):
+        candidates = record["candidates"]
+        phase = record.get("state")
+        baseline = self.state.get_repo(repo).get("lastReleasedSha")
+        if phase == "done" or (phase == "covered" and not baseline):
+            baseline = record.get("target")
+
+        @lru_cache(maxsize=None)
+        def ancestor(older, newer):
+            return older == newer or io.release_is_ancestor(repo, older, newer)
+
+        if baseline:
+            covered = [candidate for candidate in candidates if ancestor(candidate, baseline)]
+            for candidate in covered:
+                if phase != "done" or candidate != baseline:
+                    self.event(f"{repo}:{candidate}:{baseline}:watch-release-covered", "watch-release-covered",
+                               repo=repo, target=candidate, coveredBy=baseline)
+            self.state.remove_release_candidates(repo, covered)
+            candidates = [candidate for candidate in candidates if candidate not in covered]
+        if not candidates:
+            return None
+
+        target = next((candidate for candidate in reversed(candidates)
+                       if all(ancestor(other, candidate) for other in candidates)), None)
+        if target is None or (baseline and not ancestor(baseline, target)):
+            key = digest(json.dumps([baseline, candidates]))
+            self.event(f"{repo}:{key}:watch-release-diverged", "watch-release-diverged", repo=repo,
+                       candidates=candidates, baseline=baseline,
+                       reason="没有同时包含所有候选与既有发布基线的候选，已留在队列")
+            return None
+        return target
+
+    def release_comment(self, io, repo, record, engine):
+        issue = record["issue"]
+        bot = io.bot_identity()
+        start = engine._start(io.release_issue(repo, issue), bot)
+        target, version = record.get("target"), record.get("version")
+        if (start.get("target"), start.get("version"), release_gate.canonical_repo(start.get("repo", ""))) != (
+                target, version, repo):
+            raise flow.Stop("issue", "发版 issue 的仓库、目标或版本与本机记录不一致")
+
+        comments = io.api(f"repos/{repo}/issues/{issue}/comments?per_page=100")
+        if not isinstance(comments, list) or any(not isinstance(c, dict) or type(c.get("id")) is not int
+                                                  for c in comments):
+            raise degrade.ApiError("GitHub 返回的发版评论列表不完整")
+        comments = sorted(comments, key=lambda comment: comment["id"])
+        checklist_id, checklist = engine._last_checklist(io, bot, comments)
+        if checklist is None:
+            return None
+        identifiers = [step.get("id") for step in checklist["steps"]]
+        if (checklist["target"], checklist["version"], identifiers) != (target, version, start["steps"]):
+            raise flow.Stop("checklist", "最新发版清单与本机记录或开始块不一致")
+        owner = (io.api(f"repos/{repo}") or {}).get("owner") or {}
+        options = dict(owner_id=owner.get("id"), owner_type=owner.get("type"))
+        step = record.get("step")
+        if step not in identifiers and identifiers:
+            # Eligibility and checklist failures can pause outside the numbered pipeline steps.
+            steps = engine._records(comments, bot, identifiers)
+            step = next((item for item in identifiers if steps.get(item, {}).get("status") != "done"),
+                        identifiers[-1])
+        intent = (self.state.get_release_intent(f"{repo}:release:{target}:{version}:{step}:execute")
+                  if step in engine.LOCAL_RELEASE_STEPS else None)
+        pause = record.get("pause") or {}
+        require_step = bool(pause.get("interrupted") or (intent and not intent["done"]))
+        intent = intent or {}
+        after = max(checklist_id, intent.get("afterCommentId") or 0, intent.get("resumeCommentId") or 0)
+        confirmation = dict(options, checklist_comment_id=checklist_id, fingerprint=checklist["fingerprint"])
+        resume_options = dict(options, checklist_comment_id=after, seq=checklist["seq"],
+                              interrupted_step=step, step_ids=identifiers, require_step=require_step)
+        consumed = max(record.get("consumedCommentIds", []), default=0)
+        since = pause.get("waitingSince") or record.get("since")
+        since = timestamp(since).replace(microsecond=0) if since else None
+
+        def accepted(comment, edited_at):
+            if (not require_step and checklist["route"] == "confirm"
+                    and release_gate.parse_confirmation(comment, last_edited_at=edited_at,
+                                                        **confirmation)["status"] == "accepted"):
+                return True
+            result = release_gate.parse_resume(comment, last_edited_at=edited_at, **resume_options)
+            return result["status"] == "accepted" and (require_step or result["step"] == step)
+
+        for comment in reversed(comments):
+            identifier = comment["id"]
+            if identifier <= max(checklist_id, consumed):
+                break
+            if since and comment.get("created_at") and timestamp(comment["created_at"]) < since:
+                continue
+            if accepted(comment, None) and accepted(comment, io.release_comment_edited_at(comment)):
+                return identifier
+        return None
+
+    def release_round(self):
+        """Dispatch releases outside the round's global watch state lock."""
+        from pipeline import engine  # The engine uses the shared guard above.
+
+        pilots = limits.release_repos(limits.load_limits())
+        for repo in sorted(pilots & self.state.read().get("releases", {}).keys()):
+            io = None
+            try:
+                with self.state.release_lock(repo):
+                    record = self.state.get_release(repo)
+                    phase = record.get("state")
+                    waiting = phase in ("waiting-human", "paused")
+                    if not waiting and (phase not in IDLE_RELEASE_STATES or not record.get("candidates")):
+                        continue
+                    if watch_worker_alive(record.get("watchPid"), engine._pid_alive) or engine._pid_alive(
+                            record.get("pid")):
+                        continue
+                    if (phase == "waiting-human" and record.get("since")
+                            and self.state.now() - timestamp(record["since"]) > RELEASE_HUMAN_TIMEOUT):
+                        reason = "等用户确认已超过 24 小时"
+                        now = self.state.now().isoformat()
+                        self.state.set_release(repo, state="paused", since=now,
+                                               pause=dict(step=record.get("step"), reason=reason, at=now,
+                                                          waitingSince=record["since"]))
+                        self.event(f"{repo}:{record.get('issue')}:{record['since']}:watch-release-timeout",
+                                   "watch-release-timeout", repo=repo, issue=record.get("issue"), reason=reason)
+                        continue
+                    issue = record.get("issue") if waiting else None
+                    if waiting and not issue:
+                        continue
+                    io = self.io_for(repo)
+                    comment = self.release_comment(io, repo, record, engine) if waiting else None
+                    target = self.release_candidates(io, repo, record) if not waiting else None
+                    if comment is None and target is None:
+                        continue
+                    reason = release_guard(self.state, repo, io)
+                    if reason:
+                        key = digest(json.dumps([target, issue, reason]))
+                        self.event(f"{repo}:{key}:watch-release-blocked", "watch-release-blocked",
+                                   repo=repo, target=target, issue=issue, reason=f"等守卫解除：{reason}")
+                        continue
+                    args = ("--resume", issue) if waiting else ("--target", target)
+                    fields = {"watchPid": self.spawn_release(repo, *args)}
+                    if comment is not None:
+                        fields["consumedCommentIds"] = [*record.get("consumedCommentIds", []), comment]
+                    self.state.set_release(repo, **fields)
+            except (*WATCH_ERRORS, StateLockedError) as exc:
+                self.failed = True
+                detail = str(exc)
+                secret = getattr(io, "token", None)
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
+                detail = clean_detail(detail)
+                self.event(f"{repo}:{digest(detail)}:watch-release-error", "watch-release-error",
+                           repo=repo, detail=detail)
 
     def round(self):
         snapshot = self.state.read()
@@ -758,3 +1029,12 @@ def local_notice(args, body=None):
     result = subprocess.run(args, input=body, text=True, capture_output=True, timeout=30)
     if result.returncode:
         raise OSError(f"{Path(args[0]).name} 发送失败（退出码 {result.returncode}）")
+
+
+def watch_worker_alive(pid, pid_alive):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        return os.waitpid(pid, os.WNOHANG)[0] == 0
+    except ChildProcessError:
+        return pid_alive(pid)

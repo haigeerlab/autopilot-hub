@@ -849,6 +849,29 @@ class LocalIO:
             work.git("checkout", "-q", "--detach", commit)
             yield work
 
+    def release_is_ancestor(self, repo, older, newer):
+        if not all(isinstance(sha, str) and engine.SHA.fullmatch(sha) for sha in (older, newer)):
+            raise flow.Stop("history", "无法核对发版历史：缺少完整提交 SHA")
+        result = self.api(f"repos/{repo}/compare/{older}...{newer}?per_page=1", paginate=False)
+        status = result.get("status") if isinstance(result, dict) else None
+        if status not in ("ahead", "identical", "behind", "diverged"):
+            raise ApiError("GitHub 未返回可核对的提交祖先关系")
+        return status in ("ahead", "identical")
+
+    def release_main_workflows(self, repo, target):
+        info = self.api(f"repos/{repo}")
+        base = info.get("default_branch") if isinstance(info, dict) else None
+        if not base:
+            raise ApiError("GitHub 未返回默认分支")
+        with self.release_checkout(repo, base, target) as work:
+            return work.release_main_workflows()
+
+    def release_workflow_name(self, repo, run_id):
+        # The release command's issue token has no Actions permission.
+        with self.release_read_io(repo) as reader:
+            run = reader.api_optional(f"repos/{repo}/actions/runs/{run_id}")
+        return (run or {}).get("name")
+
     @staticmethod
     def _release_origin(repo):
         return f"https://github.com/{repo}"
@@ -1727,6 +1750,43 @@ class WatchNarrowIO:
             repo, base, module, issue, reason, watch_state=self.state)
 
 
+def spawn_watch_release(repo, option, value):
+    # A detached supervisor logs the result even when watch --once has already exited.
+    supervise = "import sys; from orchestrator.cli import watch_release_process; watch_release_process(*sys.argv[1:])"
+    env = {key: value for key, value in _clean_env().items()
+           if not key.startswith("GIT_") and key != "GITHUB_ENTERPRISE_TOKEN"}
+    return subprocess.Popen([sys.executable, "-B", "-c", supervise, repo, option, str(value)], cwd=HUB,
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True).pid
+
+
+def watch_release_process(repo, option, value):
+    state = WatchState(STATE)
+    pid = os.getpid()
+    # Watch holds this lock until it has persisted the dispatch and its comment ID.
+    with state.release_lock(repo):
+        if state.get_release(repo).get("watchPid") != pid:
+            return
+    event = dict(event="watch-release-exit", repo=repo, pid=pid, at=LocalIO.now())
+    event["target" if option == "--target" else "issue"] = value if option == "--target" else int(value)
+    try:
+        try:
+            result = subprocess.run(["python3", "-B", "orchestrator/cli.py", "release",
+                                     "--repo", repo, option, value], cwd=HUB, stdin=subprocess.DEVNULL,
+                                    close_fds=True, capture_output=True, encoding="utf-8", errors="replace")
+            event.update(returncode=result.returncode, stdout=watch.clean_detail(result.stdout),
+                         stderr=watch.clean_detail(result.stderr))
+        except OSError as error:
+            event.update(returncode=None, stdout="", stderr=watch.clean_detail(error.strerror or str(error)))
+        event["at"] = LocalIO.now()
+        LocalIO.ledger(event)
+    finally:
+        with state.release_lock(repo):
+            if state.get_release(repo).get("watchPid") == pid:
+                state.set_release(repo, watchPid=None)
+
+
+@contextlib.contextmanager
 def watch_round(state):
     connections = {}
 
@@ -1772,13 +1832,13 @@ def watch_round(state):
 
     watcher = watch.Watch(state, LocalIO.local_config(), io_for, followups=recover_followups,
                           disable_automerge=disable_automerge, narrow=narrow,
-                          ledger=LocalIO.ledger, ledger_events=LocalIO.ledger_events)
+                          ledger=LocalIO.ledger, ledger_events=LocalIO.ledger_events,
+                          spawn_release=spawn_watch_release)
     try:
-        watcher.round()
+        yield watcher
     finally:
         for (repo, _), io in connections.items():
             revoke(repo, io)
-    return 1 if watcher.failed else 0
 
 
 def watch_command(args):
@@ -1788,15 +1848,19 @@ def watch_command(args):
     try:
         while True:
             try:
-                with state.lock(wait_seconds=WATCH_LOCK_WAIT if controls else 0):
-                    if args.freeze or args.unfreeze:
-                        state.set_frozen(args.freeze)
-                    if args.resume:
-                        repo, number = args.resume.groups()
-                        watch.resume(state, repo, int(number) if number is not None else None)
-                    if (args.unfreeze or args.resume) and not (args.once or args.freeze):
-                        return 0
-                    status = watch_round(state)
+                with contextlib.ExitStack() as stack:
+                    with state.lock(wait_seconds=WATCH_LOCK_WAIT if controls else 0):
+                        if args.freeze or args.unfreeze:
+                            state.set_frozen(args.freeze)
+                        if args.resume:
+                            repo, number = args.resume.groups()
+                            watch.resume(state, repo, int(number) if number is not None else None)
+                        if (args.unfreeze or args.resume) and not (args.once or args.freeze):
+                            return 0
+                        watcher = stack.enter_context(watch_round(state))
+                        watcher.round()
+                    watcher.release_round()
+                status = 1 if watcher.failed else 0
             except StateLockedError:
                 if controls:
                     print(f"autopilot: watch 等待状态锁超时，{'、'.join(controls)} 未生效，请重试", file=sys.stderr)

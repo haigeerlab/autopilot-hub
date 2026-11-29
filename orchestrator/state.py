@@ -37,12 +37,9 @@ def _merge_release_alias(previous, current):
     if old_active and new_active and previous.get("target") != current.get("target"):
         raise StateCorruptError("同一仓库的大小写旧键记录了两个进行中的发版")
     merged = dict(previous if old_active and not new_active else current)
-    if "candidates" in previous or "candidates" in current:
-        candidates = list(previous.get("candidates", []))
-        for candidate in current.get("candidates", []):
-            if candidate not in candidates:
-                candidates.append(candidate)
-        merged["candidates"] = candidates
+    for field in ("candidates", "consumedCommentIds"):
+        if field in previous or field in current:
+            merged[field] = list(dict.fromkeys([*previous.get(field, []), *current.get(field, [])]))
     return merged
 
 
@@ -242,11 +239,12 @@ class WatchState:
         })
 
     def resume(self, repo):
-        """Clear repository narrowing and retain its cursor and other fields."""
+        """Clear repository watch holds without changing release state."""
         with self._locked_snapshot() as data:
             record = data["repos"].get(repo.casefold(), {})
-            if "narrowed" in record:
-                del record["narrowed"]
+            if "narrowed" in record or "pause" in record:
+                record.pop("narrowed", None)
+                record.pop("pause", None)
                 self._write(data)
 
     def record_repair(self, repo, number, reason_key, commit):
@@ -308,6 +306,23 @@ class WatchState:
             record.setdefault("candidates", [])
             record.update(fields)
             self._write(data)
+
+    def enqueue_release_candidate(self, repo, target):
+        with self._locked_snapshot(RELEASE_STATE_WAIT) as data:
+            record = data.setdefault("releases", {}).setdefault(repo.casefold(), {})
+            candidates = record.setdefault("candidates", [])
+            if target not in candidates:
+                candidates.append(target)
+                self._write(data)
+
+    def remove_release_candidates(self, repo, covered):
+        with self._locked_snapshot(RELEASE_STATE_WAIT) as data:
+            record = data.get("releases", {}).get(repo.casefold(), {})
+            candidates = record.get("candidates", [])
+            remaining = [candidate for candidate in candidates if candidate not in covered]
+            if remaining != candidates:
+                record["candidates"] = remaining
+                self._write(data)
 
     def get_release_intent(self, key):
         return self.read().get("releaseIntents", {}).get(_release_key(key))
