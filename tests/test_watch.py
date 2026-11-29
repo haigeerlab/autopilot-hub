@@ -1520,16 +1520,19 @@ class ReleaseGuardTest(ReleaseWatchCase):
 
 
 class ReleaseResumeTest(ReleaseWatchCase):
-    def track_release(self, phase, *, since=RECENT, step="approve", pause=None):
+    def track_release(self, phase, *, since=RECENT, step="approve", pause=None, route="confirm"):
         self.state.set_release(REPO, state=phase, issue=100, step=step, pause=pause, since=since,
-                               target=MAIN, version="1.0.1", route="confirm", candidates=[MAIN])
-        start = dict(repo=REPO, target=MAIN, commit=MAIN, template="plugin-auto", route="confirm",
+                               target=MAIN, version="1.0.1", route=route, candidates=[MAIN])
+        start = dict(repo=REPO, target=MAIN, commit=MAIN, template="plugin-auto", route=route,
                      version="1.0.1", level="prepare", pipeline_sha256="d" * 64,
                      steps=["approve", "install-local", "verify-install", "record"])
+        if route == "human":
+            start["tagObject"] = PATCH
+            start["steps"][0] = "await-release"
         self.github.issues.append(dict(number=100, state="open", labels=["autopilot:release"],
                                        created_at=RECENT, updated_at=RECENT, user=BOT_USER,
                                        body=flow.block(engine.START, start)))
-        self.checklist = dict(seq=3, target=MAIN, version="1.0.1", route="confirm", reasons=[], modules=[],
+        self.checklist = dict(seq=3, target=MAIN, version="1.0.1", route=route, reasons=[], modules=[],
                               steps=[{"id": step} for step in start["steps"]])
         self.checklist["fingerprint"] = engine._checklist_fingerprint(self.checklist)
         self.github.comment(100, flow.block(engine.CHECKLIST, self.checklist))
@@ -1582,6 +1585,24 @@ class ReleaseResumeTest(ReleaseWatchCase):
     def test_waiting_owner_checklist_confirmation_dispatches_resume(self):
         self.track_release("waiting-human")
         self.reply("确认发版 " + self.checklist["fingerprint"][:8])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_handoff_watch_accepts_owner_approval_and_rejects_other_comments(self):
+        self.track_release("waiting-human", route="human")
+        directive = "确认发版 " + self.checklist["fingerprint"][:8]
+        self.reply(directive, {"id": 88, "type": "User"})
+        self.github.edits[self.reply(directive)] = RECENT
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.reply(directive)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_watch_can_resume_paused_finishing_after_issue_was_closed(self):
+        self.track_release("paused", step="close-issue", pause={"finishing": True})
+        self.github.issues[0]["state"] = "closed"
+        self.reply("继续发版 3")
         self.assertEqual(self.once(), 0)
         self.assertEqual(self.launches, [(REPO, "--resume", 100)])
 
@@ -1640,6 +1661,158 @@ class ReleaseResumeTest(ReleaseWatchCase):
         self.assertEqual(self.state.get_repo(REPO), {"cursor": 0})
         self.assertEqual(self.state.get_release(REPO), before)
         self.assertEqual(self.launches, [])
+
+
+class ReleaseNoticeTest(ReleaseWatchCase):
+    def record_release(self, version, target=BASE, *, ready=True, run_id=123):
+        link = f"https://github.com/{REPO}/releases/tag/v{version}"
+        self.state.released_put(REPO, version, dict(target=target, tagObject=PATCH, pushedBy=None,
+                                                   ready=ready, runId=run_id, attempt=2,
+                                                   releaseUrl=link, issue=55))
+        return link
+
+    def report(self, *args):
+        return self.command("report-failure", "--repo", REPO.upper(), "--stage", "release",
+                            "--detail", "安装后发现问题", *args)
+
+    def test_main_red_selects_latest_ready_ancestor_and_ignores_unready_and_unrelated(self):
+        self.github.ancestors = {(HEAD, MAIN), (BASE, MAIN)}
+        self.record_release("1.9.0", HEAD)
+        link = self.record_release("1.10.0", BASE)
+        self.record_release("1.11.0", MAIN, ready=False)
+        self.record_release("2.0.0", PATCH)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        desktop, = self.effects("desktop")
+        for evidence in ("涉及的已发版本 v1.10.0", "tag v1.10.0", link, "运行 123",
+                         f"https://github.com/{REPO}/issues/55"):
+            self.assertIn(evidence, desktop[1])
+        for excluded in ("v1.9.0", "v1.11.0", "v2.0.0"):
+            self.assertNotIn(excluded, desktop[1])
+        notices = [c["body"] for c in self.github.comments[100] if "autopilot-watch-notice" in c["body"]]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("涉及的已发版本 v1.10.0", notices[0])
+        self.assertFalse(any(method == "DELETE" for method, _ in self.github.requests))
+
+    def test_main_red_accepts_equal_sha(self):
+        self.github.ancestors = {(BASE, MAIN)}
+        self.record_release("1.0.0")
+        self.record_release("1.0.1", MAIN)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        self.assertIn("涉及的已发版本 v1.0.1", self.effects("desktop")[0][1])
+
+    def test_main_red_leaves_version_out_if_no_ready_ancestor(self):
+        self.record_release("1.1.0", MAIN, ready=False)
+        self.record_release("2.0.0", PATCH)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        desktop, = self.effects("desktop")
+        self.assertNotIn("涉及的已发版本", desktop[1])
+
+    def test_release_report_without_pr_enqueues_evidence_only_once(self):
+        link = self.record_release("1.3.0")
+        initial_release = self.state.released_get(REPO, "1.3.0")
+        for _ in range(2):
+            self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.assertEqual((item["target"], item["repo"], item["number"]), ("user", REPO, None))
+        for evidence in ("v1.3.0", "tag v1.3.0", "安装后发现问题", link, "运行 123",
+                         f"https://github.com/{REPO}/issues/55"):
+            self.assertIn(evidence, item["body"])
+        self.assertEqual(self.state.read()["prs"], {})
+        self.assertEqual(self.state.released_get(REPO, "1.3.0"), initial_release)
+        self.assertEqual(self.github.effects, [])
+        self.mint.assert_not_called()
+        self.assertEqual(len(self.events("release_failure_reported")), 1)
+
+    def test_release_report_unknown_version_still_notifies(self):
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.assertIn("v1.3.0", item["body"])
+        self.assertIn("没有这个版本的发版记录", item["body"])
+
+    def test_release_report_reads_issue_evidence_from_older_issue_intent(self):
+        version = "1.3.0"
+        self.state.released_put(REPO, version, dict(target=BASE, tagObject=PATCH, pushedBy=None, ready=True))
+        key = f"{REPO}:release:{BASE}:{version}:issue:open"
+        self.state.set_release_intent(key, done=True, result=[55, f"https://github.com/{REPO}/issues/55"])
+        self.assertEqual(self.report("--version", f"v{version}"), 0)
+        item, = self.state.pending_notifications()
+        self.assertIn(f"https://github.com/{REPO}/issues/55", item["body"])
+
+    def test_release_report_requires_version_and_nonrelease_still_requires_pr(self):
+        self.assertEqual(self.report(), 2)
+        self.assertIn("--version", self.errors.getvalue())
+        self.assertEqual(self.report("--version", "1.3.0"), 2)
+        self.assertEqual(self.command("report-failure", "--repo", REPO, "--stage", "push", "--detail", "oops"), 2)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_delivery_failure_keeps_release_notice_and_next_round_retries(self):
+        self.record_release("1.3.0")
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.fail_desktop = True
+        self.assertEqual(self.once(), 1)
+        pending, = self.state.pending_notifications()
+        self.assertEqual(pending["key"], item["key"])
+        self.assertIn("发送失败", pending["pause"]["reason"])
+        self.assertEqual(self.effects("desktop"), [])
+        self.fail_desktop = False
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.pending_notifications(), [])
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_human_timeout_queues_desktop_issue_and_responsible_session(self):
+        self.state.set_release(REPO, state="waiting-human", target=MAIN, version="1.3.0", issue=100,
+                               step="install-local", since=(NOW - timedelta(hours=25)).isoformat(), notify=["author"])
+        start = dict(repo=REPO, target=MAIN, commit=MAIN, version="1.3.0", route="auto", level="auto-confirm",
+                     template="plugin-auto", steps=["install-local"], pipeline_sha256="0" * 64)
+        self.github.issues.append(dict(number=100, state="open", labels=["autopilot:release"], user=BOT_USER,
+                                       created_at=RECENT, updated_at=RECENT, body=flow.block(engine.START, start)))
+        self.assertEqual(self.once(), 0)
+        record = self.state.get_release(REPO)
+        self.assertEqual(record["state"], "paused")
+        items = self.state.pending_notifications()
+        self.assertCountEqual([item["target"] for item in items], ["user", "author"])
+        for item in items:
+            for evidence in ("24 小时", "install-local", f"https://github.com/{REPO}/issues/100"):
+                self.assertIn(evidence, item["body"])
+        self.assertEqual(next(item for item in items if item["target"] == "user")["number"], 100)
+        self.assertEqual(self.effects("desktop"), [])
+        self.assertEqual(self.effects("relay"), [])
+
+        from orchestrator import watch
+
+        send = watch.local_notice
+
+        def check_notification(args, body=None):
+            if Path(args[0]).name == "agent-relay":
+                self.assertNotIn("--expects-reply", args)
+            return send(args, body)
+
+        with mock.patch.object(watch, "local_notice", side_effect=check_notification):
+            self.fail_relay = True
+            self.assertEqual(self.once(), 1)
+            pending, = self.state.pending_notifications()
+            self.assertEqual(pending["target"], "author")
+            self.assertEqual(len(self.effects("desktop")), 1)
+            self.assertIn("24 小时", self.github.comments[100][0]["body"])
+            self.fail_relay = False
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual(len(self.effects("relay")), 1)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_frozen_watch_can_deliver_release_notices(self):
+        self.state.set_frozen(True)
+        self.state.enqueue_notification("old-author", "PR notice", "pr-notice")
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual([item["key"] for item in self.state.pending_notifications()], ["pr-notice"])
 
 
 if __name__ == "__main__":

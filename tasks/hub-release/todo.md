@@ -25,10 +25,10 @@
 - [x] Task 7：watch 接入
   - 验证：R9（ReleaseQueueTest）、R10、R11（ReleaseResumeTest）、R17
   - 文件：`orchestrator/watch.py`、`orchestrator/state.py`、`orchestrator/cli.py`、`tests/test_watch.py`
-- [ ] Task 8：人批交接与通知
+- [x] Task 8：人批交接与通知
   - 验证：R12、R13
   - 文件：`pipeline/engine.py`、`orchestrator/cli.py`、`orchestrator/watch.py`、`tests/test_engine.py`、`tests/test_watch.py`
-- [ ] Checkpoint 3（report）：R9～R13、R17 通过
+- [x] Checkpoint 3（report）：R9～R13、R17 通过（2026-11-30：R12＋R13 24 项；R17 test_orchestrator／watch／state／classify 327 项；engine 等六组 281 项，含 R9～R11 各类；validate.sh --quick 通过）
 - [ ] Task 9：README、CHANGELOG、职责边界
   - 验证：R18
   - 文件：`README.md`、`README.en.md`、`CHANGELOG.md`、`CLAUDE.md`、`AGENTS.md`

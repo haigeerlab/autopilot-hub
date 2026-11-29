@@ -390,7 +390,7 @@ class WatchState:
     def is_done(self, key):
         return key in self.read()["done"]
 
-    def enqueue_notification(self, target, body, key, *, repo=None, number=None):
+    def enqueue_notification(self, target, body, key, *, repo=None, number=None, release=False):
         """Queue a notice once per key, including across successful delivery."""
         with self._locked_snapshot() as data:
             if key in data["done"] or any(item["key"] == key for item in data["outbox"]):
@@ -398,6 +398,8 @@ class WatchState:
             item = {"target": target, "body": body, "key": key}
             if repo is not None:
                 item.update(repo=repo, number=number)
+            if release:
+                item["release"] = True
             data["outbox"].append(item)
             self._write(data)
             return True

@@ -607,7 +607,7 @@ class Work:
                 for tag in tags if release_gate.VERSION_TAG.fullmatch(tag)]
 
     def release_commits(self, previous, target):
-        return self.git("rev-list", "--topo-order", f"{previous}..{target}").splitlines()
+        return self.git("rev-list", "--topo-order", f"{previous}..{target}" if previous else target).splitlines()
 
     def release_main_workflows(self):
         """Read the main CI names declared by the pinned tree's degrade callers."""
@@ -1570,7 +1570,8 @@ class LocalIO:
         os.makedirs(STATE, exist_ok=True)
         with open(os.path.join(STATE, "ledger.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-            if event.get("key") and event.get("event") in ("release_record", "release_done"):
+            if event.get("key") and event.get("event") in ("release_plan", "release_record", "release_done",
+                                                            "release_failure_reported"):
                 fh.flush()
                 os.fsync(fh.fileno())
 
@@ -1621,7 +1622,7 @@ def release(args):
     except flow.Stop as error:
         print("autopilot: " + error.reason, file=sys.stderr)
         return 2
-    permissions = {"contents": "read", "issues": "read" if args.dry_run or args.tag is not None else "write"}
+    permissions = {"contents": "read", "issues": "read" if args.dry_run else "write"}
     try:
         token = tokens.mint(args.repo, permissions)
     except tokens.TokenError as error:
@@ -1882,13 +1883,22 @@ def watch_command(args):
 
 
 def report_failure_command(args):
-    if args.pr < 0 or not re.fullmatch(r"[\w.-]+", args.stage) or not args.detail.strip():
+    if ((args.pr is not None and args.pr < 0) or (args.pr is None and args.stage != "release")
+            or not re.fullmatch(r"[\w.-]+", args.stage) or not args.detail.strip()):
         print("autopilot: --pr 需为非负整数，--stage 需为步骤名，--detail 不能为空", file=sys.stderr)
+        return 2
+    if args.stage == "release":
+        if not args.version or not release_gate.VERSION_TAG.fullmatch(args.version):
+            print("autopilot: --stage release 需要 --version vX.Y.Z", file=sys.stderr)
+            return 2
+    elif args.version is not None:
+        print("autopilot: --version 只用于 --stage release", file=sys.stderr)
         return 2
     state = WatchState(STATE)
     try:
         with state.lock(wait_seconds=WATCH_LOCK_WAIT):
-            watch.report_failure(state, args.repo, args.pr, args.stage, args.detail, LocalIO.ledger)
+            watch.report_failure(state, args.repo, args.pr, args.stage, args.detail, LocalIO.ledger,
+                                 version=args.version[1:] if args.version else None, ledger_events=LocalIO.ledger_events)
     except StateLockedError:
         print("autopilot: report-failure 等待状态锁超时，失败未记录，请重试", file=sys.stderr)
         return 1
@@ -1985,8 +1995,9 @@ def main(argv=None):
     w.add_argument("--resume", metavar="REPO[#PR]", help="解除仓库收紧或 PR 暂停")
     failure = sub.add_parser("report-failure", help="登记 watch 无法观察到的失败并排队通知用户")
     failure.add_argument("--repo", required=True, help="owner/name")
-    failure.add_argument("--pr", required=True, type=int, help="PR 编号，尚无编号时填 0")
+    failure.add_argument("--pr", type=int, help="PR 编号，尚无编号时填 0，--stage release 时可省略")
     failure.add_argument("--stage", required=True)
+    failure.add_argument("--version", metavar="vX.Y.Z", help="--stage release 时必填的发版版本")
     failure.add_argument("--detail", required=True)
     bat = sub.add_parser("batch", help="推进一个 module-crew 合并第一段模块")
     bat.add_argument("--repo", required=True, help="owner/name")
@@ -1999,7 +2010,7 @@ def main(argv=None):
     target = rel.add_mutually_exclusive_group()
     rel.add_argument("--version", help="旧入口的发布版本，或与 --target 自动计算出的版本比对")
     target.add_argument("--target", metavar="SHA", help="从固定的完整提交 SHA 发起试点发版")
-    target.add_argument("--tag", metavar="vX.Y.Z", help="核对人批交接使用的远端版本 tag")
+    target.add_argument("--tag", metavar="vX.Y.Z", help="交接人批发版已推送的远端版本 tag")
     target.add_argument("--resume", type=int, help="续跑的跟踪 issue 号")
     rel.add_argument("--confirm", help="人工确认原话，原样记录")
     rel.add_argument("--dry-run", action="store_true", help="只读预演，不开 issue、不执行命令")

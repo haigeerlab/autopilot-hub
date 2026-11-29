@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from degrade import run as degrade
 from orchestrator import classify, flow, token
-from orchestrator.state import IDLE_RELEASE_STATES, REPAIR_LIMIT, StateLockedError
+from orchestrator.state import IDLE_RELEASE_STATES, RELEASE_STATE_WAIT, REPAIR_LIMIT, StateLockedError
 from pipeline import limits, release_gate
 
 
@@ -43,8 +43,74 @@ def pr_phase(record):
     return record.get("resumeState") if record.get("state") == "paused" else record.get("state")
 
 
-def report_failure(state, repo, number, stage, detail, ledger):
+def release_issue_url(repo, issue):
+    return f"https://github.com/{repo}/issues/{issue}" if type(issue) is int and issue > 0 else None
+
+
+def release_evidence(state, repo, version, record, *, issue=None):
+    parts = [f"tag v{version}"]
+    if record.get("releaseUrl"):
+        parts.append(f"Release {record['releaseUrl']}")
+    if record.get("runId") is not None:
+        attempt = f"（attempt {record['attempt']}）" if record.get("attempt") is not None else ""
+        parts.append(f"发布运行 {record['runId']}{attempt} https://github.com/{repo}/actions/runs/{record['runId']}")
+    elif record.get("ready") and "runId" in record:
+        parts.append("发布运行无（本地创建 Release）")
+    issue = record.get("issue") or issue
+    if issue is None and record.get("target"):
+        # Releases recorded before issue IDs were stored can use the original creation intent.
+        key = f"{repo.casefold()}:release:{record['target']}:{version}:issue:open"
+        intent = state.get_release_intent(key) or {}
+        if intent.get("done") and intent.get("result"):
+            issue = intent["result"][0]
+    url = release_issue_url(repo, issue)
+    if url:
+        parts.append(f"发版 issue {url}")
+    return "，".join(parts)
+
+
+def enqueue_release_notice(state, repo, key, targets, body, *, issue=None):
+    for target in dict.fromkeys(targets):
+        state.enqueue_notification(target, body, f"{key}:notice:{target}", repo=repo,
+                                   number=issue if target == "user" else None, release=True)
+
+
+def enqueue_release_pause(state, repo, record, pause, *, comment=False):
+    version, target, issue = (record.get(field) for field in ("version", "target", "issue"))
+    step, reason = pause.get("step") or "release", pause["reason"]
+    label = f"{repo} v{version}" if version else repo
+    body = f"{label} 发版已暂停。步骤 {step}。{clean_detail(reason)}。"
+    released = state.released_get(repo, version) if step == "verify-install" and version else None
+    evidence, url = None, release_issue_url(repo, issue)
+    if released is not None:
+        evidence = release_evidence(state, repo, version, released, issue=issue)
+        body += f"涉及的已发版本 v{version}（{evidence}）。"
+    elif url:
+        body += f"发版 issue {url}。"
+    identity = digest(json.dumps([body, pause.get("waitingSince") or record.get("since")], ensure_ascii=False))
+    key = f"{repo}:release:{target}:{version or '-'}:{step}:pause:{identity}"
+    enqueue_release_notice(state, repo, key, ["user", *(record.get("notify") or [])], body,
+                           issue=issue if comment else None)
+    return evidence
+
+
+def report_failure(state, repo, number, stage, detail, ledger, *, version=None, ledger_events=None):
     detail = clean_detail(detail)
+    if stage == "release":
+        repo = release_gate.canonical_repo(repo)
+        record = state.released_get(repo, version)
+        key = f"{repo}:release:{(record or {}).get('target', '-')}:{version}:report-failure:{digest(detail)}"
+        if state.is_done(key):
+            return
+        evidence = (release_evidence(state, repo, version, record) if record is not None else "没有这个版本的发版记录")
+        enqueue_release_notice(state, repo, key, ["user"], f"{repo} v{version} 发版问题：{detail}。{evidence}。")
+        added = state.intend(key, dict(action="report-release-failure", repo=repo, version=version))
+        if added or (ledger_events is not None and not any(isinstance(row, dict) and row.get("key") == key
+                                                          for row in ledger_events(strict=True))):
+            ledger(dict(event="release_failure_reported", repo=repo, version=version, pr=number, key=key,
+                        detail=detail, evidence=evidence, at=state.now().isoformat()))
+        state.mark_done(key)
+        return
     target = f"{repo}#{number}" if number else repo
     recovery = f"解决「{stage}」的问题后重试该步骤"
     record = state.get_pr(repo, number) or {}
@@ -639,8 +705,10 @@ class Watch:
         if pr:
             self.pr_pause(io, repo, number, pr, key + ":pause", reason, recovery, user=True, session=bool(notify))
         else:
-            self.notice(key, repo, number, "user", f"{repo} 的主干 CI 已暂停。{reason}。{recovery}。")
-            self.notice(key, repo, number, notify, f"{repo} 的主干 CI 已暂停。{reason}。{recovery}。")
+            body = f"{repo} 的主干 CI 已暂停。{reason}。{recovery}。" + self.main_release_evidence(
+                io, repo, fields["headSha"])
+            self.notice(key, repo, number, "user", body)
+            self.notice(key, repo, number, notify, body)
         fields["pause"] = self.paused(reason, recovery)
         return "paused"
 
@@ -707,6 +775,19 @@ class Watch:
         self.state.mark_done(effect_key)
         return number
 
+    def main_release_evidence(self, io, repo, head):
+        candidates = []
+        for version, release in self.state.released_versions(repo).items():
+            if release.get("ready") is True and release.get("target"):
+                parsed = release_gate.parse_version_tag(f"v{version}")
+                if parsed is not None:
+                    candidates.append((parsed, version, release))
+        for _, version, release in sorted(candidates, reverse=True):
+            target = release["target"]
+            if target == head or io.release_is_ancestor(repo, target, head):
+                return f"涉及的已发版本 v{version}（{release_evidence(self.state, repo, version, release)}）。"
+        return ""
+
     def finish_main_red(self, io, key, intent):
         repo, run_id, attempt, base = (intent[field] for field in ("repo", "run_id", "attempt", "base"))
         fields = dict(intent["fields"])
@@ -722,7 +803,8 @@ class Watch:
                     lambda: self.narrow(io, repo, base, number, self.state), issue=number)
         self.notice(key, repo, number, "user",
                     f"{repo} 的主干 CI 测试失败，已收紧仓库并关闭排队的自动合并。"
-                    f"请查看降级 issue https://github.com/{repo}/issues/{number}。")
+                    f"请查看降级 issue https://github.com/{repo}/issues/{number}。"
+                    + self.main_release_evidence(io, repo, head))
         self.state.set_run(repo, run_id, attempt, **fields, state="red-classified")
         self.state.mark_done(key)
         return fields
@@ -821,8 +903,10 @@ class Watch:
         if not any(flow.bot_issue(comment, bot) and marker in (comment.get("body") or "") for comment in comments):
             io.api(path, "POST", {"body": flow.defang(body) + "\n\n" + marker})
 
-    def deliver_notifications(self):
+    def deliver_notifications(self, *, releases_only=False):
         for item in self.state.pending_notifications():
+            if releases_only and not item.get("release"):
+                continue
             try:
                 self.deliver(item)
             except WATCH_ERRORS as exc:
@@ -868,7 +952,8 @@ class Watch:
     def release_comment(self, io, repo, record, engine):
         issue = record["issue"]
         bot = io.bot_identity()
-        start = engine._start(io.release_issue(repo, issue), bot)
+        pause = record.get("pause") or {}
+        start = engine._start(io.release_issue(repo, issue), bot, allow_closed=pause.get("finishing") is True)
         target, version = record.get("target"), record.get("version")
         if (start.get("target"), start.get("version"), release_gate.canonical_repo(start.get("repo", ""))) != (
                 target, version, repo):
@@ -895,7 +980,6 @@ class Watch:
                         identifiers[-1])
         intent = (self.state.get_release_intent(f"{repo}:release:{target}:{version}:{step}:execute")
                   if step in engine.LOCAL_RELEASE_STEPS else None)
-        pause = record.get("pause") or {}
         require_step = bool(pause.get("interrupted") or (intent and not intent["done"]))
         intent = intent or {}
         after = max(checklist_id, intent.get("afterCommentId") or 0, intent.get("resumeCommentId") or 0)
@@ -907,7 +991,7 @@ class Watch:
         since = timestamp(since).replace(microsecond=0) if since else None
 
         def accepted(comment, edited_at):
-            if (not require_step and checklist["route"] == "confirm"
+            if (not require_step and checklist["route"] in ("confirm", "human")
                     and release_gate.parse_confirmation(comment, last_edited_at=edited_at,
                                                         **confirmation)["status"] == "accepted"):
                 return True
@@ -945,9 +1029,10 @@ class Watch:
                             and self.state.now() - timestamp(record["since"]) > RELEASE_HUMAN_TIMEOUT):
                         reason = "等用户确认已超过 24 小时"
                         now = self.state.now().isoformat()
-                        self.state.set_release(repo, state="paused", since=now,
-                                               pause=dict(step=record.get("step"), reason=reason, at=now,
-                                                          waitingSince=record["since"]))
+                        pause = dict(step=record.get("step"), reason=reason, at=now, waitingSince=record["since"])
+                        with self.state.lock(wait_seconds=RELEASE_STATE_WAIT):
+                            enqueue_release_pause(self.state, repo, record, pause, comment=True)
+                            self.state.set_release(repo, state="paused", since=now, pause=pause)
                         self.event(f"{repo}:{record.get('issue')}:{record['since']}:watch-release-timeout",
                                    "watch-release-timeout", repo=repo, issue=record.get("issue"), reason=reason)
                         continue
@@ -1017,7 +1102,7 @@ class Watch:
                 except WATCH_ERRORS as exc:
                     reason, recovery = self.error(repo, "主干巡检", exc, io=io)
                     self.state.set_repo(repo, pause=self.paused(reason, recovery))
-            self.deliver_notifications()
+        self.deliver_notifications(releases_only=snapshot["frozen"])
 
         for repo, cursor in cursors.items():
             if cursor is not None:
