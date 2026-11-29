@@ -14,6 +14,17 @@ ENTRY = ROOT / "pipeline" / "entry.py"
 
 
 class TemplatesTest(unittest.TestCase):
+    def test_plugin_auto_builds_only_a_local_tag_and_keeps_post_release_steps(self):
+        pipeline = model.resolve({"extends": "plugin-auto"})
+        self.assertEqual(pipeline["class"], "plugin")
+        steps = {step["id"]: step for step in pipeline["steps"]}
+        self.assertEqual(steps["tag-and-release"]["at"], "release")
+        self.assertTrue(steps["tag-and-release"]["run"].endswith(" release_publish"))
+        self.assertEqual(steps["tag-and-release"]["evidence"], ["stdout"])
+        self.assertEqual(steps["impact"]["stop_if"], "exit != 0")
+        self.assertTrue({"install-local", "verify-install", "record"} <= steps.keys())
+        self.assertTrue({"push-tag", "await-release"}.isdisjoint(steps))
+
     def test_templates_load_resolve_and_declare_capabilities(self):
         for name, rollback in (("plugin", False), ("npm", False), ("site", True)):
             with self.subTest(template=name):
