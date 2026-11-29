@@ -15,7 +15,7 @@
 - [x] Task 4：引擎新入口、资格、新模板与清单
   - 验证：R9（TargetOrderTest）、R16
   - 文件：`pipeline/engine.py`、`pipeline/templates/plugin-auto.yml`、`orchestrator/cli.py`、`tests/test_engine.py`、`tests/test_pipeline.py`
-- [ ] Task 5：建 tag、推 tag、等 Release 守卫步骤
+- [x] Task 5：建 tag、推 tag、等 Release 守卫步骤
   - 验证：R6、R7、R8
   - 文件：`pipeline/engine.py`、`orchestrator/cli.py`、`orchestrator/token.py`、`tests/test_engine.py`、`tests/test_release_checkout.py`
 - [ ] Checkpoint 2（gate）：推送并开实现 PR 一（Task 1～5），用户说「合并」

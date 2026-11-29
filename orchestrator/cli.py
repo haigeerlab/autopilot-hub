@@ -6,7 +6,7 @@
     python3 -B orchestrator/cli.py authorize --repo owner/name --revoke
     python3 -B orchestrator/cli.py followups --repo haigeerlab/autopilot-sandbox --pr 1 [--json]
     python3 -B orchestrator/cli.py batch --repo haigeerlab/autopilot-sandbox [--dry-run]
-    python3 -B orchestrator/cli.py release --repo haigeerlab/autopilot-sandbox --target SHA [--dry-run]
+    python3 -B orchestrator/cli.py release --repo haigeerlab/autopilot-sandbox --target SHA [--version V] [--dry-run]
     python3 -B orchestrator/cli.py release --repo haigeerlab/autopilot-sandbox --tag v1.0.0
     python3 -B orchestrator/cli.py release --repo haigeerlab/autopilot-sandbox --resume 9 [--confirm "..."]
 
@@ -67,6 +67,8 @@ WATCH = dict(WRITE, contents="read", statuses="read", actions="write")
 WATCH_DISABLE = {"contents": "write", "pull_requests": "write"}
 WATCH_NARROW = {"contents": "write", "pull_requests": "write"}
 READ = {"contents": "read", "pull_requests": "read", "issues": "read"}
+RELEASE_TAG = {"contents": "write"}
+RELEASE_READ = {"actions": "read", "contents": "read"}
 
 
 def _newest(cache, minimum, rel):
@@ -183,15 +185,63 @@ def verification_plugin():
     return root
 
 
-def _git_env(token):
+def _git_env(token, environment=None):
     auth = base64.b64encode(("x-access-token:%s" % token).encode()).decode()
-    return dict(_clean_env(), GIT_CONFIG_COUNT="1", GIT_TERMINAL_PROMPT="0",
+    return dict(_clean_env() if environment is None else environment, GIT_CONFIG_COUNT="1", GIT_TERMINAL_PROMPT="0",
                 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
                 GIT_CONFIG_VALUE_0="AUTHORIZATION: basic %s" % auth)
 
 
 def _clean_env():
     return {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")}
+
+
+def _isolated_release_env(source, home):
+    """Build the release clone's environment without inheriting credentials or Git configuration."""
+    return dict({key: source[key] for key in SAFE_ENV if key in source},
+                HOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false", SSH_ASKPASS="/bin/false")
+
+
+def _release_command_env(environment, version, repo, issue, target):
+    env = dict(environment, AUTOPILOT_VERSION=version, AUTOPILOT_REPO=repo,
+               AUTOPILOT_RELEASE_ISSUE=str(issue), AUTOPILOT_HUB=HUB)
+    if target is not None:
+        env.update(AUTOPILOT_RELEASE_VERSION=version, AUTOPILOT_RELEASE_TARGET=target)
+    return env
+
+
+def _release_command(root, command, environment, version, repo, issue, target):
+    env = _release_command_env(environment, version, repo, issue, target)
+    try:
+        result = subprocess.run(["/bin/sh", "-c", command], cwd=root, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                errors="replace", stdin=subprocess.DEVNULL, timeout=RELEASE_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        output = error.output or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        return {"exit": 124, "output": output + "\n命令超过 30 分钟，已停止"}
+    except OSError as error:
+        raise flow.Stop("release", "发布命令无法启动：%s" % error) from error
+    return {"exit": result.returncode, "output": result.stdout}
+
+
+def _release_file_evidence(root, path):
+    """Hash an existing file only when its resolved path stays inside the clone."""
+    root = Path(root).resolve()
+    try:
+        artifact = (root / path).resolve()
+        relative = artifact.relative_to(root)
+        if not artifact.is_file():
+            return None
+        digest = hashlib.sha256()
+        with artifact.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return {"path": relative.as_posix(), "sha256": digest.hexdigest()}
 
 
 def _stop_delegate_group(process):
@@ -405,38 +455,10 @@ class Work:
         """Run at the pinned release commit with combined output and no GitHub tokens."""
         # Steps intentionally have no hub credentials for git push: release preparation
         # only creates local commits. Authentication stays in git_env for hub Git calls.
-        env = dict(_clean_env(), AUTOPILOT_VERSION=version, AUTOPILOT_REPO=repo,
-                   AUTOPILOT_RELEASE_ISSUE=str(issue), AUTOPILOT_HUB=HUB)
-        if target is not None:
-            env.update(AUTOPILOT_RELEASE_VERSION=version, AUTOPILOT_RELEASE_TARGET=target)
-        try:
-            result = subprocess.run(["/bin/sh", "-c", command], cwd=self.root, env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    errors="replace", stdin=subprocess.DEVNULL, timeout=RELEASE_TIMEOUT)
-        except subprocess.TimeoutExpired as error:
-            output = error.output or ""
-            if isinstance(output, bytes):
-                output = output.decode("utf-8", errors="replace")
-            return {"exit": 124, "output": output + "\n命令超过 30 分钟，已停止"}
-        except OSError as error:
-            raise flow.Stop("release", "发布命令无法启动：%s" % error) from error
-        return {"exit": result.returncode, "output": result.stdout}
+        return _release_command(self.root, command, _clean_env(), version, repo, issue, target)
 
     def file_evidence(self, path):
-        """Hash an existing file only when its resolved path stays inside the clone."""
-        root = Path(self.root).resolve()
-        try:
-            artifact = (root / path).resolve()
-            relative = artifact.relative_to(root)
-            if not artifact.is_file():
-                return None
-            digest = hashlib.sha256()
-            with artifact.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except (OSError, ValueError, RuntimeError):
-            return None
-        return {"path": relative.as_posix(), "sha256": digest.hexdigest()}
+        return _release_file_evidence(self.root, path)
 
     def base_view(self):
         """Run spec-guard's map view on the fetched base commit; None if unavailable."""
@@ -623,12 +645,42 @@ class Work:
         return report if isinstance(report, dict) else {"execution_status": "failed"}
 
 
+class ReleaseClone:
+    """An independent Git directory with a scrubbed environment."""
+
+    def __init__(self, root, environment, step, timeout):
+        self.root, self.environment, self.step = str(root), environment, step
+        self.deadline = None if timeout is None else time.monotonic() + timeout
+
+    def git(self, *args, environment=None):
+        command = ["git", "-C", self.root, "--no-replace-objects", *args]
+        operation = args[2] if args[0] == "-c" else args[0]
+        timeout = 300 if self.deadline is None else min(300, self.deadline - time.monotonic())
+        try:
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            result = subprocess.run(command, env=self.environment if environment is None else environment,
+                                    capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                                    timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise flow.Stop(self.step, f"git {operation} 超时") from error
+        if result.returncode:
+            raise flow.Stop(self.step, f"git {operation} 失败：{result.stderr.strip()[:300]}")
+        return result.stdout
+
+    def run_release(self, command, version, repo, issue, *, target):
+        return _release_command(self.root, command, self.environment, version, repo, issue, target)
+
+    def file_evidence(self, path):
+        return _release_file_evidence(self.root, path)
+
+
 class LocalIO:
     def __init__(self, token, delegate, *, automerge_target=None):
         self.token, self.delegate = token, delegate
         self.automerge_target = automerge_target
 
-    def api(self, path, method="GET", body=None, *, graphql_rejection=False, paginate=True):
+    def api(self, path, method="GET", body=None, *, graphql_rejection=False, paginate=True, timeout=60):
         args = ["gh", "api", path, "--method", method]
         if method == "GET" and paginate:
             args.append("--paginate")
@@ -636,7 +688,7 @@ class LocalIO:
             args += ["--input", "-"]
         try:
             r = subprocess.run(args, input=json.dumps(body) if body is not None else None, capture_output=True,
-                               text=True, timeout=60, env=dict(os.environ, GH_TOKEN=self.token))
+                               text=True, timeout=timeout, env=dict(os.environ, GH_TOKEN=self.token))
         except subprocess.TimeoutExpired as error:
             raise ApiError(f"{method} {path} 超时") from error
         if r.returncode != 0:
@@ -778,6 +830,76 @@ class LocalIO:
             work.git("checkout", "-q", "--detach", commit)
             yield work
 
+    @staticmethod
+    def _release_origin(repo):
+        return f"https://github.com/{repo}"
+
+    @contextlib.contextmanager
+    def _release_git(self, step, *, target=None, bare=False, timeout=None):
+        with tempfile.TemporaryDirectory(prefix=f"autopilot-{step}-") as tmp:
+            home, root = Path(tmp) / "home", Path(tmp) / "repo"
+            home.mkdir(mode=0o700)
+            root.mkdir()
+            clone = ReleaseClone(root, _isolated_release_env(os.environ, home), step, timeout)
+            options = ["--bare"] if bare else []
+            if target is not None and len(target) == 64:
+                options.append("--object-format=sha256")
+            clone.git("init", "-q", "--template=", *options)
+            yield clone
+
+    @contextlib.contextmanager
+    def release_tag_checkout(self, repo, target):
+        """Prepare clone A, fetching with read credentials before running any repository code."""
+        with self._release_git("tag-and-release", target=target) as clone:
+            clone.git("fetch", "-q", "--no-tags", "--no-recurse-submodules", self._release_origin(repo),
+                      target, "+refs/tags/*:refs/tags/*", environment=_git_env(self.token, clone.environment))
+            clone.git("checkout", "-q", "--detach", target)
+            yield clone
+
+    @staticmethod
+    def _release_ls_remote(clone, version, environment):
+        ref = f"refs/tags/v{version}"
+        peeled = ref + "^{}"
+        output = clone.git("ls-remote", "origin", ref, peeled, environment=environment)
+        objects = {}
+        for line in output.splitlines():
+            oid, _, name = line.partition("\t")
+            if name not in (ref, peeled) or not engine.SHA.fullmatch(oid) or name in objects:
+                raise flow.Stop(clone.step, f"远端 tag v{version} 返回了无法核对的引用")
+            objects[name] = oid.lower()
+        if not objects:
+            return None
+        if ref not in objects:
+            raise flow.Stop(clone.step, f"远端 tag v{version} 只有解引用提交，缺少 tag 对象")
+        return objects[ref], objects.get(peeled, objects[ref])
+
+    def release_remote_tag(self, repo, version, *, timeout=None):
+        with self._release_git("remote-tag", bare=True, timeout=timeout) as clone:
+            clone.git("remote", "add", "origin", self._release_origin(repo))
+            return self._release_ls_remote(clone, version, _git_env(self.token, clone.environment))
+
+    def release_push_tag(self, repo, version, target, source, tag_object, before_push):
+        """Import only the validated object into clone B, then push one ref with a short-lived token."""
+        with self._release_git("push-tag", target=target, bare=True) as clone:
+            clone.git("remote", "add", "origin", self._release_origin(repo))
+            clone.git("fetch", "--no-tags", "--no-recurse-submodules", source.root, tag_object)
+            if (clone.git("rev-parse", "--verify", "FETCH_HEAD").strip() != tag_object
+                    or clone.git("cat-file", "-t", tag_object).strip() != "tag"
+                    or clone.git("rev-parse", "--verify", f"{tag_object}^{{commit}}").strip() != target):
+                raise flow.Stop("push-tag", "推送克隆中的 tag 对象或目标提交与隔离克隆不一致")
+            try:
+                token = tokens.mint(repo, RELEASE_TAG)
+            except (tokens.TokenError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+                raise flow.Stop("push-tag", "无法取得版本 tag 推送令牌") from error
+            try:
+                environment = _git_env(token, clone.environment)
+                before_push()
+                clone.git("-c", "core.hooksPath=/dev/null", "push", "--no-verify", "origin",
+                          f"{tag_object}:refs/tags/v{version}", environment=environment)
+                return self._release_ls_remote(clone, version, environment)
+            finally:
+                tokens.revoke(token)
+
     @contextlib.contextmanager
     def release_read_io(self, repo):
         """Use a read-only token for the new entry's Actions, PR and check facts."""
@@ -789,6 +911,29 @@ class LocalIO:
             yield LocalIO(token, None)
         finally:
             tokens.revoke(token)
+
+    @contextlib.contextmanager
+    def release_await_io(self, repo):
+        """Read release-tag workflow runs, the Release and its remote tag."""
+        try:
+            token = tokens.mint(repo, RELEASE_READ)
+        except (tokens.TokenError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+            raise flow.Stop("await-release", "无法取得 Release 读取令牌") from error
+        try:
+            yield LocalIO(token, None)
+        finally:
+            tokens.revoke(token)
+
+    def release_workflow_runs(self, repo, *, timeout):
+        path = f"repos/{repo}/actions/workflows/release-tag.yml/runs"
+        result = self.api(f"{path}?event=push&per_page=100", timeout=min(timeout, 60))
+        return watch.pages(result, "workflow_runs")
+
+    def release_by_tag(self, repo, version, *, timeout):
+        try:
+            return self.api(f"repos/{repo}/releases/tags/v{version}", paginate=False, timeout=min(timeout, 60))
+        except NotFound:
+            return None
 
     def release_push_runs(self, repo, base_ref, target):
         branch = quote(base_ref, safe="")
@@ -810,8 +955,29 @@ class LocalIO:
 
     @staticmethod
     def release_history(repo):
-        # Task 6 will read lastReleasedSha and the repository's ready version records.
-        return None, {}
+        # Task 6 will supply lastReleasedSha after installation and finishing.
+        return None, WatchState(STATE).released_versions(repo)
+
+    @staticmethod
+    def release_intent_get(repo, version, target, tag_object):
+        return WatchState(STATE).release_intent_get(repo, version, target, tag_object)
+
+    @staticmethod
+    def release_intent_put(repo, version, record):
+        with WatchState(STATE).lock(wait_seconds=WATCH_LOCK_WAIT) as state:
+            state.release_intent_put(repo, version, record)
+
+    @staticmethod
+    def released_get(repo, version):
+        return WatchState(STATE).released_get(repo, version)
+
+    @staticmethod
+    def released_put(repo, version, record):
+        with WatchState(STATE).lock(wait_seconds=WATCH_LOCK_WAIT) as state:
+            return state.released_put(repo, version, record)
+
+    monotonic = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
 
     def release_tag_target(self, repo, tag):
         path = f"repos/{repo}/git"
@@ -1721,8 +1887,8 @@ def main(argv=None):
     st.add_argument("--json", action="store_true")
     rel = sub.add_parser("release", help="按流程发布，用跟踪 issue 留证据并支持续跑")
     rel.add_argument("--repo", required=True, help="owner/name")
-    target = rel.add_mutually_exclusive_group(required=True)
-    target.add_argument("--version", help="旧入口使用的发布版本")
+    target = rel.add_mutually_exclusive_group()
+    rel.add_argument("--version", help="旧入口的发布版本，或与 --target 自动计算出的版本比对")
     target.add_argument("--target", metavar="SHA", help="从固定的完整提交 SHA 发起试点发版")
     target.add_argument("--tag", metavar="vX.Y.Z", help="核对人批交接使用的远端版本 tag")
     target.add_argument("--resume", type=int, help="续跑的跟踪 issue 号")

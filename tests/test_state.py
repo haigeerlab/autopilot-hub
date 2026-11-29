@@ -45,6 +45,39 @@ class WatchStateTest(unittest.TestCase):
         })
         self.assertFalse(self.path.exists())
 
+    def test_release_intent_and_released_record_persist_across_processes(self):
+        from orchestrator import cli
+
+        self.state.set_repo(REPO, cursor=11)
+        self.state.intend("existing-intent", {"action": "existing"})
+        script = """
+import sys
+from orchestrator.state import WatchState
+state = WatchState(sys.argv[1])
+state.release_intent_put("Owner/Repo", "1.2.3", {
+    "target": "a" * 40, "tagObject": "b" * 40,
+    "pushedAt": "2026-11-27T08:00:00+00:00", "done": False,
+})
+"""
+        subprocess.run([sys.executable, "-B", "-c", script, str(self.directory)], check=True, capture_output=True)
+        intent = {"target": HEAD, "tagObject": BASE, "pushedAt": STAMP, "done": False}
+        with mock.patch.object(cli, "STATE", str(self.directory)):
+            io = cli.LocalIO("outer", None)
+            self.assertEqual(io.release_intent_get("OWNER/REPO", "1.2.3", HEAD, BASE), intent)
+            record = {"target": HEAD, "tagObject": BASE, "pushedBy": "hub", "pushedAt": STAMP}
+            self.assertEqual(io.released_put(REPO, "1.2.3", record), record)
+            ready = dict(record, ready=True, releaseUrl="https://example.com/release", runId=7, attempt=2)
+            self.assertEqual(io.released_put(REPO, "1.2.3", ready), ready)
+            self.assertEqual(cli.LocalIO("outer", None).released_get("Owner/Repo", "1.2.3"), ready)
+            self.assertEqual(io.release_history(REPO), (None, {"1.2.3": ready}))
+            self.assertEqual(io.release_intent_get(REPO, "1.2.3", HEAD, BASE), dict(intent, done=True))
+        disk = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["repos"], {REPO: {"cursor": 11}})
+        self.assertEqual(disk["intents"], {"existing-intent": {"action": "existing"}})
+        self.assertEqual(disk["released"], {REPO: {"1.2.3": ready}})
+        key = f"{REPO}:release:{HEAD}:1.2.3:push-tag:push:{BASE}"
+        self.assertEqual(disk["releasePushIntents"], {key: dict(intent, done=True)})
+
     def test_lock_is_exclusive_and_released_on_exception(self):
         other = self.open_state()
         with self.assertRaisesRegex(RuntimeError, "stop"):

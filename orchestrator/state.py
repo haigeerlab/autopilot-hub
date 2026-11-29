@@ -79,7 +79,7 @@ class WatchState:
         if not isinstance(data, dict):
             raise StateCorruptError(f"Expected a JSON object in {self.path}")
         fields = {key: type(value) for key, value in defaults.items()}
-        fields.update(heartbeat=(str, type(None)), intents=dict)
+        fields.update(heartbeat=(str, type(None)), intents=dict, released=dict, releasePushIntents=dict)
         for key, expected in fields.items():
             if key in data and not isinstance(data[key], expected):
                 raise StateCorruptError(f"Invalid {key} field in {self.path}")
@@ -235,6 +235,44 @@ class WatchState:
 
     def pending_intents(self):
         return self.read().get("intents", {})
+
+    @staticmethod
+    def _release_intent_key(repo, version, target, tag_object):
+        return f"{repo.casefold()}:release:{target}:{version}:push-tag:push:{tag_object}"
+
+    def release_intent_get(self, repo, version, target, tag_object):
+        key = self._release_intent_key(repo, version, target, tag_object)
+        return self.read().get("releasePushIntents", {}).get(key)
+
+    def release_intent_put(self, repo, version, record):
+        key = self._release_intent_key(repo, version, record["target"], record["tagObject"])
+        with self._locked_snapshot() as data:
+            if version in data.get("released", {}).get(repo.casefold(), {}):
+                raise ValueError(f"v{version} 已有远端发布记录，不能再推送")
+            data.setdefault("releasePushIntents", {})[key] = record
+            self._write(data)
+
+    def released_versions(self, repo):
+        return self.read().get("released", {}).get(repo.casefold(), {})
+
+    def released_get(self, repo, version):
+        return self.released_versions(repo).get(version)
+
+    def released_put(self, repo, version, record):
+        with self._locked_snapshot() as data:
+            versions = data.setdefault("released", {}).setdefault(repo.casefold(), {})
+            previous = versions.get(version)
+            if previous is not None and any(previous.get(key) != record.get(key) for key in ("target", "tagObject")):
+                raise ValueError(f"v{version} 的远端 tag 与已记录的发布不一致")
+            if record["pushedBy"] == "hub":
+                key = self._release_intent_key(repo, version, record["target"], record["tagObject"])
+                intent = data.get("releasePushIntents", {}).get(key)
+                if intent is None or intent["pushedAt"] != record["pushedAt"]:
+                    raise ValueError(f"v{version} 的推送意图与发布记录不一致")
+                intent["done"] = True
+            versions[version] = dict(previous or {}, **record)
+            self._write(data)
+            return versions[version]
 
     def _complete(self, data, key):
         if key not in data["done"]:

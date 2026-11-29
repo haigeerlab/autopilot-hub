@@ -1,4 +1,4 @@
-"""Release engine tests: all GitHub, clone and command I/O is fake."""
+"""Release engine tests with fake GitHub I/O and offline Git fixtures."""
 import base64
 import contextlib
 import copy
@@ -7,6 +7,8 @@ import io as text_io
 import json
 import os
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +25,10 @@ PILOT = "haigeerlab/autopilot-sandbox"
 COMMIT = "a" * 40
 NOW = "2026-11-22T01:00:00Z"
 BOT = {"id": 123, "login": "autopilot[bot]", "app_slug": "autopilot"}
+TAG_OBJECT = "f" * 40
+VERSION = "1.3.0"
+VERSION_REF = f"refs/tags/v{VERSION}"
+RELEASE_URL = f"https://github.com/{PILOT}/releases/tag/v{VERSION}"
 
 
 def authored(body, **changes):
@@ -790,13 +796,24 @@ class CLIIntegrationTest(unittest.TestCase):
         revoke.assert_called_once()
 
     def test_cli_rejects_mixed_entries_and_malformed_new_arguments(self):
-        for options in (["--target", COMMIT, "--version", "1"], ["--tag", "v1.2.3", "--resume", "9"],
+        for options in (["--tag", "v1.2.3", "--version", "1"], ["--tag", "v1.2.3", "--resume", "9"],
+                        ["--resume", "9", "--version", "1"],
                         ["--target", "main"], ["--tag", "1.2.3"]):
             with self.subTest(options=options):
                 code, _, _, mint, revoke = self.invoke(options, TargetIO(), repo=PILOT)
                 self.assertEqual(code, 2)
                 mint.assert_not_called()
                 revoke.assert_not_called()
+
+    def test_cli_target_checks_optional_version_against_calculated_version(self):
+        for supplied, expected in (("v1.3.0", 0), ("1.2.3", 1)):
+            with self.subTest(version=supplied):
+                io = TargetIO()
+                code, output, errors, _, _ = self.invoke([
+                    "--target", COMMIT, "--version", supplied, "--dry-run"], io, repo=PILOT)
+                self.assertEqual(code, expected, errors)
+                self.assertIn("发布预演完成" if expected == 0 else "算出的版本 1.3.0 不一致", output)
+                self.assertEqual(io.writes(), [])
 
 
 class LocalReleaseIOTest(unittest.TestCase):
@@ -1087,6 +1104,27 @@ class TargetWork(FakeWork):
         return super().run_release(command, version, repo, issue)
 
 
+class FakeTagClone(FakeWork):
+    def __init__(self, io):
+        super().__init__(io)
+        self.built = False
+
+    def run_release(self, command, version, repo, issue, *, target):
+        self.io.isolated_commands.append((command, version, repo, issue, target))
+        self.built = self.io.valid_tag
+        self.io.on_tag()
+        return {"exit": 0, "output": "published locally\n"}
+
+    def git(self, *args):
+        if args[0] == "for-each-ref":
+            return f"{VERSION_REF} {TAG_OBJECT}\n" if self.built else ""
+        if args == ("cat-file", "-t", TAG_OBJECT):
+            return "tag\n"
+        if args == ("rev-parse", "--verify", f"{TAG_OBJECT}^{{commit}}"):
+            return COMMIT + "\n"
+        raise AssertionError(args)
+
+
 class TargetIO(FakeIO):
     def __init__(self):
         super().__init__()
@@ -1125,6 +1163,13 @@ class TargetIO(FakeIO):
                           "bypass_actors": [{"actor_type": "Integration", "actor_id": 42},
                                             {"actor_type": "User", "actor_id": 7}]}]
         self.ranges, self.fact_targets, self.edits_read, self.edits = [], [], [], {}
+        self.valid_tag, self.on_tag = False, lambda: None
+        self.tag_clones, self.isolated_commands, self.tag_pushes = [], [], []
+        self.remote_tag, self.push_error, self.push_readback = None, None, None
+        self.push_intents, self.releases = {}, {}
+        self.release_runs, self.run_queries = [], []
+        self.release_details = {"tag_name": f"v{VERSION}", "name": f"Release v{VERSION}", "html_url": RELEASE_URL}
+        self.sleeps, self.elapsed = [], 0
 
     @staticmethod
     def workflow_run(**updates):
@@ -1142,6 +1187,63 @@ class TargetIO(FakeIO):
 
     def release_tag_target(self, repo, tag):
         return dict(self.tags).get(tag)
+
+    def release_remote_tag(self, repo, version, *, timeout=None):
+        return self.remote_tag
+
+    @contextlib.contextmanager
+    def release_tag_checkout(self, repo, target):
+        clone = FakeTagClone(self)
+        self.tag_clones.append(clone)
+        yield clone
+
+    def release_push_tag(self, repo, version, target, clone, tag_object, before_push):
+        self.assert_built_tag(clone)
+        before_push()
+        intent = self.release_intent_get(repo, version, target, tag_object)
+        self.tag_pushes.append((clone, tag_object, copy.deepcopy(intent)))
+        if self.push_error:
+            raise self.push_error
+        self.remote_tag = tag_object, target
+        return self.push_readback or self.remote_tag
+
+    @staticmethod
+    def assert_built_tag(clone):
+        if not clone.built:
+            raise AssertionError("push must receive a clone containing a validated tag")
+
+    def release_intent_get(self, repo, version, target, tag_object):
+        return copy.deepcopy(self.push_intents.get((repo, version, target, tag_object)))
+
+    def release_intent_put(self, repo, version, record):
+        self.push_intents[(repo, version, record["target"], record["tagObject"])] = copy.deepcopy(record)
+
+    def released_get(self, repo, version):
+        return copy.deepcopy(self.releases.get((repo, version)))
+
+    def released_put(self, repo, version, record):
+        self.releases.setdefault((repo, version), {}).update(record)
+        if record["pushedBy"] == "hub":
+            self.push_intents[(repo, version, record["target"], record["tagObject"])]["done"] = True
+        return self.released_get(repo, version)
+
+    @contextlib.contextmanager
+    def release_await_io(self, repo):
+        yield self
+
+    def release_workflow_runs(self, repo, *, timeout):
+        self.run_queries.append((repo, timeout))
+        return self.release_runs
+
+    def release_by_tag(self, repo, version, *, timeout):
+        return self.release_details
+
+    def monotonic(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.elapsed += seconds
 
     def release_app_id(self, slug):
         return {"autopilot": 42, "source": 88}.get(slug)
@@ -1182,6 +1284,9 @@ class TargetIO(FakeIO):
                 return [self.pr]
             if path.endswith("/issues/12/comments?per_page=100"):
                 return self.pr_comments
+            if "/issues/comments/" in path:
+                self.calls.append((method, path, body))
+                return copy.deepcopy(next(c for c in self.comments if c["id"] == int(path.rsplit("/", 1)[1])))
             if path.endswith("/pulls/12/files?per_page=100"):
                 return [{"filename": "src/file.py"}]
             if path.endswith("/pulls?state=all&per_page=100"):
@@ -1278,7 +1383,7 @@ class TargetOrderTest(unittest.TestCase):
                                 ({"target": None, "tag": "v8.0.0"}, "找不到"),
                                 ({"tag": "v1.2.3"}, "互斥"),
                                 ({"target": "main"}, "SHA"),
-                                ({"version": "1.2.3"}, "互斥"),
+                                ({"target": None, "tag": "v1.2.3", "version": "1.2.3"}, "互斥"),
                                 ({"confirm": "应该执行"}, "只用于续跑")):
             with self.subTest(options=options):
                 result = self.start(**options)
@@ -1451,26 +1556,27 @@ class TargetOrderTest(unittest.TestCase):
         self.assertEqual(self.resume()["result"], "stopped")
         self.assertNotIn("release_publish", " ".join(r[0] for r in self.io.ran))
 
-    def test_tag_placeholder_calls_no_repository_command_for_that_step(self):
+    def test_tag_guard_runs_the_publish_command_in_its_own_checkout(self):
         result = self.start()
         self.assertEqual(result["result"], "stopped", result)
-        self.assertIn("守卫步骤尚未接入", result["reason"])
+        self.assertIn("必须新增", result["reason"])
         self.assertEqual(self.io.records()[-1]["id"], "tag-and-release")
         self.assertEqual([r["id"] for r in self.io.records() if r["status"] == "done"],
                          ["impact", "full-test", "prepare", "approve"])
         self.assertEqual([r[0] for r in self.io.ran], [s["run"] for s in self.io.pipeline["steps"][:4]])
+        self.assertEqual(self.io.isolated_commands, [(self.io.pipeline["steps"][4]["run"], VERSION, PILOT, 9, COMMIT)])
 
-    def test_internal_push_and_await_placeholders_never_execute_shell_commands(self):
+    def test_internal_push_and_await_guards_never_execute_pipeline_shell_commands(self):
+        self.io.valid_tag = True
+        self.io.release_runs = [self.io.workflow_run(head_branch=f"v{VERSION}", created_at=NOW, conclusion="failure")]
         self.start()
-        ran = list(self.io.ran)
-        for guard in ("push-tag", "await-release"):
-            with self.subTest(guard=guard):
-                done = dict(self.io.records()[-1], status="done", reason=None)
-                self.io.comments.append(authored(block(engine.STEP, done), id=len(self.io.comments) + 1))
-                result = self.resume()
-                self.assertIn("守卫步骤尚未接入", result["reason"])
-                self.assertEqual(self.io.records()[-1]["id"], guard)
-                self.assertEqual(self.io.ran, ran)
+        self.assertEqual([(r["id"], r["status"]) for r in self.io.records()[-2:]],
+                         [("push-tag", "done"), ("await-release", "stopped")])
+        self.assertIn("failure", self.io.records()[-1]["reason"])
+        self.assertEqual([r[0] for r in self.io.ran], [s["run"] for s in self.io.pipeline["steps"][:4]])
+        self.assertEqual(len(self.io.isolated_commands), 1)
+        self.assertEqual(len(self.io.tag_pushes), 1)
+        self.assertEqual(len(self.io.run_queries), 1)
 
     def test_route_wait_before_approve_does_not_offer_step_confirmation(self):
         self.io.contents[".github/autopr/takeover.yml"] = "release: human"
@@ -1537,6 +1643,477 @@ class TargetOrderTest(unittest.TestCase):
         self.assertEqual((result["route"], result["level"], result["result"]), ("auto", "prepare", "waiting"))
         self.assertTrue(next(s for s in self.checklist()["steps"] if s["id"] == "tag-and-release")["needsUser"])
         self.assertIn("不是 v2", "".join(result["notes"]))
+
+
+class OfflineReleaseGit:
+    def __init__(self, case):
+        from orchestrator import cli
+
+        temporary = tempfile.TemporaryDirectory(prefix="release-git-")
+        case.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        self.remote = self.root / "remote.git"
+        self.source.mkdir()
+        self.remote.mkdir()
+        self.git(self.source, "init", "-q", "--template=")
+        self.git(self.remote, "init", "--bare", "-q", "--template=")
+        self.git(self.source, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.git(self.source, "commit", "-q", "--allow-empty", "-m", "Previous commit")
+        self.previous = self.git(self.source, "rev-parse", "HEAD")
+        self.git(self.source, "tag", "v1.2.3")
+        self.io = cli.LocalIO("outer-read-token", None)
+        patch = mock.patch.object(self.io, "_release_origin", return_value=str(self.remote))
+        patch.start()
+        case.addCleanup(patch.stop)
+
+    @staticmethod
+    def git(root, *args):
+        command = ["git", "-C", str(root), "-c", "user.name=Release Test", "-c", "user.email=test@example.com"]
+        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        return subprocess.run(command + list(args), check=True, env=env, capture_output=True, text=True).stdout.strip()
+
+    def publish_source(self, command):
+        interface = self.source / ".github" / "autopr" / "interface.yml"
+        interface.parent.mkdir(parents=True, exist_ok=True)
+        interface.write_text("entries: " + json.dumps({"release_publish": {"run": command}}), encoding="utf-8")
+        self.git(self.source, "add", ".")
+        self.git(self.source, "commit", "-q", "-m", "Pinned release input")
+        self.git(self.source, "push", "-q", str(self.remote), "refs/heads/main", "refs/tags/v1.2.3")
+        return self.git(self.source, "rev-parse", "HEAD")
+
+
+class TagLocalTest(unittest.TestCase):
+    ANNOTATE = 'git -c user.name=Test -c user.email=test@example.com tag -a "v$AUTOPILOT_RELEASE_VERSION" -m Release'
+    VALID = ANNOTATE + ' "$AUTOPILOT_RELEASE_TARGET"'
+
+    def setUp(self):
+        self.git = OfflineReleaseGit(self)
+        self.step = next(s for s in model.resolve({"extends": "plugin-auto"})["steps"] if s["id"] == "tag-and-release")
+
+    def build(self, clone, target):
+        return engine._tag_local(clone, self.step, PILOT, VERSION, 9, target)
+
+    def test_accepts_one_annotated_tag_at_target_in_a_fresh_checkout(self):
+        target = self.git.publish_source(self.VALID)
+        with self.git.io.release_tag_checkout(PILOT, target) as clone:
+            self.assertNotEqual(Path(clone.root), self.git.source)
+            self.assertEqual(clone.git("rev-parse", "HEAD").strip(), target)
+            record, oid = self.build(clone, target)
+            self.assertEqual(record["status"], "done")
+            self.assertEqual(record["evidence"]["tagObject"], oid)
+            self.assertEqual(clone.git("cat-file", "-t", oid).strip(), "tag")
+            self.assertEqual(clone.git("rev-parse", f"{oid}^{{commit}}").strip(), target)
+        self.assertIsNone(self.git.io.release_remote_tag(PILOT, VERSION))
+
+    def test_rejects_extra_moved_deleted_lightweight_and_wrong_target_tags(self):
+        from orchestrator.flow import Stop
+
+        for mutation, command, reason in (
+                ("extra", self.VALID + " && git tag extra", "新增"),
+                ("moved", self.VALID + " && git tag -f v1.2.3 HEAD", "改动"),
+                ("deleted", self.VALID + " && git tag -d v1.2.3", "删除"),
+                ("lightweight", 'git tag "v$AUTOPILOT_RELEASE_VERSION"', "附注"),
+                ("different commit", self.ANNOTATE + " HEAD^", "指向")):
+            with self.subTest(mutation=mutation):
+                target = self.git.publish_source(command)
+                with self.git.io.release_tag_checkout(PILOT, target) as clone:
+                    with self.assertRaisesRegex(Stop, reason):
+                        self.build(clone, target)
+
+    def test_publish_environment_uses_temporary_home_and_no_inherited_git_config(self):
+        from orchestrator import cli
+
+        home = self.git.root / "original-home"
+        home.mkdir()
+        marker = "[autopilot-test]\n  leaked = true\n"
+        (home / ".gitconfig").write_text(marker, encoding="utf-8")
+        system_config = self.git.root / "system-gitconfig"
+        system_config.write_text(marker, encoding="utf-8")
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "GH_TOKEN": "secret", "GH_CONFIG_DIR": str(home),
+               "GITHUB_TOKEN": "secret", "GITHUB_APP_KEY": "secret", "GIT_TRACE": "1", "GIT_DIR": "wrong",
+               "GIT_CONFIG_SYSTEM": str(system_config), "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+               "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "autopilot-test.leaked",
+               "GIT_CONFIG_VALUE_0": "true", "SSH_AUTH_SOCK": "agent", "XDG_CONFIG_HOME": str(home)}
+        source = (
+            "import json, os, subprocess; "
+            "result = subprocess.run(['git', 'config', '--get', 'autopilot-test.leaked'], capture_output=True); "
+            "print(json.dumps([dict(os.environ), os.path.isdir(os.environ['HOME']), result.returncode]))"
+        )
+        command = shlex.quote(sys.executable) + " -B -c " + shlex.quote(source)
+        target = self.git.publish_source(command + " && " + self.VALID)
+        with mock.patch.dict(os.environ, env, clear=True):
+            original = dict(os.environ)
+            with self.git.io.release_tag_checkout(PILOT, target) as clone:
+                record, _ = self.build(clone, target)
+                child, home_existed, config_status = json.loads(record["evidence"]["stdout"]["tail"][0])
+                isolated = cli._isolated_release_env(original, child["HOME"])
+                expected = cli._release_command_env(isolated, VERSION, PILOT, 9, target)
+                self.assertEqual({key: child[key] for key in expected}, expected)
+                self.assertEqual(dict(os.environ), original)
+                self.assertTrue(home_existed)
+                self.assertNotEqual(child["HOME"], str(home))
+                self.assertEqual(config_status, 1)
+            self.assertFalse(Path(child["HOME"]).exists())
+        settings = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+                    "GIT_ASKPASS": "/bin/false", "SSH_ASKPASS": "/bin/false"}
+        self.assertEqual({key: child[key] for key in settings}, settings)
+        self.assertEqual({key for key in child if key.startswith(("GIT_", "GH_", "GITHUB_"))},
+                         {key for key in settings if key.startswith("GIT_")})
+        self.assertNotIn("SSH_AUTH_SOCK", child)
+        self.assertEqual((child["AUTOPILOT_VERSION"], child["AUTOPILOT_RELEASE_VERSION"],
+                          child["AUTOPILOT_RELEASE_TARGET"]), (VERSION, VERSION, target))
+
+
+def release_run(**updates):
+    return TargetIO.workflow_run(**dict({"head_branch": f"v{VERSION}", "created_at": NOW}, **updates))
+
+
+class PushTagTest(unittest.TestCase):
+    def setUp(self):
+        self.io = TargetIO()
+        self.io.valid_tag = True
+        self.io.release_runs = [release_run()]
+        policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA, release_repos=[PILOT], authorized_cap="auto-confirm")
+        self.policy = policy
+        patch = mock.patch.object(engine, "load_limits", return_value=policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start(self):
+        return engine.run(self.io, PILOT, target=COMMIT)
+
+    def resume(self):
+        return engine.run(self.io, PILOT, resume=9)
+
+    def test_auto_rechecks_rulesets_at_target_before_minting_or_pushing(self):
+        self.io.on_tag = lambda: self.io.rulesets[0].update(enforcement="disabled")
+        result = self.start()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("tag 规则集", result["reason"])
+        self.assertEqual(self.io.records()[-1]["id"], "push-tag")
+        self.assertEqual(self.io.ranges, [(self.io.previous, COMMIT)] * 2)
+        self.assertEqual(self.io.clones, [(PILOT, "main", COMMIT)] * 2)
+        self.assertEqual(self.io.tag_pushes, [])
+        self.assertEqual(self.io.push_intents, {})
+
+    def test_rechecks_current_limits_before_pushing(self):
+        self.io.on_tag = lambda: self.policy.update(repo_caps={PILOT: "prepare"})
+        result = self.start()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("prepare", result["reason"])
+        self.assertEqual(self.io.tag_pushes, [])
+        self.assertEqual(self.io.push_intents, {})
+
+    def test_confirm_rechecks_original_comment_and_rejects_edit_even_with_new_confirmation(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        approval = self.io.approve()
+
+        def edit():
+            self.io.edits[approval] = NOW
+            self.io.approve()
+
+        self.io.on_tag = edit
+        result = self.resume()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("评论已编辑", result["reason"])
+        self.assertGreaterEqual(self.io.edits_read.count(approval), 2)
+        self.assertIn(("GET", f"repos/{PILOT}/issues/comments/{approval}", None), self.io.calls)
+        self.assertEqual(self.io.tag_pushes, [])
+        self.assertEqual(self.io.push_intents, {})
+
+    def test_confirm_rechecks_latest_checklist_before_pushing(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.approve()
+        checklist_id = self.io.blocks(engine.CHECKLIST)[-1][0]
+        self.io.on_tag = lambda: self.io.edits.update({checklist_id: NOW})
+        result = self.resume()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("清单", result["reason"])
+        self.assertEqual(self.io.tag_pushes, [])
+
+    def test_auto_and_unchanged_owner_confirmation_push_with_intent_before_side_effect(self):
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                self.io = TargetIO()
+                self.io.valid_tag = True
+                self.io.release_runs = [release_run()]
+                if confirmed:
+                    self.io.modules[0]["takeover"]["releasePreauth"] = False
+                    self.assertEqual(self.start()["result"], "waiting")
+                    self.io.approve()
+                    result = self.resume()
+                else:
+                    result = self.start()
+                self.assertEqual(result["result"], "waiting")
+                self.assertEqual(self.io.records()[-1]["id"], "restart-codex")
+                [(clone, oid, at_push)] = self.io.tag_pushes
+                self.assertIs(clone, self.io.tag_clones[0])
+                self.assertEqual(oid, TAG_OBJECT)
+                self.assertEqual(at_push, {"target": COMMIT, "tagObject": TAG_OBJECT, "pushedAt": NOW, "done": False})
+                self.assertEqual(self.io.released_get(PILOT, VERSION)["pushedAt"], NOW)
+                self.assertTrue(self.io.release_intent_get(PILOT, VERSION, COMMIT, oid)["done"])
+
+    def test_matching_remote_tag_reconciles_without_build_or_push(self):
+        self.io.remote_tag = TAG_OBJECT, COMMIT
+        self.assertEqual(self.start()["result"], "waiting")
+        self.assertEqual(self.io.isolated_commands, [])
+        self.assertEqual(self.io.tag_pushes, [])
+        self.assertEqual(self.io.push_intents, {})
+        record = self.io.released_get(PILOT, VERSION)
+        self.assertEqual((record["target"], record["tagObject"], record["pushedBy"], record["pushedAt"]),
+                         (COMMIT, TAG_OBJECT, None, None))
+        self.assertTrue(record["ready"])
+
+    def test_remote_tag_pointing_elsewhere_stops_without_build_or_push(self):
+        self.io.remote_tag = TAG_OBJECT, self.io.previous
+        result = self.start()
+        self.assertEqual(result["result"], "stopped", result)
+        self.assertIn("指向", result["reason"])
+        self.assertEqual(self.io.tag_clones, [])
+        self.assertEqual(self.io.tag_pushes, [])
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+
+    def test_interrupted_push_with_lost_clone_rebuilds_during_resume(self):
+        from orchestrator.flow import Stop
+
+        self.io.push_error = Stop("push-tag", "push interrupted")
+        self.assertEqual(self.start()["reason"], "push interrupted")
+        first_clone, _, first_intent = self.io.tag_pushes[0]
+        self.assertFalse(first_intent["done"])
+        self.assertIsNone(self.io.remote_tag)
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+        self.io.push_error = None
+        self.io.tag_clones.clear()
+        later = "2026-11-22T01:00:05Z"
+        self.io.release_runs = [release_run(created_at=later)]
+        with mock.patch.object(self.io, "now", return_value=later):
+            result = self.resume()
+        self.assertEqual(result["result"], "waiting", result)
+        self.assertEqual(len(self.io.isolated_commands), 2)
+        self.assertIsNot(first_clone, self.io.tag_clones[0])
+        self.assertEqual(self.io.released_get(PILOT, VERSION)["pushedAt"], later)
+
+    def test_interruption_after_push_recovers_target_and_intent_time_from_remote(self):
+        from orchestrator.flow import Stop
+
+        self.io.push_error = Stop("push-tag", "connection was lost after push")
+        self.assertEqual(self.start()["reason"], "connection was lost after push")
+        self.io.remote_tag = TAG_OBJECT, COMMIT
+        with mock.patch.object(self.io, "now", return_value="2026-11-22T01:01:00Z"):
+            self.assertEqual(self.resume()["result"], "waiting")
+        self.assertEqual(len(self.io.isolated_commands), 1)
+        self.assertEqual(len(self.io.tag_pushes), 1)
+        record = self.io.released_get(PILOT, VERSION)
+        self.assertEqual((record["pushedBy"], record["pushedAt"], record["ready"]), ("hub", NOW, True))
+
+    def test_push_readback_must_match_object_and_target_before_recording_release(self):
+        self.io.push_readback = self.io.previous, COMMIT
+        result = self.start()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("推送后读回", result["reason"])
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+        self.assertFalse(self.io.release_intent_get(PILOT, VERSION, COMMIT, TAG_OBJECT)["done"])
+        self.assertEqual(self.io.run_queries, [])
+
+    def test_ready_tag_covers_a_new_request_but_does_not_end_tracked_resume(self):
+        self.assertEqual(self.start()["result"], "waiting")
+        ready = self.io.released_get(PILOT, VERSION)
+        self.assertTrue(ready["ready"])
+        self.io.history = (None, {VERSION: ready})
+        self.io.tags.append((f"v{VERSION}", COMMIT))
+        self.assertEqual(self.start()["result"], "covered")
+        self.assertEqual(engine.run(self.io, PILOT, resume=9, confirm="已重启")["result"], "waiting")
+        self.assertEqual(self.io.records()[-1]["id"], "reload-claude")
+        self.assertEqual(len(self.io.tag_pushes), 1)
+
+    def test_git_push_uses_only_object_in_fresh_clone_and_revokes_write_token_on_both_paths(self):
+        from orchestrator import cli
+        from orchestrator.flow import Stop
+
+        fixture = OfflineReleaseGit(self)
+        target = fixture.publish_source(TagLocalTest.VALID)
+        with fixture.io.release_tag_checkout(PILOT, target) as clone:
+            clone.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                      "tag", "-a", f"v{VERSION}", "-m", "Release")
+            oid = clone.git("rev-parse", VERSION_REF).strip()
+            clone.git("tag", "unrelated")
+            with mock.patch.object(cli.tokens, "mint", return_value="short-lived"), \
+                    mock.patch.object(cli.tokens, "revoke") as revoke, self.assertRaisesRegex(OSError, "intent write"):
+                fixture.io.release_push_tag(PILOT, VERSION, target, clone, oid,
+                                            mock.Mock(side_effect=OSError("intent write failed")))
+            revoke.assert_called_once_with("short-lived")
+            self.assertIsNone(fixture.io.release_remote_tag(PILOT, VERSION))
+            with mock.patch.object(cli.tokens, "mint", return_value="short-lived") as mint, \
+                    mock.patch.object(cli.tokens, "revoke") as revoke, \
+                    mock.patch.object(cli.subprocess, "run", wraps=subprocess.run) as run_git:
+                before = mock.Mock()
+                self.assertEqual(fixture.io.release_push_tag(PILOT, VERSION, target, clone, oid, before), (oid, target))
+                before.assert_called_once_with()
+                mint.assert_called_once_with(PILOT, {"contents": "write"})
+                revoke.assert_called_once_with("short-lived")
+                args_list = [call.args[0] for call in run_git.call_args_list]
+                push, = [args for args in args_list if "push" in args]
+                sender = push[2]
+                self.assertNotEqual(sender, str(clone.root))
+                self.assertTrue(any("init" in args and "--bare" in args and args[2] == sender for args in args_list))
+                self.assertEqual(push[push.index("push") - 2:],
+                                 ["-c", "core.hooksPath=/dev/null", "push", "--no-verify", "origin", f"{oid}:{VERSION_REF}"])
+                fetch, = [args for args in args_list if "fetch" in args]
+                self.assertEqual((fetch[2], fetch[-2:]), (sender, [str(clone.root), oid]))
+                self.assertFalse(any("checkout" in args for args in args_list))
+                self.assertTrue(all("short-lived" not in " ".join(args) for args in args_list))
+                calls_with_auth = [call.args[0] for call in run_git.call_args_list
+                                   if "GIT_CONFIG_VALUE_0" in call.kwargs["env"]]
+                self.assertEqual(len(calls_with_auth), 2)
+                self.assertEqual(calls_with_auth[0], push)
+                self.assertIn("ls-remote", calls_with_auth[1])
+            self.assertEqual(fixture.git(fixture.remote, "tag").splitlines(), ["v1.2.3", f"v{VERSION}"])
+            clone.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                      "tag", "-f", "-a", f"v{VERSION}", "-m", "Different object")
+            other = clone.git("rev-parse", VERSION_REF).strip()
+            with mock.patch.object(cli.tokens, "mint", return_value="short-lived") as mint, \
+                    mock.patch.object(cli.tokens, "revoke") as revoke, self.assertRaisesRegex(Stop, "git push"):
+                fixture.io.release_push_tag(PILOT, VERSION, target, clone, other, mock.Mock())
+            mint.assert_called_once_with(PILOT, {"contents": "write"})
+            revoke.assert_called_once_with("short-lived")
+            self.assertEqual(fixture.io.release_remote_tag(PILOT, VERSION), (oid, target))
+
+
+class AwaitReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.io = TargetIO()
+        self.io.remote_tag = TAG_OBJECT, COMMIT
+        self.io.release_runs = [release_run()]
+
+    def await_release(self, **options):
+        return engine.await_release(self.io, PILOT, VERSION, COMMIT, **options)
+
+    def intent(self):
+        self.io.release_intent_put(PILOT, VERSION, {
+            "target": COMMIT, "tagObject": TAG_OBJECT, "pushedAt": NOW, "done": False,
+        })
+
+    def test_uses_latest_matching_run_and_attempt_and_records_readiness(self):
+        self.intent()
+        self.io.release_runs += [
+            release_run(id=12, run_number=2, run_attempt=9, conclusion="failure"),
+            release_run(id=13, run_number=4, run_attempt=1, conclusion="failure"),
+            release_run(id=13, run_number=4, run_attempt=2),
+            release_run(id=14, run_number=5, head_branch="main", conclusion="failure"),
+            release_run(id=15, run_number=6, head_sha=self.io.previous, conclusion="failure"),
+            release_run(id=16, run_number=7, created_at="2026-11-22T00:59:59Z", conclusion="failure"),
+        ]
+        result = self.await_release()
+        self.assertEqual(result, self.io.released_get(PILOT, VERSION))
+        self.assertEqual((result["runId"], result["attempt"], result["releaseUrl"], result["ready"]),
+                         (13, 2, RELEASE_URL, True))
+        self.assertEqual(result["pushedAt"], NOW)
+        self.assertEqual(self.io.sleeps, [])
+
+    def test_failed_latest_run_stops_even_when_release_exists(self):
+        from orchestrator.flow import Stop
+
+        self.io.release_runs.append(release_run(run_attempt=2, conclusion="failure"))
+        with self.assertRaisesRegex(Stop, "failure"):
+            self.await_release()
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+        self.assertEqual(self.io.sleeps, [])
+
+    def test_no_run_and_in_progress_run_time_out_at_thirty_minutes(self):
+        from orchestrator.flow import Stop
+
+        for available, reason in (([], "未出现"), ([release_run(status="in_progress", conclusion=None)], "未完成"),
+                                  ([release_run()], "未出现 Release")):
+            with self.subTest(available=available, reason=reason):
+                self.io.sleeps, self.io.elapsed, self.io.run_queries = [], 0, []
+                self.io.release_details = None
+                self.io.release_runs = available
+                with self.assertRaisesRegex(Stop, "30 分钟.*" + reason):
+                    self.await_release()
+                self.assertEqual(self.io.elapsed, 1800)
+                self.assertEqual(self.io.sleeps, [30] * 60)
+                self.assertEqual([query[-1] for query in self.io.run_queries], list(range(1800, 0, -30)))
+                self.assertIsNone(self.io.released_get(PILOT, VERSION))
+
+    def test_polls_when_release_is_not_visible_yet(self):
+        with mock.patch.object(self.io, "release_by_tag", side_effect=[None, self.io.release_details]):
+            self.assertTrue(self.await_release()["ready"])
+        self.assertEqual(self.io.sleeps, [30])
+
+    def test_rejects_release_name_without_version_or_wrong_tag_and_wrong_remote_target(self):
+        from orchestrator.flow import Stop
+
+        for field, value, reason in (("name", "unversioned", "名称"),
+                                     ("tag_name", "v8.0.0", "tag_name")):
+            with self.subTest(field=field):
+                with mock.patch.dict(self.io.release_details, {field: value}), self.assertRaisesRegex(Stop, reason):
+                    self.await_release()
+                self.assertIsNone(self.io.released_get(PILOT, VERSION))
+        self.io.remote_tag = TAG_OBJECT, self.io.previous
+        with self.assertRaisesRegex(Stop, "指向"):
+            self.await_release()
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+
+    def test_rechecks_remote_tag_after_successful_run_before_marking_ready(self):
+        from orchestrator.flow import Stop
+
+        with mock.patch.object(self.io, "release_remote_tag",
+                               side_effect=[(TAG_OBJECT, COMMIT), (self.io.previous, COMMIT)]):
+            with self.assertRaisesRegex(Stop, "对象发生变化"):
+                self.await_release()
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+
+    def test_handoff_and_remote_without_intent_ignore_run_creation_time(self):
+        for handoff in (False, True):
+            with self.subTest(handoff=handoff):
+                self.io.releases.clear()
+                if handoff:
+                    self.intent()
+                self.io.release_runs = [release_run(created_at="2026-11-22T00:59:59Z")]
+                self.assertTrue(self.await_release(handoff=handoff)["ready"])
+        self.assertEqual(self.io.sleeps, [])
+
+    def test_local_creator_checks_only_release_and_tag_without_workflow_or_version_name(self):
+        from orchestrator.flow import Stop
+
+        self.io.release_details["name"] = "locally published"
+        with mock.patch.object(self.io, "release_by_tag", return_value=None), self.assertRaisesRegex(Stop, "Release"):
+            self.await_release(creator="local", handoff=True)
+        self.assertIsNone(self.io.released_get(PILOT, VERSION))
+        result = self.await_release(creator="local", handoff=True)
+        self.assertEqual((result["runId"], result["attempt"], result["releaseUrl"], result["ready"]),
+                         (None, None, RELEASE_URL, True))
+        with mock.patch.object(self.io, "release_by_tag", return_value={"tag_name": f"v{VERSION}"}):
+            self.assertTrue(self.await_release(creator="local", handoff=True)["ready"])
+        self.assertEqual(self.io.run_queries, [])
+        self.assertEqual(self.io.sleeps, [])
+
+    def test_await_io_mints_read_only_revokes_and_uses_release_endpoints(self):
+        from orchestrator import cli
+        from degrade.run import NotFound
+
+        io = cli.LocalIO("outer", None)
+        with mock.patch.object(cli.tokens, "mint", return_value="release-read") as mint, \
+                mock.patch.object(cli.tokens, "revoke") as revoke, self.assertRaisesRegex(ValueError, "after use"):
+            with io.release_await_io(PILOT) as reader:
+                self.assertEqual(reader.token, "release-read")
+                with mock.patch.object(reader, "api", side_effect=[
+                        [{"workflow_runs": [release_run()]}, {"workflow_runs": []}],
+                        self.io.release_details, NotFound("missing"),
+                ]) as api:
+                    self.assertEqual(reader.release_workflow_runs(PILOT, timeout=30), [release_run()])
+                    self.assertEqual(reader.release_by_tag(PILOT, VERSION, timeout=20), self.io.release_details)
+                    self.assertIsNone(reader.release_by_tag(PILOT, VERSION, timeout=10))
+                    self.assertEqual(api.call_args_list, [mock.call(
+                        f"repos/{PILOT}/actions/workflows/release-tag.yml/runs?event=push&per_page=100", timeout=30),
+                        mock.call(f"repos/{PILOT}/releases/tags/v{VERSION}", paginate=False, timeout=20),
+                        mock.call(f"repos/{PILOT}/releases/tags/v{VERSION}", paginate=False, timeout=10)])
+                raise ValueError("after use")
+        mint.assert_called_once_with(PILOT, {"actions": "read", "contents": "read"})
+        revoke.assert_called_once_with("release-read")
 
 
 class LegacyReleaseTest(unittest.TestCase):
