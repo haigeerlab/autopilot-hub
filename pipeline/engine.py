@@ -3,6 +3,7 @@ import contextlib
 from datetime import timedelta
 import hashlib
 import json
+import os
 import re
 from urllib.parse import quote
 
@@ -11,8 +12,8 @@ from checkup import yamlsub
 from degrade.run import ApiError, NotFound
 from orchestrator.flow import (SG_CAPABILITY_MAP, VERIFIED, Stop, base_file, block, read_sg_config,
                                rest_comment, verified_requirements)
-from orchestrator.state import StateLockedError
-from orchestrator.watch import timestamp
+from orchestrator.state import IDLE_RELEASE_STATES, RELEASE_STATE_WAIT, StateLockedError
+from orchestrator.watch import clean_detail, timestamp
 from pipeline import release_gate
 from pipeline.limits import V2_SCHEMA, effective_level, load_limits, release_repos
 from pipeline.model import LEVELS
@@ -21,10 +22,13 @@ START = "autopilot-release"
 STEP = "autopilot-release-step"
 CHECKLIST = "autopilot-release-checklist"
 CONFIRMED = "autopilot-release-confirmed"
+EFFECT = "autopilot-release-effect"
 HUB_REPO = "haigeerlab/autopilot-hub"
 SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE | re.ASCII)
 GUARDS = ("tag-and-release", "push-tag", "await-release")
 RELEASE_APPROVAL_STEPS = ("approve", *GUARDS)
+LOCAL_RELEASE_STEPS = ("install-local", "verify-install", "record")
+RELEASE_ERRORS = (Stop, ApiError, OSError, ValueError, StateLockedError)
 RELEASE_POLL_INTERVAL = 30
 RELEASE_AWAIT_TIMEOUT = 30 * 60
 TAIL = 40
@@ -268,28 +272,31 @@ def _remote_release_record(io, repo, version, target, remote, step):
             "pushedAt": intent["pushedAt"] if intent else None}
 
 
-def _reconcile_tag(io, repo, version, target, step):
+def _reconcile_tag(io, repo, version, target, step, *, claim=None):
     remote = io.release_remote_tag(repo, version)
     record = _remote_release_record(io, repo, version, target, remote, step)
-    return io.released_put(repo, version, record) if record is not None else None
+    with claim.owned() if claim is not None else contextlib.nullcontext():
+        return io.released_put(repo, version, record) if record is not None else None
 
 
-def _push_tag(io, repo, version, target, clone, oid):
+def _push_tag(io, repo, version, target, clone, oid, *, claim=None):
     pushed_at = None
 
     def write_intent():
         nonlocal pushed_at
-        pushed_at = io.now()
-        io.release_intent_put(repo, version, {
-            "target": target, "tagObject": oid, "pushedAt": pushed_at, "done": False,
-        })
+        with claim.owned() if claim is not None else contextlib.nullcontext():
+            pushed_at = io.now()
+            io.release_intent_put(repo, version, {
+                "target": target, "tagObject": oid, "pushedAt": pushed_at, "done": False,
+            })
 
     remote = io.release_push_tag(repo, version, target, clone, oid, write_intent)
     if remote != (oid, target):
         raise Stop("push-tag", f"推送后读回的远端 tag v{version} 与对象 {oid} 或目标 {target} 不一致")
-    return io.released_put(repo, version, {
-        "target": target, "tagObject": oid, "pushedBy": "hub", "pushedAt": pushed_at,
-    })
+    with claim.owned() if claim is not None else contextlib.nullcontext():
+        return io.released_put(repo, version, {
+            "target": target, "tagObject": oid, "pushedBy": "hub", "pushedAt": pushed_at,
+        })
 
 
 def _latest_release_run(rows, version, target, pushed_at):
@@ -314,7 +321,7 @@ def _latest_release_run(rows, version, target, pushed_at):
     return latest, invalid_created_at
 
 
-def await_release(io, repo, version, target, *, creator=None, handoff=False):
+def await_release(io, repo, version, target, *, creator=None, handoff=False, claim=None):
     """Verify the published tag and its Release. A local creator has no workflow run."""
     step = "await-release"
     deadline = io.monotonic() + RELEASE_AWAIT_TIMEOUT
@@ -375,7 +382,8 @@ def await_release(io, repo, version, target, *, creator=None, handoff=False):
         ready = dict(record, runId=run_id, attempt=attempt, ready=True)
         if isinstance(link, str) and link:
             ready["releaseUrl"] = link
-        return io.released_put(repo, version, ready)
+        with claim.owned() if claim is not None else contextlib.nullcontext():
+            return io.released_put(repo, version, ready)
 
 
 def _guard_done(step, evidence, reason=None):
@@ -383,7 +391,7 @@ def _guard_done(step, evidence, reason=None):
             "reason": reason, "confirmed_words": None}
 
 
-def _comment(io, repo, issue, record):
+def _step_comment(record):
     status = {"done": "已完成", "waiting": "等人", "stopped": "出问题了，已停下"}[record["status"]]
     text = "步骤 %s：%s。%s" % (record["id"], status, record["reason"] or "")
     if record["confirmed_words"] is not None:
@@ -391,30 +399,41 @@ def _comment(io, repo, issue, record):
     if record["status"] == "done" and "stdout" in record["evidence"]:
         tail = "\n".join(record["evidence"]["stdout"]["tail"])
         text += "\n\n<details><summary>输出最后 40 行</summary>\n\n````\n%s\n````\n</details>" % tail
-    io.api(f"repos/{repo}/issues/{issue}/comments", "POST", {"body": text + "\n\n" + block(STEP, record)})
+    return text + "\n\n" + block(STEP, record)
+
+
+def _comment(io, repo, issue, record):
+    io.api(f"repos/{repo}/issues/{issue}/comments", "POST", {"body": _step_comment(record)})
 
 
 def _run_steps(io, repo, issue, steps, records, decide_step, execute_step, *, confirmed_step=None, confirm=None,
-               before_step=None):
+               before_step=None, save_record=None, recover_step=None):
     for step in steps:
         identifier = step["id"]
         if records.get(identifier, {}).get("status") == "done":
             continue
         if before_step is not None:
-            before_step()
+            before_step(identifier)
         action, reason = decide_step(step)
         if identifier == confirmed_step:
             action, reason = "execute", None
-        record = {"id": identifier, "status": "waiting", "exit": None, "evidence": {},
-                  "reason": reason, "confirmed_words": None}
-        if action == "execute":
-            try:
-                record = execute_step(step)
-            except Stop as error:
-                record.update(status="stopped", reason=error.reason)
-        if identifier == confirmed_step:
-            record["confirmed_words"] = confirm
-        _comment(io, repo, issue, record)
+        record = recover_step(identifier, action) if recover_step is not None else None
+        if record is None:
+            record = {"id": identifier, "status": "waiting", "exit": None, "evidence": {},
+                      "reason": reason, "confirmed_words": None}
+            if action == "execute":
+                try:
+                    record = execute_step(step)
+                except _ReleaseBusy:
+                    raise
+                except Stop as error:
+                    record.update(status="stopped", reason=error.reason)
+            if identifier == confirmed_step:
+                record["confirmed_words"] = confirm
+        if save_record is None:
+            _comment(io, repo, issue, record)
+        else:
+            save_record(record)
         records[identifier] = record
         if record["status"] != "done":
             return record
@@ -462,6 +481,272 @@ def _outcome(repo, notes, code, result, reason, *, issue, url, level, level_raw,
                  "level_cap_reason": level_cap_reason, "resume_command": resume_command}, **extra)
 
 
+class _ReleaseBusy(Stop):
+    """An invocation cannot take over or continue this repository's release."""
+
+
+def _release_reason(io, error):
+    if isinstance(error, Stop):
+        return error.reason
+    if isinstance(error, StateLockedError):
+        return "等待本机发版状态锁超时，请续跑"
+    if isinstance(error, OSError) and error.filename:
+        detail = error.strerror or "本机发版读写失败"
+    else:
+        detail = str(error)
+    token = getattr(io, "token", None)
+    if isinstance(token, str) and token:
+        detail = detail.replace(token, "[redacted]")
+    return clean_detail(detail)
+
+
+def _pid_alive(pid):
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _busy(record):
+    suffix = f"（--resume {record['issue']}）" if record.get("issue") is not None else ""
+    return _ReleaseBusy("release", f"本仓库有进行中的发版（{record['state']}），请续跑原发版{suffix}")
+
+
+@contextlib.contextmanager
+def _legacy_release(state, repo, dry_run):
+    """Reserve the repository during an old invocation without holding its file lock."""
+    pid = os.getpid()
+    with state.release_lock(repo):
+        record = state.get_release(repo)
+        if record.get("state") not in IDLE_RELEASE_STATES:
+            raise _busy(record)
+        if _pid_alive(state.get_repo(repo).get("legacyReleasePid")):
+            raise _ReleaseBusy("release", "本仓库已有旧入口进程正在发版")
+        if not dry_run:
+            with state.lock(wait_seconds=RELEASE_STATE_WAIT):
+                state.set_repo(repo, legacyReleasePid=pid)
+
+    def verify(_):
+        with state.release_lock(repo):
+            if (state.get_repo(repo).get("legacyReleasePid") != pid
+                    or state.get_release(repo).get("state") not in IDLE_RELEASE_STATES):
+                raise _ReleaseBusy("release", "已失去本仓库的发版认领")
+
+    try:
+        yield verify
+    finally:
+        if not dry_run:
+            with state.release_lock(repo), state.lock(wait_seconds=RELEASE_STATE_WAIT):
+                if state.get_repo(repo).get("legacyReleasePid") == pid:
+                    state.set_repo(repo, legacyReleasePid=None)
+
+
+class _ReleaseClaim:
+    def __init__(self, state, repo, target):
+        self.state, self.repo, self.target = state, repo, target
+        self.pid = os.getpid()
+
+    @contextlib.contextmanager
+    def take(self, issue):
+        with self.state.release_lock(self.repo):
+            if _pid_alive(self.state.get_repo(self.repo).get("legacyReleasePid")):
+                raise _ReleaseBusy("release", "本仓库已有旧入口进程正在发版")
+            self.previous = record = self.state.get_release(self.repo)
+            phase, tracked_issue = record.get("state"), record.get("issue")
+            self.terminal = (phase if issue is not None and issue == tracked_issue and record.get("target") == self.target
+                             and phase in ("done", "covered") else None)
+            if self.terminal is None:
+                self._acquire(record, issue)
+        if self.terminal is not None:
+            yield self
+            return
+        try:
+            yield self
+        finally:
+            with self.state.release_lock(self.repo):
+                current = self.state.get_release(self.repo)
+                if self._owns(current):
+                    self.state.set_release(self.repo, pid=None)
+
+    def _acquire(self, record, issue):
+        phase, tracked_issue = record.get("state"), record.get("issue")
+        if _pid_alive(record.get("pid")):
+            raise _ReleaseBusy("release", "本仓库已有进程正在发版")
+        if phase in IDLE_RELEASE_STATES:
+            fields = dict(state="running", target=self.target, version=None, route=None, issue=issue, step=None,
+                          since=self.state.now().isoformat(), pid=self.pid, pause=None)
+        else:
+            if (record.get("target") != self.target
+                    or (issue is not None and tracked_issue is not None and issue != tracked_issue)
+                    or phase not in ("running", "waiting-human", "paused", "finishing")
+                    or (issue is None and tracked_issue is not None and phase in ("waiting-human", "paused"))):
+                raise _busy(record)
+            fields = {"pid": self.pid}
+            if phase not in ("running", "finishing"):
+                fields.update(state="running", since=self.state.now().isoformat())
+        self.state.set_release(self.repo, **fields)
+
+    def _owns(self, record):
+        return (record.get("pid"), record.get("target")) == (self.pid, self.target)
+
+    @contextlib.contextmanager
+    def owned(self):
+        with self.state.release_lock(self.repo):
+            record = self.state.get_release(self.repo)
+            if not self._owns(record):
+                raise _ReleaseBusy("release", "已失去本仓库的发版认领")
+            yield record
+
+    def update(self, **fields):
+        with self.owned() as record:
+            phase = fields.get("state")
+            if phase and phase != record.get("state"):
+                if (phase == self.previous.get("state") and fields.get("step") == self.previous.get("step")
+                        and self.previous.get("since")):
+                    fields["since"] = self.previous["since"]
+                else:
+                    fields["since"] = self.state.now().isoformat()
+            if any(record.get(key) != value for key, value in fields.items()):
+                self.state.set_release(self.repo, **fields)
+
+    def before_step(self, step):
+        # Task 7 will check the in-progress watch guards here.
+        self.update(step=step)
+
+    def release_unstarted(self):
+        """Leave a preflight result eligible for candidate rechecking."""
+        with self.state.release_lock(self.repo):
+            record = self.state.get_release(self.repo)
+            if (self._owns(record) and record.get("state") == "running"
+                    and record.get("issue") is None and record.get("version") is None):
+                fields = {key: self.previous.get(key) for key in
+                          ("state", "target", "version", "route", "issue", "step", "since", "pause")}
+                if self.previous.get("state") == "running":
+                    fields.update(state=None, target=None, since=None)
+                self.state.set_release(self.repo, **fields, pid=None)
+
+
+def _body_hash(body):
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+class _ReleaseJournal:
+    """Durable intents for the side effects of one pinned release."""
+
+    def __init__(self, io, claim, bot, version, issue=None):
+        self.io, self.claim, self.bot = io, claim, bot
+        self.repo, self.target, self.state = claim.repo, claim.target, claim.state
+        self.version, self.issue = version, issue
+        self.prefix = f"{self.repo}:release:{self.target}:{version}:"
+        self.comments = []
+
+    def key(self, step, action, object_id=None):
+        return self.prefix + f"{step}:{action}" + (f":{object_id}" if object_id is not None else "")
+
+    def put(self, key, **fields):
+        with self.claim.owned():
+            self.state.set_release_intent(key, **fields)
+
+    def once(self, key, perform, **detail):
+        with self.claim.owned():
+            previous = self.state.get_release_intent(key)
+            if previous is not None and previous["done"]:
+                return previous.get("result")
+            if previous is None:
+                self.state.set_release_intent(key, done=False, at=self.io.now(), **detail)
+        result = perform()
+        self.put(key, done=True, result=result)
+        return result
+
+    @property
+    def issue_path(self):
+        return f"repos/{self.repo}/issues/{self.issue}"
+
+    def find_issue(self):
+        key = self.key("issue", "open")
+        intent = self.state.get_release_intent(key)
+        if intent is None:
+            return None
+        if intent["done"]:
+            return intent["result"]
+        path = f"repos/{self.repo}/issues?state=all&per_page=100"
+        found = []
+        for row in _list_response(self.io, path):
+            start = payload(row.get("body") or "", START)
+            # The exact issue is checked via release_issue before continuing.
+            if (start and start.get("intentKey") == key and "pull_request" not in row
+                    and _trusted_issue(dict(row, updated_at=row.get("created_at")), self.bot)):
+                found.append((row["number"], row.get("html_url")))
+        if len(found) > 1:
+            raise Stop("issue", "发版意图已匹配到多个 issue，无法继续")
+        if found:
+            number, url = found[0]
+            return [number, url or f"https://github.com/{self.repo}/issues/{number}"]
+        return None
+
+    def open_issue(self, start):
+        key = self.key("issue", "open")
+        # Reconciliation for an existing intent happened before recomputing the plan.
+        self.issue, url = self.once(key, lambda: _open_issue(self.io, self.repo, dict(start, intentKey=key)))
+        return self.issue, url
+
+    def load_comments(self):
+        self.comments = sorted(_list_response(self.io, self.issue_path + "/comments?per_page=100"),
+                               key=lambda comment: comment["id"])
+        pending = {intent["commentHash"]: key for key, intent in self.state.read().get("releaseIntents", {}).items()
+                   if key.startswith(self.prefix) and not intent["done"] and "commentHash" in intent}
+        if pending:
+            for comment in self.comments:
+                key = pending.get(_body_hash(comment.get("body") or ""))
+                if key and trusted(rest_comment(comment), self.bot) and not self.io.release_comment_edited_at(comment):
+                    self.put(key, done=True, result=comment["id"])
+                    del pending[_body_hash(comment["body"])]
+
+    def comment(self, step, body, *, after=None):
+        fingerprint = _body_hash(body)
+        key = self.key(step, "comment", f"{after}-{fingerprint}" if after is not None else fingerprint)
+        intent = self.state.get_release_intent(key)
+        if intent is not None and not intent["done"]:
+            self.load_comments()
+        first, sep, rest = body.partition("\n\n")
+        marked = first + "\n\n" + block(EFFECT, {"key": key}) + sep + rest
+
+        def post():
+            comment = self.io.api(self.issue_path + "/comments", "POST", {"body": marked})
+            self.comments.append(comment)
+            return comment["id"]
+
+        return self.once(key, post, commentHash=_body_hash(marked))
+
+    def step_comment(self, record):
+        identifier = record["id"]
+        after = None
+        for comment in reversed(self.comments):
+            prior = payload(comment.get("body") or "", STEP)
+            if prior and prior.get("id") == identifier and trusted(rest_comment(comment), self.bot):
+                if prior == record:
+                    return
+                after = comment["id"]
+                break
+        self.comment(identifier, _step_comment(record), after=after)
+
+    def ledger(self, step, event):
+        ledger_key = f"{event}:{self.repo}:{self.version}"
+
+        def append():
+            if not any(isinstance(row, dict) and row.get("key") == ledger_key
+                       for row in self.io.ledger_events(strict=True)):
+                self.io.ledger({"event": event, "key": ledger_key, "repo": self.repo, "target": self.target,
+                                "version": self.version, "issue": self.issue, "at": self.io.now()})
+
+        self.once(self.key(step, "ledger"), append)
+
+
 def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=None, dry_run=False,
         refresh_release_token=None):
     """Run or resume a release, returning a printable result with its CLI exit code."""
@@ -479,7 +764,15 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
         if not isinstance(full_name, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", full_name):
             raise Stop("repo", "GitHub 没有返回可核对的仓库 full_name")
         canonical = release_gate.canonical_repo(full_name)
-        # Task 6: lock this canonical repository key for both entry paths and check active releases.
+        state = io.release_state()
+        with state.release_lock(canonical):
+            current = state.get_release(canonical)
+        phase, tracked_issue = current.get("state"), current.get("issue")
+        active = phase not in IDLE_RELEASE_STATES
+        if active and (target is not None and current.get("target") != target.lower()
+                       or resume is not None and tracked_issue is not None and resume != tracked_issue
+                       or version is not None and target is None):
+            raise _busy(current)
         limits = load_limits()
         pilot = canonical in release_repos(limits)
         if version is not None and target is None and pilot:
@@ -487,16 +780,61 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
         bot = io.bot_identity()
         if bot is None:
             raise Stop("identity", "hub 没配机器人身份（bot-identity.json），不能发布")
-        start = _start(io.release_issue(canonical, resume), bot) if resume is not None else None
-        if target is not None or tag is not None or (start and "target" in start):
+        known_resume = resume is not None and resume == tracked_issue and current.get("target") is not None
+        start = _start(io.release_issue(canonical, resume), bot) if resume is not None and not known_resume else None
+        if target is not None or tag is not None or known_resume or (start and "target" in start):
             if canonical == HUB_REPO:
                 raise Stop("repo", "hub 仓库不适用发版新入口")
             if not pilot:
                 raise Stop("repo", "发版新入口只适用于试点仓库")
-            return _run_target(io, canonical, info, bot, limits, start=start, issue=resume,
-                               target=target.lower() if target is not None else None,
-                               tag=tag, cli_version=version, confirm=confirm, dry_run=dry_run, notes=notes,
-                               refresh_release_token=refresh_release_token)
+            if known_resume:
+                target = current["target"]
+            elif start:
+                target = start["target"]
+            elif target is not None:
+                target = target.lower()
+            options = dict(start=start, issue=resume, target=target, tag=tag, cli_version=version,
+                           confirm=confirm, dry_run=dry_run, notes=notes, refresh_release_token=refresh_release_token)
+            # Task 8 hands off a human-created tag after resolving its target.
+            if tag is not None:
+                if active:
+                    raise _busy(current)
+                return _run_target(io, canonical, info, bot, limits, **options)
+            if dry_run:
+                return _run_target(io, canonical, info, bot, limits, **options)
+            # Task 7 will check the preflight watch guards before taking a fresh claim.
+            with _ReleaseClaim(state, canonical, target).take(resume) as claim:
+                record = claim.previous
+                if claim.terminal is not None:
+                    url = f"https://github.com/{canonical}/issues/{resume}"
+                    if confirm is not None:
+                        return outcome(1, "stopped", "当前发版已结束，不能使用 --confirm", allow_confirm=False)
+                    reason = "发布全部完成" if claim.terminal == "done" else "目标提交已被上次发版覆盖"
+                    return outcome(0, claim.terminal, reason, target=target, version=record.get("version"),
+                                   route=record.get("route"))
+                tracked = record.get("issue")
+                if tracked is not None and record.get("state") not in IDLE_RELEASE_STATES:
+                    options["issue"] = tracked
+                return _run_target(io, canonical, info, bot, limits, claim=claim, **options)
+        with _legacy_release(state, canonical, dry_run) as verify:
+            return _run_legacy(io, repo, version, info, bot, limits, start, resume, confirm, dry_run, notes, verify)
+    except _ReleaseBusy as error:
+        return outcome(1, "stopped", error.reason, allow_confirm=False)
+    except Stop as error:
+        return outcome(2, "error", error.reason)
+    except StateLockedError as error:
+        return outcome(1, "stopped", _release_reason(io, error))
+
+
+def _run_legacy(io, repo, version, info, bot, limits, start, resume, confirm, dry_run, notes, verify):
+    issue, url, level = resume, None, None
+    level_raw, level_cap_reason = None, None
+
+    def outcome(code, result, reason, **extra):
+        return _outcome(repo, notes, code, result, reason, issue=issue, url=url, level=level,
+                        level_raw=level_raw, level_cap_reason=level_cap_reason, **extra)
+
+    try:
         if start:
             issue = resume
             url = f"https://github.com/{repo}/issues/{issue}"
@@ -559,7 +897,7 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
                 return _execute(work, step, repo, version, issue)
 
             record = _run_steps(io, repo, issue, steps, records, lambda step: decision(step, level), execute,
-                                confirmed_step=confirmed_step, confirm=confirm)
+                                confirmed_step=confirmed_step, confirm=confirm, before_step=verify)
             if record is not None:
                 return outcome(1, record["status"], record["reason"])
         summary = "发布全部完成。\n\n" + "\n".join(f"{s}：{records[s]['status']}" for s in identifiers)
@@ -569,6 +907,8 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
         # Kept as the per-machine release history next to codex_unavailable.
         io.ledger({"event": "release_done", "repo": repo, "version": version, "issue": issue, "at": io.now()})
         return outcome(0, "done", "发布全部完成")
+    except _ReleaseBusy:
+        raise
     except Stop as error:
         return outcome(2, "error", error.reason)
 
@@ -649,7 +989,14 @@ def _release_baseline(io, repo, target, work, *, resuming=False):
         released = {version: record for version, record in released.items() if record.get("target") != target}
     tags = work.release_tags() if not previous_sha else []
     reachable_tags = [(tag, sha) for tag, sha in tags if not sha or work.release_is_ancestor(sha, target)]
-    return release_gate.last_release(target, previous_sha, reachable_tags, released)
+    baseline = release_gate.last_release(target, previous_sha, reachable_tags, released)
+    if previous_sha:
+        completed = [f"v{version}" for version, row in released.items()
+                     if row.get("target") == previous_sha and row.get("completed") is True
+                     and release_gate.parse_version_tag(f"v{version}") is not None]
+        if completed:
+            baseline["tag"] = max(completed, key=release_gate.parse_version_tag)
+    return baseline
 
 
 def _registered_entries(io, repo, target):
@@ -695,9 +1042,9 @@ def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, 
 
     previous_tag = previous["tag"]
     if not previous_tag:
-        # A recorded SHA supersedes tag-based ordering. Derive its version from an exact-match
-        # tag if the state does not carry the version (Task 6).
-        on_baseline = [tag for tag, sha in work.release_tags() if sha == previous["sha"]]
+        # Backfill the version for a recorded SHA without a completed release record.
+        on_baseline = [tag for tag, sha in work.release_tags()
+                       if sha == previous["sha"] and release_gate.parse_version_tag(tag) is not None]
         if not on_baseline:
             raise Stop("version", "已记录的上次发布提交没有对应的版本 tag")
         previous_tag = max(on_baseline, key=release_gate.parse_version_tag)
@@ -797,7 +1144,7 @@ def _last_checklist(io, bot, comments):
     return None, None
 
 
-def _post_checklist(io, path, checklist):
+def _post_checklist(journal, checklist):
     seq, version, target, route = (checklist[k] for k in ("seq", "version", "target", "route"))
     lines = [f"发版清单 #{seq} · v{version} · {target} · 路线 {route}", ""]
     lines += [f"- {reason}" for reason in checklist["reasons"]]
@@ -815,16 +1162,16 @@ def _post_checklist(io, path, checklist):
     if route == "confirm":
         lines.append(f"请仓库所有者单独起一段回复：确认发版 {checklist['fingerprint'][:8]}")
     lines += ["", block(CHECKLIST, checklist)]
-    return io.api(path, "POST", {"body": "\n".join(lines)})["id"]
+    return journal.comment("checklist", "\n".join(lines))
 
 
-def _sync_checklist(io, path, bot, comments, checklist):
+def _sync_checklist(journal, checklist):
     """Keep the confirmed commands fixed and give changed facts a fresh sequence."""
     def commands(snapshot):
         return [{key: value for key, value in step.items() if key not in ("needsUser", "reason")}
                 for step in snapshot["steps"]]
 
-    checklist_id, old = _last_checklist(io, bot, comments)
+    checklist_id, old = _last_checklist(journal.io, journal.bot, journal.comments)
     checklist["seq"] = old["seq"] if old else 1
     if old is not None:
         if (old["target"] != checklist["target"] or old["version"] != checklist["version"]
@@ -833,10 +1180,11 @@ def _sync_checklist(io, path, bot, comments, checklist):
         if old == checklist:
             return checklist_id
         checklist["seq"] += 1
-    return _post_checklist(io, path, checklist)
+    return _post_checklist(journal, checklist)
 
 
-def _owner_confirmation(io, path, bot, comments, owner, checklist_id, checklist):
+def _owner_confirmation(journal, owner, checklist_id, checklist):
+    io, bot, comments = journal.io, journal.bot, journal.comments
     fingerprint = checklist["fingerprint"]
     options = {"owner_id": owner["id"], "owner_type": owner["type"],
                "checklist_comment_id": checklist_id, "fingerprint": fingerprint}
@@ -850,9 +1198,117 @@ def _owner_confirmation(io, path, bot, comments, owner, checklist_id, checklist)
         if not any(c["id"] > comment["id"] and trusted(rest_comment(c), bot)
                    and payload(c.get("body") or "", CONFIRMED) == record
                    and not io.release_comment_edited_at(c) for c in comments):
-            io.api(path, "POST", {"body": "已记录仓库所有者确认。\n\n" + block(CONFIRMED, record)})
+            journal.comment("approve", "已记录仓库所有者确认。\n\n" + block(CONFIRMED, record))
         return comment["id"]
     return None
+
+
+def _local_resume(journal, owner, checklist_id, seq, identifier, identifiers, intent):
+    after = max(checklist_id, intent.get("afterCommentId") or 0, intent.get("resumeCommentId") or 0)
+    options = dict(owner_id=owner["id"], owner_type=owner["type"], checklist_comment_id=after,
+                   seq=seq, interrupted_step=identifier, step_ids=identifiers, require_step=True)
+    for comment in reversed(journal.comments):
+        if release_gate.parse_resume(comment, last_edited_at=None, **options)["status"] != "accepted":
+            continue
+        resume = release_gate.parse_resume(comment, last_edited_at=journal.io.release_comment_edited_at(comment),
+                                           **options)
+        if resume["status"] == "accepted":
+            return resume["step"], comment
+    return None
+
+
+def _recover_local_record(journal, owner, checklist_id, checklist, identifiers, records, authorized, identifier, action):
+    if identifier not in LOCAL_RELEASE_STEPS:
+        return None
+    key = journal.key(identifier, "execute")
+    intent = journal.state.get_release_intent(key)
+    if intent is None:
+        return None
+    if intent["done"]:
+        record = intent["result"]
+        return record if record["status"] == "done" else None
+
+    resume = _local_resume(journal, owner, checklist_id, checklist["seq"], identifier, identifiers, intent)
+    if resume is not None:
+        step, comment = resume
+        if step != identifier:
+            return dict(_guard_done(identifier, {"resumeCommentId": comment["id"]},
+                                    "按仓库所有者的声明记为已完成"), confirmed_words=comment["body"])
+        if action == "execute":
+            authorized[identifier] = comment
+            return None
+
+    completed = [step for step in identifiers if records.get(step, {}).get("status") == "done"]
+    allowed = identifiers[identifiers.index(identifier):identifiers.index(identifier) + 2]
+    choices = " 或 ".join(f"继续发版 {checklist['seq']} 从 {step}" for step in allowed)
+    reason = (f"本机步骤 {identifier} 执行中断。已完成 {'、'.join(completed) or '无'}。"
+              f"请仓库所有者核对本机状态后在 issue 回复 {choices}")
+    if resume is not None:
+        reason = f"本机步骤 {identifier} 执行中断。已完成 {'、'.join(completed) or '无'}。"
+        reason += "已收到继续指令，当前档位仍需人工执行该步"
+    return dict(_guard_done(identifier, {"interrupted": True, "completedSteps": completed,
+                                        "priorResumeCommentId": intent.get("resumeCommentId")}, reason),
+                status="stopped")
+
+
+def _execute_local_step(journal, identifier, perform, authorization, confirmed_words):
+    key = journal.key(identifier, "execute")
+    last_comment = max((comment["id"] for comment in journal.comments), default=0)
+    fields = dict(done=False, at=journal.io.now(), result=None, afterCommentId=last_comment)
+    if authorization is not None:
+        fields["resumeCommentId"] = authorization["id"]
+    journal.put(key, **fields)
+    record = perform()
+    if authorization is not None:
+        record["confirmed_words"] = authorization["body"]
+        record["evidence"]["resumeCommentId"] = authorization["id"]
+    elif confirmed_words is not None:
+        record["confirmed_words"] = confirmed_words
+    journal.put(key, done=True, result=record)
+    return record
+
+
+def _finish_release(journal):
+    claim, io = journal.claim, journal.io
+    repo, target, version = journal.repo, journal.target, journal.version
+    if not journal.issue or not release_gate.VERSION_TAG.fullmatch(f"v{version}"):
+        raise Stop("finishing", "发版状态缺少可核对的版本或 issue")
+    release = io.released_get(repo, version)
+    if release is None or release.get("target") != target or release.get("ready") is not True:
+        raise Stop("finishing", "发版状态缺少此目标已就绪的 Release")
+
+    def write_baseline():
+        with claim.owned(), journal.state.lock(wait_seconds=RELEASE_STATE_WAIT):
+            if journal.state.get_repo(repo).get("lastReleasedSha") != target:
+                journal.state.set_repo(repo, lastReleasedSha=target)
+
+    def mark_released():
+        with claim.owned():
+            if io.released_get(repo, version).get("completed") is not True:
+                io.released_put(repo, version, dict(release, completed=True))
+
+    def close_issue():
+        issue = io.api(journal.issue_path)
+        if not isinstance(issue, dict) or issue.get("state") not in ("open", "closed") or "pull_request" in issue:
+            raise Stop("finishing", "无法核对待关闭的发版 issue")
+        if issue["state"] == "open":
+            io.api(journal.issue_path, "PATCH", {"state": "closed"})
+
+    def effect(step, action, perform):
+        def apply():
+            claim.update(step=step)
+            perform()
+
+        journal.once(journal.key(step, action), apply)
+
+    effect("last-released-sha", "write", write_baseline)
+    effect("released", "complete", mark_released)
+    claim.update(step="release-done")
+    journal.ledger("release-done", "release_done")
+    claim.update(step="summary")
+    journal.comment("summary", f"发布全部完成。v{version} 已完成安装与验证。\n\n目标提交 `{target}`。")
+    effect("close-issue", "close", close_issue)
+    claim.update(state="done", step=None, pause=None)
 
 
 def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id):
@@ -916,9 +1372,10 @@ def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmat
 
 
 def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_version, confirm, dry_run, notes,
-                refresh_release_token):
+                refresh_release_token, claim=None):
     version, route, previous = None, None, None
     level, level_raw, cap_reason = None, None, None
+    journal, issue_trusted = None, False
     url = f"https://github.com/{repo}/issues/{issue}" if issue else None
 
     def outcome(code, result, reason, **extra):
@@ -926,10 +1383,6 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                         level_raw=level_raw, level_cap_reason=cap_reason, target=target, route=route,
                         version=version, previous=previous, **extra)
 
-    if start:
-        target = start["target"]
-        if start["repo"] != repo:
-            return outcome(1, "stopped", "起始块的仓库与 GitHub 规范名不一致")
     base_ref, owner = info["default_branch"], info.get("owner") or {}
     if tag is not None:
         target = io.release_tag_target(repo, tag)
@@ -946,10 +1399,74 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             return outcome(1, "stopped", error.reason if isinstance(error, Stop) else str(error))
         return outcome(1, "stopped", "人批交接尚未接入（Task 8）")
 
-    if owner.get("type") != "User" or type(owner.get("id")) is not int or owner["id"] < 1:
-        return outcome(1, "stopped", "默认只为所有者是 User 的仓库发布，组织仓库需人工处理")
-    # Task 7 will check the watch guards before claiming and before each step.
+    if claim is not None and claim.previous.get("state") == "finishing":
+        version, route = claim.previous.get("version"), claim.previous.get("route")
+        if confirm is not None:
+            return outcome(1, "stopped", "收尾阶段无需使用 --confirm", allow_confirm=False)
+        if cli_version is not None and cli_version not in (version, f"v{version}"):
+            return outcome(1, "stopped", f"--version {cli_version!r} 与收尾版本 {version} 不一致")
+        try:
+            _finish_release(_ReleaseJournal(io, claim, bot, version, issue))
+        except RELEASE_ERRORS as error:
+            return outcome(1, "stopped", _release_reason(io, error))
+        return outcome(0, "done", "发布全部完成")
+
+    def save_record(record):
+        identifier, status, reason = (record[k] for k in ("id", "status", "reason"))
+        if status == "stopped":
+            pause = {"step": identifier, "reason": reason, "at": io.now()}
+            if record["evidence"].get("interrupted"):
+                pause.update(interrupted=True, completedSteps=record["evidence"]["completedSteps"])
+            claim.update(state="paused", step=identifier, pause=pause)
+            # Task 8 sends the pause to the desktop and responsible sessions.
+        elif status == "waiting":
+            claim.update(state="waiting-human", step=identifier, pause=None)
+        else:
+            claim.update(pause=None)
+            if identifier in LOCAL_RELEASE_STEPS:
+                key = journal.key(identifier, "execute")
+                intent = journal.state.get_release_intent(key)
+                if intent is None or not intent["done"]:
+                    journal.put(key, done=True, at=io.now(), result=record)
+            if identifier == "record":
+                journal.ledger("record", "release_record")
+        if issue_trusted:
+            journal.step_comment(record)
+
+    def before_step(identifier):
+        claim.before_step(identifier)
+        if refresh_release_token is not None:
+            refresh_release_token()
+
     try:
+        if claim is not None:
+            pinned_version = (start or {}).get("version")
+            if claim.previous.get("state") not in IDLE_RELEASE_STATES:
+                pinned_version = claim.previous.get("version") or pinned_version
+            if pinned_version:
+                journal = _ReleaseJournal(io, claim, bot, pinned_version, issue)
+                if issue is None:
+                    recovered = journal.find_issue()
+                    if recovered is not None:
+                        issue, url = recovered
+                        journal.issue = issue
+        if issue is not None and start is None:
+            start = _start(io.release_issue(repo, issue), bot)
+        if start and (start.get("target") != target or release_gate.canonical_repo(start["repo"]) != repo):
+            raise Stop("issue", "起始块的目标或仓库与记录的发版不一致")
+        if start and journal is not None:
+            key = journal.key("issue", "open")
+            intent = journal.state.get_release_intent(key)
+            if intent is not None:
+                if (start.get("intentKey") != key or start.get("version") != journal.version
+                        or intent["done"] and intent["result"][0] != issue):
+                    raise Stop("issue", "发版 issue 的起始块与创建意图不一致")
+                if not intent["done"]:
+                    journal.put(key, done=True, result=[issue, url])
+            claim.update(issue=issue)
+            issue_trusted = True
+        if owner.get("type") != "User" or type(owner.get("id")) is not int or owner["id"] < 1:
+            raise Stop("repo", "默认只为所有者是 User 的仓库发布，组织仓库需人工处理")
         with io.release_checkout(repo, base_ref, target) as work:
             with io.release_read_io(repo) as reader:
                 app_id = bot.get("app_id") or reader.release_app_id(bot["app_slug"])
@@ -957,14 +1474,18 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                 previous = _release_baseline(io, repo, target, work, resuming=start is not None)
                 order = release_gate.release_order(previous["sha"], target, work.release_is_ancestor)
                 if order["status"] == "covered":
+                    if claim is not None:
+                        claim.update(state="covered", pause=None)
                     return outcome(0, "covered", order["reason"])
                 if order["status"] == "stop":
-                    return outcome(1, "stopped", order["reason"])
+                    raise Stop("order", order["reason"])
                 if previous["sha"] is None:
                     first = release_gate.next_version(None, [])
                     route = first["route"]
                     level, level_reasons = final_level(route, "before", False, "human", {}, limits, repo=repo)
                     notes.extend(level_reasons)
+                    if issue is not None:
+                        raise Stop("version", "续跑时未找到原发版的上次发布提交")
                     return outcome(1, "waiting", first["reasons"][0])
                 pipeline, version, report, modules, entries = _release_plan(
                     reader, repo, target, work, previous, bot, app_id, owner, limits, notes,
@@ -999,6 +1520,9 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                         for step in steps for status, reason in (decide_step(step),)]
                 return outcome(0, "dry-run", "发布预演完成", plan=plan)
 
+            if journal is not None and journal.version != version:
+                raise Stop("version", f"重新计算的版本 {version} 与已记录的版本 {journal.version} 不一致")
+            journal = journal or _ReleaseJournal(io, claim, bot, version, issue)
             if start:
                 if start["version"] != version:
                     raise Stop("version", f"重新计算的版本 {version} 与起始清单 {start['version']} 不一致")
@@ -1006,25 +1530,36 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                         digest, identifiers, pipeline["template"]):
                     raise Stop("checklist", "当前命令或流水线与起始发布清单不一致，已停下")
             else:
-                # Task 6 records the claim and issue creation intent. Task 8 reports the plan to the sessions.
+                # Task 8 reports the plan to the sessions.
                 start = {"repo": repo, "target": target, "route": route, "version": version, "commit": target,
                          "template": pipeline["template"], "level": level, "level_raw": level_raw,
                          "level_cap_reason": cap_reason, "pipeline_sha256": digest, "steps": identifiers}
-                issue, url = _open_issue(io, repo, start)
-            path = f"repos/{repo}/issues/{issue}/comments"
-            comments = sorted(_list_response(io, path + "?per_page=100"), key=lambda comment: comment["id"])
-            checklist_id = _sync_checklist(io, path, bot, comments, checklist)
+                claim.update(version=version, route=route, step="issue")
+                issue, url = journal.open_issue(start)
+                issue_trusted = True
+            claim.update(issue=issue, version=version, route=route)
+            journal.load_comments()
+            checklist_id = _sync_checklist(journal, checklist)
             if route == "human":
+                claim.update(state="waiting-human")
                 return outcome(1, "waiting", "本次发布需人批：" + "；".join(report["reasons"]), allow_confirm=False)
 
-            records = _records(comments, bot, identifiers)
+            records = _records(journal.comments, bot, identifiers)
             pending = next((step for step in steps if records.get(step["id"], {}).get("status") != "done"), None)
             if confirm is not None:
+                local_intent = (journal.state.get_release_intent(journal.key(pending["id"], "execute"))
+                                if pending and pending["id"] in LOCAL_RELEASE_STEPS else None)
                 if (not pending or pending["id"] not in manual_steps
-                        or records.get(pending["id"], {}).get("status") != "waiting"):
-                    raise Stop("confirm", "当前步骤不能使用 --confirm，只能确认清单上正在等待的人工步骤")
+                        or records.get(pending["id"], {}).get("status") != "waiting"
+                        or (local_intent is not None and
+                            (not local_intent["done"] or local_intent["result"]["status"] == "done"))):
+                    phase = claim.previous.get("state")
+                    if phase in ("waiting-human", "paused"):
+                        claim.update(state=phase, step=claim.previous.get("step"))
+                    return outcome(1, "stopped", "当前步骤不能使用 --confirm，只能确认清单上正在等待的人工步骤",
+                                   allow_confirm=False)
             if route == "confirm":
-                confirmation_id = _owner_confirmation(io, path, bot, comments, owner, checklist_id, checklist)
+                confirmation_id = _owner_confirmation(journal, owner, checklist_id, checklist)
                 release_confirmed = confirmation_id is not None
                 if release_confirmed:
                     level, cap_reason = approved_level, "；".join(approved_reasons) or None
@@ -1036,15 +1571,21 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                     confirmed_step = pending["id"]
                 else:
                     record = dict(records[pending["id"]], status="done", reason=None, confirmed_words=confirm)
-                    _comment(io, repo, issue, record)
+                    claim.before_step(record["id"])
+                    save_record(record)
                     records[pending["id"]] = record
-            if pending and records.get(pending["id"], {}).get("status") == "waiting" and confirm is None:
-                action, reason = decide_step(pending)
-                if action == "waiting" and reason == records[pending["id"]]["reason"]:
-                    return outcome(1, "waiting", reason, allow_confirm=pending["id"] in manual_steps)
+
+            if records.get("record", {}).get("status") == "done":
+                journal.ledger("record", "release_record")
 
             optional_impact = pipeline["template"] == "plugin-auto" and "impact" not in pipeline["replaced"] and (
                 "impact" not in entries)
+            authorized = {}
+
+            def recover_step(identifier, action):
+                return _recover_local_record(journal, owner, checklist_id, checklist, identifiers, records,
+                                             authorized, identifier, action)
+
             with contextlib.ExitStack() as stack:
                 tag_clone, tag_object, remote_record = None, None, None
 
@@ -1058,12 +1599,16 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                     nonlocal remote_record
                     identifier = step["id"]
                     if identifier not in GUARDS:
+                        if identifier in LOCAL_RELEASE_STEPS:
+                            return _execute_local_step(
+                                journal, identifier, lambda: _execute(work, step, repo, version, issue, target=target),
+                                authorized.get(identifier), confirm if identifier == confirmed_step else None)
                         return _execute(work, step, repo, version, issue, target=target, optional_impact=optional_impact)
                     try:
                         if identifier == "await-release":
-                            return _guard_done(identifier, await_release(io, repo, version, target))
+                            return _guard_done(identifier, await_release(io, repo, version, target, claim=claim))
                         if remote_record is None:
-                            remote_record = _reconcile_tag(io, repo, version, target, identifier)
+                            remote_record = _reconcile_tag(io, repo, version, target, identifier, claim=claim)
                         if remote_record is not None:
                             return _guard_done(identifier, remote_record, "远端已有匹配的版本 tag，已对账")
                         if identifier == "tag-and-release":
@@ -1074,15 +1619,34 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                             if rebuilt["status"] != "done":
                                 raise Stop(identifier, "重建本地 tag 失败：" + rebuilt["reason"])
                         _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id)
-                        return _guard_done(identifier, _push_tag(io, repo, version, target, tag_clone, tag_object))
+                        return _guard_done(identifier, _push_tag(io, repo, version, target, tag_clone, tag_object,
+                                                                 claim=claim))
                     except (ApiError, OSError, ValueError, StateLockedError) as error:
-                        raise Stop(identifier, str(error)) from error
+                        raise Stop(identifier, _release_reason(io, error)) from error
 
                 record = _run_steps(io, repo, issue, steps, records, decide_step, execute,
-                                    confirmed_step=confirmed_step, confirm=confirm, before_step=refresh_release_token)
+                                    confirmed_step=confirmed_step, confirm=confirm, before_step=before_step,
+                                    save_record=save_record, recover_step=recover_step)
             if record is not None:
                 return outcome(1, record["status"], record["reason"], allow_confirm=record["id"] in manual_steps)
-            # Task 6: persist finishing and make completion effects individually recoverable.
-            return outcome(1, "stopped", "发版收尾尚未接入（Task 6）")
-    except (Stop, ApiError, ValueError) as error:
-        return outcome(1, "stopped", error.reason if isinstance(error, Stop) else str(error))
+            claim.update(state="finishing", step=None, pause=None)
+            _finish_release(journal)
+            return outcome(0, "done", "发布全部完成")
+    except _ReleaseBusy as error:
+        return outcome(1, "stopped", error.reason, allow_confirm=False)
+    except RELEASE_ERRORS as error:
+        reason = _release_reason(io, error)
+        if claim is not None and (issue is not None or journal is not None
+                                  or isinstance(error, Stop) and error.step == "order"):
+            try:
+                with claim.owned() as current:
+                    finishing = current["state"] == "finishing"
+                    identifier = error.step if isinstance(error, Stop) else current.get("step") or "release"
+                if not finishing:
+                    save_record(dict(_guard_done(identifier, {}, reason), status="stopped"))
+            except RELEASE_ERRORS as report_error:
+                notes.append("无法完整记录发版暂停：" + _release_reason(io, report_error))
+        return outcome(1, "stopped", reason)
+    finally:
+        if claim is not None:
+            claim.release_unstarted()

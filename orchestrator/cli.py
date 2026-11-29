@@ -973,9 +973,12 @@ class LocalIO:
         return None
 
     @staticmethod
+    def release_state():
+        return WatchState(STATE)
+
+    @staticmethod
     def release_history(repo):
-        # Task 6 will supply lastReleasedSha after installation and finishing.
-        return None, WatchState(STATE).released_versions(repo)
+        return WatchState(STATE).release_history(repo)
 
     @staticmethod
     def release_intent_get(repo, version, target, tag_object):
@@ -1544,13 +1547,20 @@ class LocalIO:
         os.makedirs(STATE, exist_ok=True)
         with open(os.path.join(STATE, "ledger.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            if event.get("key") and event.get("event") in ("release_record", "release_done"):
+                fh.flush()
+                os.fsync(fh.fileno())
 
     @staticmethod
-    def ledger_events():
+    def ledger_events(*, strict=False):
         try:
             with open(os.path.join(STATE, "ledger.jsonl"), encoding="utf-8") as fh:
                 return [json.loads(line) for line in fh if line.strip()]
+        except FileNotFoundError:
+            return []
         except (OSError, ValueError):
+            if strict:
+                raise
             return []
 
     @staticmethod

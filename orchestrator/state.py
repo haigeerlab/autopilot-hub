@@ -10,9 +10,12 @@ from pathlib import Path
 import tempfile
 from threading import get_ident
 import time
+from urllib.parse import quote
 
 
 REPAIR_LIMIT = 2
+RELEASE_STATE_WAIT = 30
+IDLE_RELEASE_STATES = (None, "", "done", "covered")
 
 
 class StateLockedError(RuntimeError):
@@ -21,6 +24,47 @@ class StateLockedError(RuntimeError):
 
 class StateCorruptError(ValueError):
     """The state file cannot be decoded or has an invalid structure."""
+
+
+def _release_key(key):
+    repo, separator, suffix = key.partition(":")
+    return repo.casefold() + separator + suffix
+
+
+def _merge_release_alias(previous, current):
+    old_active = previous.get("state") not in IDLE_RELEASE_STATES
+    new_active = current.get("state") not in IDLE_RELEASE_STATES
+    if old_active and new_active and previous.get("target") != current.get("target"):
+        raise StateCorruptError("同一仓库的大小写旧键记录了两个进行中的发版")
+    merged = dict(previous if old_active and not new_active else current)
+    if "candidates" in previous or "candidates" in current:
+        candidates = list(previous.get("candidates", []))
+        for candidate in current.get("candidates", []):
+            if candidate not in candidates:
+                candidates.append(candidate)
+        merged["candidates"] = candidates
+    return merged
+
+
+def _canonical_release_keys(data):
+    for section in ("repos", "releases", "released", "releasePushIntents", "releaseIntents"):
+        entries = data.get(section)
+        if not entries:
+            continue
+        normalize = _release_key if section.endswith("Intents") else str.casefold
+        canonical = {}
+        # Prefer fields from an already canonical key when aliases overlap.
+        for key in sorted(entries, key=lambda key: key == normalize(key)):
+            name, value = normalize(key), entries[key]
+            if not isinstance(value, dict):
+                raise StateCorruptError(f"Invalid {section} entry: {key}")
+            if name in canonical:
+                if section == "releases":
+                    value = _merge_release_alias(canonical[name], value)
+                else:
+                    value = dict(canonical[name], **value)
+            canonical[name] = value
+        data[section] = canonical
 
 
 class WatchState:
@@ -62,6 +106,19 @@ class WatchState:
                 self._lock_owner = None
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
 
+    def release_lock_path(self, repo):
+        # Percent-encode the separator rather than replacing it with a character
+        # that may also occur in an owner or repository name.
+        return self.path.parent / f"release-{quote(repo.casefold(), safe='')}.lock"
+
+    @contextmanager
+    def release_lock(self, repo):
+        path = self.release_lock_path(repo)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
     def read(self):
         """Read a complete snapshot, with defaults for a missing file or fields."""
         defaults = {
@@ -79,17 +136,19 @@ class WatchState:
         if not isinstance(data, dict):
             raise StateCorruptError(f"Expected a JSON object in {self.path}")
         fields = {key: type(value) for key, value in defaults.items()}
-        fields.update(heartbeat=(str, type(None)), intents=dict, released=dict, releasePushIntents=dict)
+        fields.update(heartbeat=(str, type(None)), intents=dict, releases=dict, released=dict,
+                      releasePushIntents=dict, releaseIntents=dict)
         for key, expected in fields.items():
             if key in data and not isinstance(data[key], expected):
                 raise StateCorruptError(f"Invalid {key} field in {self.path}")
         defaults.update(data)
+        _canonical_release_keys(defaults)
         return defaults
 
     @contextmanager
-    def _locked_snapshot(self):
+    def _locked_snapshot(self, wait_seconds=0):
         held = self._lock_owner == (os.getpid(), get_ident())
-        with nullcontext() if held else self.lock():
+        with nullcontext() if held else self.lock(wait_seconds=wait_seconds):
             yield self.read()
 
     def _write(self, data):
@@ -137,9 +196,9 @@ class WatchState:
             data["frozen"] = frozen
             self._write(data)
 
-    def _set_fields(self, section, key, fields):
-        with self._locked_snapshot() as data:
-            data[section].setdefault(key, {}).update(fields)
+    def _set_fields(self, section, key, fields, *, wait_seconds=0):
+        with self._locked_snapshot(wait_seconds) as data:
+            data.setdefault(section, {}).setdefault(key, {}).update(fields)
             self._write(data)
 
     def get_pr(self, repo, number):
@@ -161,28 +220,31 @@ class WatchState:
         """Update a single CI attempt while retaining fields omitted by the caller."""
         self._set_fields("runs", f"{repo}:{run_id}:{attempt}", fields)
 
+    def get_repo(self, repo):
+        return self.read()["repos"].get(repo.casefold(), {})
+
     def get_cursor(self, repo):
-        return self.read()["repos"].get(repo, {}).get("cursor")
+        return self.get_repo(repo).get("cursor")
 
     def set_cursor(self, repo, run_id):
         self.set_repo(repo, cursor=run_id)
 
     def set_repo(self, repo, **fields):
         """Update repository watch fields without changing the narrowing hold."""
-        self._set_fields("repos", repo, fields)
+        self._set_fields("repos", repo.casefold(), fields)
 
     def get_narrowed(self, repo):
-        return self.read()["repos"].get(repo, {}).get("narrowed")
+        return self.get_repo(repo).get("narrowed")
 
     def narrow_repo(self, repo, reason, source_run):
-        self._set_fields("repos", repo, {"narrowed": {
+        self.set_repo(repo, narrowed={
             "reason": reason, "at": self.now().isoformat(), "sourceRun": source_run,
-        }})
+        })
 
     def resume(self, repo):
         """Clear repository narrowing and retain its cursor and other fields."""
         with self._locked_snapshot() as data:
-            record = data["repos"].get(repo, {})
+            record = data["repos"].get(repo.casefold(), {})
             if "narrowed" in record:
                 del record["narrowed"]
                 self._write(data)
@@ -235,6 +297,28 @@ class WatchState:
 
     def pending_intents(self):
         return self.read().get("intents", {})
+
+    def get_release(self, repo):
+        return self.read().get("releases", {}).get(repo.casefold(), {})
+
+    def set_release(self, repo, **fields):
+        """Update release state and retain fields (including candidates) omitted by the caller."""
+        with self._locked_snapshot(RELEASE_STATE_WAIT) as data:
+            record = data.setdefault("releases", {}).setdefault(repo.casefold(), {})
+            record.setdefault("candidates", [])
+            record.update(fields)
+            self._write(data)
+
+    def get_release_intent(self, key):
+        return self.read().get("releaseIntents", {}).get(_release_key(key))
+
+    def set_release_intent(self, key, **fields):
+        self._set_fields("releaseIntents", _release_key(key), fields, wait_seconds=RELEASE_STATE_WAIT)
+
+    def release_history(self, repo):
+        data = self.read()
+        repo = repo.casefold()
+        return data["repos"].get(repo, {}).get("lastReleasedSha"), data.get("released", {}).get(repo, {})
 
     @staticmethod
     def _release_intent_key(repo, version, target, tag_object):
