@@ -14,7 +14,7 @@ from orchestrator.flow import (SG_CAPABILITY_MAP, VERIFIED, Stop, base_file, blo
                                rest_comment, verified_requirements)
 from orchestrator.state import IDLE_RELEASE_STATES, RELEASE_STATE_WAIT, StateLockedError
 from orchestrator.watch import (clean_detail, enqueue_release_notice, enqueue_release_pause, release_guard,
-                                release_issue_url, timestamp)
+                                release_issue_url, record_release_block, timestamp)
 from pipeline import release_gate
 from pipeline.limits import V2_SCHEMA, effective_level, load_limits, release_repos
 from pipeline.model import LEVELS, SEGMENTS
@@ -34,6 +34,7 @@ LOCAL_RELEASE_INSTRUCTIONS = {
     "record": ("after-release", "记录本次发布和本机验证结果"),
 }
 LOCAL_RELEASE_STEPS = tuple(LOCAL_RELEASE_INSTRUCTIONS)
+RELEASE_SLOT_FIELDS = ("state", "target", "version", "route", "issue", "step", "since", "pause", "notify")
 RELEASE_ERRORS = (Stop, ApiError, OSError, ValueError, StateLockedError)
 RELEASE_POLL_INTERVAL = 30
 RELEASE_AWAIT_TIMEOUT = 30 * 60
@@ -535,6 +536,17 @@ def _busy(record):
     return _ReleaseBusy("release", f"本仓库有进行中的发版（{record['state']}），请续跑原发版{suffix}")
 
 
+def _reconcile_untracked_order_pause(state, repo, record):
+    pause = record.get("pause") or {}
+    if (record.get("state") == "paused" and record.get("target") and pause.get("step") == "order"
+            and record.get("issue") is None and record.get("version") is None and not _pid_alive(record.get("pid"))):
+        # Older engines persisted a pause before an issue or version had been assigned.
+        record_release_block(state, repo, record["target"], pause["reason"],
+                             restore=dict.fromkeys((*RELEASE_SLOT_FIELDS, "pid")))
+        return state.get_release(repo)
+    return record
+
+
 @contextlib.contextmanager
 def _legacy_release(state, repo, dry_run):
     """Reserve the repository during an old invocation without holding its file lock."""
@@ -568,6 +580,7 @@ class _ReleaseClaim:
     def __init__(self, state, repo, target):
         self.state, self.repo, self.target = state, repo, target
         self.pid = os.getpid()
+        self.steps_started = False
 
     @contextlib.contextmanager
     def take(self, issue, preflight):
@@ -609,6 +622,11 @@ class _ReleaseClaim:
             fields = {"pid": self.pid}
             if phase not in ("running", "finishing") and not (record.get("pause") or {}).get("finishing"):
                 fields.update(state="running", since=self.state.now().isoformat())
+        if record.get("watchPid") == os.getppid():
+            # The supervisor must distinguish a returned preflight result from a dispatch failure.
+            fields["watchClaimed"] = record["watchPid"]
+        if (record.get("dispatchFailure") or {}).get("target") == self.target:
+            fields["dispatchFailure"] = None
         self.state.set_release(self.repo, **fields)
 
     def _owns(self, record):
@@ -644,21 +662,31 @@ class _ReleaseClaim:
             return evidence
 
     def before_step(self, io, step):
+        self.steps_started = True
         self.update(step=step)
         reason = release_guard(self.state, self.repo, io)
         if reason:
             raise Stop(step, f"发版守卫：{reason}")
 
+    def _idle_fields(self):
+        previous = self.previous if self.previous.get("state") in IDLE_RELEASE_STATES else {}
+        return {key: previous.get(key) for key in RELEASE_SLOT_FIELDS}
+
+    def block_unstarted(self, reason):
+        with self.owned():
+            record_release_block(self.state, self.repo, self.target, reason, restore=dict(self._idle_fields(), pid=None))
+
     def release_unstarted(self):
-        """Leave a preflight result eligible for candidate rechecking."""
+        """Restore a waiting release or return an unstarted candidate to the queue."""
         with self.state.release_lock(self.repo):
             record = self.state.get_release(self.repo)
-            if (self._owns(record) and record.get("state") == "running"
-                    and record.get("issue") is None and record.get("version") is None):
-                fields = {key: self.previous.get(key) for key in
-                          ("state", "target", "version", "route", "issue", "step", "since", "pause", "notify")}
-                if self.previous.get("state") == "running":
-                    fields.update(state=None, target=None, since=None)
+            if not self._owns(record) or record.get("state") != "running" or self.steps_started:
+                return
+            if self.previous.get("state") in ("paused", "waiting-human"):
+                fields = {key: self.previous.get(key) for key in ("state", "step", "since", "pause")}
+                self.state.set_release(self.repo, **fields)
+            elif record.get("issue") is None and record.get("version") is None:
+                fields = self._idle_fields()
                 self.state.set_release(self.repo, **fields, pid=None)
 
 
@@ -802,6 +830,8 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
         state = io.release_state()
         with state.release_lock(canonical):
             current = state.get_release(canonical)
+            if not dry_run and (target is not None or tag is not None or resume is not None):
+                current = _reconcile_untracked_order_pause(state, canonical, current)
         phase, tracked_issue = current.get("state"), current.get("issue")
         active = phase not in IDLE_RELEASE_STATES
         if active and (target is not None and current.get("target") != target.lower()
@@ -1541,6 +1571,7 @@ def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmat
 
 def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_version, confirm, dry_run, notes,
                 refresh_release_token, claim=None):
+    target_only = tag is None and issue is None
     handoff_version = tag[1:] if tag is not None else None
     version, route, previous = handoff_version, "human" if tag is not None else None, None
     level, level_raw, cap_reason = None, None, None
@@ -1628,6 +1659,8 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             version, route = handoff_version, "human"
             if cli_version is not None and cli_version not in (version, f"v{version}"):
                 raise _ReleaseBusy("version", f"--version {cli_version!r} 与交接版本 {version} 不一致")
+        if claim is not None and target_only and claim.previous.get("state") in ("paused", "waiting-human"):
+            raise _busy(claim.previous)
         handoff = handoff_version is not None
         if start and journal is not None:
             key = journal.key("issue", "open")
@@ -1638,7 +1671,10 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                     raise Stop("issue", "发版 issue 的起始块与创建意图不一致")
                 if not intent["done"]:
                     journal.put(key, done=True, result=[issue, url])
-            claim.update(issue=issue)
+            if claim.previous.get("state") in IDLE_RELEASE_STATES:
+                claim.update(issue=issue, version=start["version"], route=start["route"])
+            else:
+                claim.update(issue=issue)
             issue_trusted = True
         if owner.get("type") != "User" or type(owner.get("id")) is not int or owner["id"] < 1:
             raise Stop("repo", "默认只为所有者是 User 的仓库发布，组织仓库需人工处理")
@@ -1648,12 +1684,18 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                 _qualify_target(reader, repo, base_ref, target, work, app_id)
                 previous = _release_baseline(io, repo, target, work, resuming=handoff or start is not None)
                 order = release_gate.release_order(previous["sha"], target, work.release_is_ancestor)
+                if order["status"] == "stop":
+                    if issue is None and start is None:
+                        if claim is not None:
+                            claim.block_unstarted(order["reason"])
+                        return outcome(1, "stopped", order["reason"])
+                    raise Stop("order", order["reason"])
+                if claim is not None and (claim.previous.get("blocked") or {}).get("target") == target:
+                    claim.update(blocked=None)
                 if order["status"] == "covered":
                     if claim is not None:
                         claim.update(state="covered", pause=None)
                     return outcome(0, "covered", order["reason"])
-                if order["status"] == "stop":
-                    raise Stop("order", order["reason"])
                 if previous["sha"] is None and not handoff:
                     first = release_gate.next_version(None, [])
                     route = first["route"]
@@ -1677,7 +1719,10 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             notes.extend(level_reasons)
             cap_reason = "；".join(level_reasons) or None
             if route == "human" and not handoff:
-                return outcome(1, "waiting", "本次发布需人批：" + "；".join(report["reasons"]))
+                reason = "本次发布需人批：" + "；".join(report["reasons"])
+                if issue is not None or start is not None:
+                    raise Stop("route", reason)
+                return outcome(1, "waiting", reason)
             checklist = _release_checklist(target, version, report, modules, steps, approved_level,
                                            level_reasons, approved_reasons)
             manual_steps = {step["id"] for step in checklist["steps"] if step["needsUser"]} - set(RELEASE_APPROVAL_STEPS)
@@ -1747,9 +1792,6 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                                 and (local_intent is None or (local_intent["done"]
                                                              and local_intent["result"]["status"] != "done")))
             if confirm is not None and not can_confirm_step:
-                prior_state = claim.previous.get("state")
-                if prior_state in ("waiting-human", "paused"):
-                    claim.update(state=prior_state, step=claim.previous.get("step"))
                 return outcome(1, "stopped", "当前步骤不能使用 --confirm，只能确认清单上正在等待的人工步骤",
                                allow_confirm=False)
             if route in ("confirm", "human"):
@@ -1839,8 +1881,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
         return outcome(1, "stopped", error.reason, allow_confirm=False)
     except RELEASE_ERRORS as error:
         reason = _release_reason(io, error)
-        if claim is not None and (issue is not None or journal is not None
-                                  or isinstance(error, Stop) and error.step == "order"):
+        if claim is not None and (issue is not None or journal is not None):
             try:
                 with claim.owned() as current:
                     phase = current["state"]

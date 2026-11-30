@@ -21,8 +21,11 @@ PR_TARGET = re.compile(rf"({REPO.pattern})(?:#(\d+))?")
 ACTIVE_PRS = ("automerge-requested", "automerge-on")
 TIMEOUT = timedelta(minutes=60)
 RELEASE_HUMAN_TIMEOUT = timedelta(hours=24)
+RELEASE_DISPATCH_DELAYS = (5, 15, 60)
 RECOVERY = "重新运行 autopilot run 并通过验证"
 WATCH_ERRORS = (degrade.ApiError, flow.Stop, token.TokenError, OSError, subprocess.TimeoutExpired)
+RELEASE_RECOVERY_ERRORS = (*WATCH_ERRORS, ValueError)
+MAIN_WORKFLOWS_CACHE_SIZE = 128
 
 
 def digest(value):
@@ -32,6 +35,16 @@ def digest(value):
 def clean_detail(value):
     value = re.sub(r"\b(?:gh[pousr]_[\w]+|github_pat_[\w]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b", "[redacted]", value)
     return flow.defang(" ".join(value.split())[:500])
+
+
+def release_error_detail(error, io=None):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"本机命令超时（{error.timeout} 秒）"
+    detail = str(error)
+    secret = getattr(io, "token", None)
+    if isinstance(secret, str) and secret:
+        detail = detail.replace(secret, "[redacted]")
+    return clean_detail(detail)
 
 
 def pause_intent(repo, number, record, reason, recovery, *, user=False, notify=None):
@@ -69,10 +82,47 @@ def release_evidence(state, repo, version, record, *, issue=None):
     return "，".join(parts)
 
 
-def enqueue_release_notice(state, repo, key, targets, body, *, issue=None):
+def enqueue_release_notice(state, repo, key, targets, body, *, issue=None, release_fields=None):
+    queued = False
     for target in dict.fromkeys(targets):
-        state.enqueue_notification(target, body, f"{key}:notice:{target}", repo=repo,
-                                   number=issue if target == "user" else None, release=True)
+        added = state.enqueue_notification(target, body, f"{key}:notice:{target}", repo=repo,
+                                           number=issue if target == "user" else None, release=True,
+                                           release_fields=release_fields)
+        queued = queued or added
+    return queued
+
+
+def release_order_notice_key(repo, target):
+    return f"{repo}:release:{target}:order"
+
+
+def record_release_block(state, repo, target, reason, *, restore=None):
+    """Record a divergence and return any unstarted claim to the idle slot."""
+    fields = dict(restore or {})
+    with state.lock(wait_seconds=RELEASE_STATE_WAIT):
+        blocked = dict(target=target, reason=reason, at=state.now().isoformat())
+        body = f"{repo} 目标提交 {target}：上次发版提交与目标分叉，需人工处理。"
+        queued = enqueue_release_notice(state, repo, release_order_notice_key(repo, target), ["user"], body,
+                                        release_fields=dict(fields, blocked=blocked))
+        if not queued and fields:
+            state.set_release(repo, **fields)
+
+
+def record_dispatch_failure(state, repo, target, option, returncode, detail, **fields):
+    with state.lock(wait_seconds=RELEASE_STATE_WAIT):
+        previous = state.get_release(repo).get("dispatchFailure") or {}
+        same = (previous.get("target"), previous.get("option")) == (target, option)
+        count = previous["count"] + 1 if same else 1
+        fields["dispatchFailure"] = dict(target=target, option=option, returncode=returncode, detail=detail,
+                                         at=state.now().isoformat(), count=count)
+        if count in (1, len(RELEASE_DISPATCH_DELAYS)):
+            delay = RELEASE_DISPATCH_DELAYS[count - 1]
+            key = f"{repo}:release:{target}:{option}:dispatch-failure:{count}"
+            body = (f"{repo} 发版派发失败（第 {count} 次，目标 {target}）。"
+                    f"{detail}。至少等待 {delay} 分钟再试。")
+            if enqueue_release_notice(state, repo, key, ["user"], body, release_fields=fields):
+                return
+        state.set_release(repo, **fields)
 
 
 def enqueue_release_pause(state, repo, record, pause, *, comment=False):
@@ -184,7 +234,7 @@ def main_run_blocks_release(record):
     return bool(record.get("pause")) or record.get("state") in ("paused", "red-classified", "rerun")
 
 
-def main_run_recovery(io, repo, records):
+def main_run_recovery(io, repo, records, *, main_workflows_cache=None):
     """Match a failed attempt against later successful attempts in the same history."""
     successes = sorted(((key, row) for key, row in records if row.get("state") == "green"), reverse=True)
 
@@ -194,7 +244,15 @@ def main_run_recovery(io, repo, records):
 
     @lru_cache(maxsize=None)
     def main_workflows(target):
-        return io.release_main_workflows(repo, target)
+        if main_workflows_cache is None:
+            return io.release_main_workflows(repo, target)
+        key = repo, target
+        if key not in main_workflows_cache:
+            names = io.release_main_workflows(repo, target)
+            if len(main_workflows_cache) >= MAIN_WORKFLOWS_CACHE_SIZE:
+                main_workflows_cache.pop(next(iter(main_workflows_cache)))
+            main_workflows_cache[key] = names
+        return main_workflows_cache[key]
 
     @lru_cache(maxsize=None)
     def workflow_name(run_id):
@@ -223,7 +281,7 @@ def main_run_recovery(io, repo, records):
     return recovered
 
 
-def release_guard(state, repo, io):
+def release_guard(state, repo, io, *, main_workflows_cache=None, recovery_error=None):
     """Return the first active watch hold on a release, or None."""
     repo = release_gate.canonical_repo(repo)
 
@@ -243,12 +301,19 @@ def release_guard(state, repo, io):
         if paused:
             return "巡检暂停：" + (paused.get("reason") or "仓库巡检出错")
 
-        recovered = main_run_recovery(io, repo, runs)
+        recovered = main_run_recovery(io, repo, runs, main_workflows_cache=main_workflows_cache)
         for (run_id, attempt), run in runs:
-            if main_run_blocks_release(run) and not recovered((run_id, attempt), run):
-                workflow = run.get("workflow_id") or "主 CI（旧记录）"
-                reason = (run.get("pause") or {}).get("reason") or run.get("reason") or "主干运行未通过"
-                return f"工作流 {workflow} 的运行 {run_id}/{attempt} 尚无后继成功：{reason}"
+            if not main_run_blocks_release(run):
+                continue
+            try:
+                if recovered((run_id, attempt), run):
+                    continue
+            except RELEASE_RECOVERY_ERRORS as error:
+                if recovery_error is not None:
+                    recovery_error(io, repo, run_id, attempt, error)
+            workflow = run.get("workflow_id") or "主 CI（旧记录）"
+            reason = (run.get("pause") or {}).get("reason") or run.get("reason") or "主干运行未通过"
+            return f"工作流 {workflow} 的运行 {run_id}/{attempt} 尚无后继成功：{reason}"
 
         if not issues_checked:
             issues = flow.active_degrade_issues(io, repo)
@@ -267,7 +332,7 @@ class Watch:
     """Inspect PRs and CI under the watch lock, then dispatch releases outside it."""
 
     def __init__(self, state, config, io_for, *, followups, disable_automerge, narrow, ledger, ledger_events,
-                 spawn_release):
+                 spawn_release, main_workflows_cache):
         self.state = state
         self.config = config
         self.io_for = io_for
@@ -276,6 +341,8 @@ class Watch:
         self.narrow = narrow
         self.ledger = ledger
         self.spawn_release = spawn_release
+        self.main_workflows_cache = main_workflows_cache
+        self.release_recovery_failed = set()
         self.logged = {row.get("key") for row in ledger_events() if isinstance(row, dict)}
         self.failed = False
 
@@ -851,9 +918,14 @@ class Watch:
             if not pending:
                 if not pilot or not main_run_blocks_release(record):
                     continue
-                if recovery is None:
-                    recovery = main_run_recovery(io, canonical, list(main_run_records(canonical, records)))
-                if recovery((run_id, attempt), record):
+                try:
+                    if recovery is None:
+                        recovery = main_run_recovery(io, canonical, list(main_run_records(canonical, records)),
+                                                     main_workflows_cache=self.main_workflows_cache)
+                    if recovery((run_id, attempt), record):
+                        continue
+                except RELEASE_RECOVERY_ERRORS as error:
+                    self.release_recovery_error(io, canonical, run_id, attempt, error)
                     continue
             try:
                 live = checked_run(io.api(f"repos/{repo}/actions/runs/{run_id}"))
@@ -871,6 +943,12 @@ class Watch:
                 break
             cursor = max(cursor, run_id)
         return cursor
+
+    def release_recovery_error(self, io, repo, run_id, attempt, error):
+        self.release_recovery_failed.add(repo)
+        detail = release_error_detail(error, io)
+        key = f"{repo}:{run_id}:{attempt}:{digest(detail)}:watch-release-recovery-error"
+        self.event(key, "watch-release-recovery-error", repo=repo, run_id=run_id, attempt=attempt, detail=detail)
 
     def deliver(self, item):
         key, target, body = (item[field] for field in ("key", "target", "body"))
@@ -936,16 +1014,41 @@ class Watch:
                                repo=repo, target=candidate, coveredBy=baseline)
             self.state.remove_release_candidates(repo, covered)
             candidates = [candidate for candidate in candidates if candidate not in covered]
+            blocked = record.get("blocked")
+            if blocked and ancestor(blocked["target"], baseline):
+                self.state.set_release(repo, blocked=None)
+        blocked_target = (record.get("blocked") or {}).get("target")
+        if candidates:
+            # A candidate that already diverged remains in the queue until a release covers it.
+            # Its durable notice identifies it even after a different target becomes blocked.
+            snapshot = self.state.read()
+            notices = set(snapshot["done"])
+            notices.update(item["key"] for item in snapshot["outbox"])
+            candidates = [candidate for candidate in candidates if candidate != blocked_target
+                          and f"{release_order_notice_key(repo, candidate)}:notice:user" not in notices]
         if not candidates:
             return None
 
         target = next((candidate for candidate in reversed(candidates)
                        if all(ancestor(other, candidate) for other in candidates)), None)
-        if target is None or (baseline and not ancestor(baseline, target)):
-            key = digest(json.dumps([baseline, candidates]))
+        if target is None:
+            conflicts = sorted(set(candidates))
+            key = digest(json.dumps(conflicts))
+            body = f"{repo} 发版候选互不包含，需人工处理。候选提交：{'、'.join(conflicts)}。"
+            with self.state.lock(wait_seconds=RELEASE_STATE_WAIT):
+                enqueue_release_notice(self.state, repo, f"{repo}:release:{key}:diverged", ["user"], body)
             self.event(f"{repo}:{key}:watch-release-diverged", "watch-release-diverged", repo=repo,
                        candidates=candidates, baseline=baseline,
-                       reason="没有同时包含所有候选与既有发布基线的候选，已留在队列")
+                       reason="没有同时包含所有候选的提交，已留在队列")
+            return None
+        if baseline and not ancestor(baseline, target):
+            reason = "上次发版提交与目标分叉，需人工处理"
+            failure = record.get("dispatchFailure")
+            restore = {"dispatchFailure": None} if failure and failure["target"] != target else None
+            record_release_block(self.state, repo, target, reason, restore=restore)
+            key = digest(json.dumps([baseline, target]))
+            self.event(f"{repo}:{key}:watch-release-diverged", "watch-release-diverged", repo=repo,
+                       candidates=candidates, baseline=baseline, reason=reason)
             return None
         return target
 
@@ -1018,12 +1121,13 @@ class Watch:
             try:
                 with self.state.release_lock(repo):
                     record = self.state.get_release(repo)
+                    if watch_worker_alive(record.get("watchPid"), engine._pid_alive) or engine._pid_alive(
+                            record.get("pid")):
+                        continue
+                    record = engine._reconcile_untracked_order_pause(self.state, repo, record)
                     phase = record.get("state")
                     waiting = phase in ("waiting-human", "paused")
                     if not waiting and (phase not in IDLE_RELEASE_STATES or not record.get("candidates")):
-                        continue
-                    if watch_worker_alive(record.get("watchPid"), engine._pid_alive) or engine._pid_alive(
-                            record.get("pid")):
                         continue
                     if (phase == "waiting-human" and record.get("since")
                             and self.state.now() - timestamp(record["since"]) > RELEASE_HUMAN_TIMEOUT):
@@ -1040,28 +1144,44 @@ class Watch:
                     if waiting and not issue:
                         continue
                     io = self.io_for(repo)
-                    comment = self.release_comment(io, repo, record, engine) if waiting else None
-                    target = self.release_candidates(io, repo, record) if not waiting else None
-                    if comment is None and target is None:
+                    target = record.get("target") if waiting else self.release_candidates(io, repo, record)
+                    if target is None:
                         continue
-                    reason = release_guard(self.state, repo, io)
+                    option, value = ("--resume", issue) if waiting else ("--target", target)
+                    failure = record.get("dispatchFailure")
+                    if failure:
+                        if (failure["target"], failure["option"]) != (target, option):
+                            self.state.set_release(repo, dispatchFailure=None)
+                        else:
+                            index = min(failure["count"], len(RELEASE_DISPATCH_DELAYS)) - 1
+                            delay = timedelta(minutes=RELEASE_DISPATCH_DELAYS[index])
+                            if self.state.now() < timestamp(failure["at"]) + delay:
+                                continue
+                    if repo in self.release_recovery_failed:
+                        continue
+                    comment = self.release_comment(io, repo, record, engine) if waiting else None
+                    if waiting and comment is None:
+                        continue
+                    reason = release_guard(self.state, repo, io, main_workflows_cache=self.main_workflows_cache,
+                                           recovery_error=self.release_recovery_error)
                     if reason:
                         key = digest(json.dumps([target, issue, reason]))
                         self.event(f"{repo}:{key}:watch-release-blocked", "watch-release-blocked",
                                    repo=repo, target=target, issue=issue, reason=f"等守卫解除：{reason}")
                         continue
-                    args = ("--resume", issue) if waiting else ("--target", target)
-                    fields = {"watchPid": self.spawn_release(repo, *args)}
+                    try:
+                        pid = self.spawn_release(repo, option, value)
+                    except OSError as error:
+                        detail = clean_detail(error.strerror or str(error))
+                        record_dispatch_failure(self.state, repo, target, option, None, detail)
+                        raise
+                    fields = {"watchPid": pid, "watchClaimed": None}
                     if comment is not None:
                         fields["consumedCommentIds"] = [*record.get("consumedCommentIds", []), comment]
                     self.state.set_release(repo, **fields)
             except (*WATCH_ERRORS, StateLockedError) as exc:
                 self.failed = True
-                detail = str(exc)
-                secret = getattr(io, "token", None)
-                if secret:
-                    detail = detail.replace(secret, "[redacted]")
-                detail = clean_detail(detail)
+                detail = release_error_detail(exc, io)
                 self.event(f"{repo}:{digest(detail)}:watch-release-error", "watch-release-error",
                            repo=repo, detail=detail)
 
@@ -1123,3 +1243,11 @@ def watch_worker_alive(pid, pid_alive):
         return os.waitpid(pid, os.WNOHANG)[0] == 0
     except ChildProcessError:
         return pid_alive(pid)
+
+
+def reap_watch_workers():
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0] > 0:
+            pass
+    except ChildProcessError:
+        pass

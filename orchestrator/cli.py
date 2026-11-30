@@ -1766,13 +1766,15 @@ def watch_release_process(repo, option, value):
     pid = os.getpid()
     # Watch holds this lock until it has persisted the dispatch and its comment ID.
     with state.release_lock(repo):
-        if state.get_release(repo).get("watchPid") != pid:
+        dispatch = state.get_release(repo)
+        if dispatch.get("watchPid") != pid:
             return
+    target = value if option == "--target" else dispatch.get("target")
     event = dict(event="watch-release-exit", repo=repo, pid=pid, at=LocalIO.now())
     event["target" if option == "--target" else "issue"] = value if option == "--target" else int(value)
     try:
         try:
-            result = subprocess.run(["python3", "-B", "orchestrator/cli.py", "release",
+            result = subprocess.run([sys.executable, "-B", "orchestrator/cli.py", "release",
                                      "--repo", repo, option, value], cwd=HUB, stdin=subprocess.DEVNULL,
                                     close_fds=True, capture_output=True, encoding="utf-8", errors="replace")
             event.update(returncode=result.returncode, stdout=watch.clean_detail(result.stdout),
@@ -1783,12 +1785,25 @@ def watch_release_process(repo, option, value):
         LocalIO.ledger(event)
     finally:
         with state.release_lock(repo):
-            if state.get_release(repo).get("watchPid") == pid:
-                state.set_release(repo, watchPid=None)
+            record = state.get_release(repo)
+            if record.get("watchPid") == pid:
+                fields = dict(watchPid=None, watchClaimed=None)
+                claimed = record.get("watchClaimed") == pid or any(
+                    record.get(key) != dispatch.get(key) for key in ("state", "target", "issue", "pause", "pid"))
+                if target and "returncode" in event and event["returncode"] != 0 and not claimed:
+                    detail = event["stderr"] or event["stdout"] or f"发版进程退出（{event['returncode']}）"
+                    if option == "--resume":
+                        # The saved dispatch comment is still needed when no engine claimed the release.
+                        fields["consumedCommentIds"] = dispatch.get("consumedCommentIds", [])[:-1]
+                    watch.record_dispatch_failure(state, repo, target, option, event["returncode"], detail, **fields)
+                else:
+                    if event.get("returncode") == 0 and (record.get("dispatchFailure") or {}).get("target") == target:
+                        fields["dispatchFailure"] = None
+                    state.set_release(repo, **fields)
 
 
 @contextlib.contextmanager
-def watch_round(state):
+def watch_round(state, main_workflows_cache):
     connections = {}
 
     def mint_io(repo, permissions):
@@ -1834,7 +1849,7 @@ def watch_round(state):
     watcher = watch.Watch(state, LocalIO.local_config(), io_for, followups=recover_followups,
                           disable_automerge=disable_automerge, narrow=narrow,
                           ledger=LocalIO.ledger, ledger_events=LocalIO.ledger_events,
-                          spawn_release=spawn_watch_release)
+                          spawn_release=spawn_watch_release, main_workflows_cache=main_workflows_cache)
     try:
         yield watcher
     finally:
@@ -1844,10 +1859,12 @@ def watch_round(state):
 
 def watch_command(args):
     state = WatchState(STATE)
+    main_workflows_cache = {}
     controls = [flag for flag, enabled in (("--freeze", args.freeze), ("--unfreeze", args.unfreeze),
                                            ("--resume", args.resume)) if enabled]
     try:
         while True:
+            watch.reap_watch_workers()
             try:
                 with contextlib.ExitStack() as stack:
                     with state.lock(wait_seconds=WATCH_LOCK_WAIT if controls else 0):
@@ -1858,7 +1875,7 @@ def watch_command(args):
                             watch.resume(state, repo, int(number) if number is not None else None)
                         if (args.unfreeze or args.resume) and not (args.once or args.freeze):
                             return 0
-                        watcher = stack.enter_context(watch_round(state))
+                        watcher = stack.enter_context(watch_round(state, main_workflows_cache))
                         watcher.round()
                     watcher.release_round()
                 status = 1 if watcher.failed else 0

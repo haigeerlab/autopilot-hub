@@ -1384,9 +1384,81 @@ class TargetOrderTest(unittest.TestCase):
                 self.assertEqual(result["result"], expected, result)
                 if expected == "stopped":
                     self.assertIn("分叉", result["reason"])
-                self.assertEqual(self.io.release_state().get_release(PILOT)["state"],
-                                 "covered" if expected == "covered" else "paused")
+                current = self.io.release_state().get_release(PILOT)
+                self.assertEqual(current["state"], "covered")
+                if expected == "stopped":
+                    self.assertEqual(current["blocked"]["target"], COMMIT)
                 self.assertEqual(self.io.writes(), [])
+
+    def test_untracked_divergence_releases_slot_and_notifies_once_per_target(self):
+        state = self.io.release_state()
+        self.io.history = ("d" * 40, {})
+        state.set_release(PILOT, state="done", target=self.io.previous, version="1.2.3", since=NOW,
+                          candidates=[COMMIT])
+        before = state.get_release(PILOT)
+        for _ in range(2):
+            result = self.start()
+            self.assertIn("分叉", result["reason"])
+            current = state.get_release(PILOT)
+            for field in ("state", "target", "version", "since"):
+                self.assertEqual(current[field], before[field], field)
+            self.assertEqual(current["blocked"]["target"], COMMIT)
+        notice, = state.pending_notifications()
+        self.assertTrue(notice["release"])
+        self.assertIn("上次发版提交与目标分叉，需人工处理", notice["body"])
+        state.dequeue_notification(notice["key"])
+
+        newer = "e" * 40
+        self.io.ancestors.add((newer, self.io.commit))
+        self.io.push_runs.append(self.io.workflow_run(head_sha=newer))
+        newer_result = self.start(target=newer)
+        self.assertIn("分叉", newer_result["reason"])
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], newer)
+
+        self.assertIn("分叉", self.start()["reason"])
+        self.assertEqual(len(state.pending_notifications()), 1)
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], newer)
+
+    def test_divergence_with_issue_still_pauses_release(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.history = ("d" * 40, {})
+        result = self.resume()
+        current = self.io.release_state().get_release(PILOT)
+        self.assertEqual((result["result"], current["state"], current["step"], current["issue"]),
+                         ("stopped", "paused", "order", 9))
+        self.assertIsNone(current.get("blocked"))
+
+    def test_legacy_preissue_order_pause_releases_slot_for_explicit_new_target(self):
+        state = self.io.release_state()
+        state.set_release(PILOT, state="paused", target=self.io.previous, issue=None, version=None, step="order",
+                          pause={"step": "order", "reason": "分叉", "at": NOW})
+        self.assertEqual(self.start()["issue"], 9)
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], self.io.previous)
+
+    def test_tracked_release_pauses_when_recomputed_route_requires_human(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.modules[0]["takeover"]["release"] = "human"
+        result = self.resume()
+        state = self.io.release_state()
+        current = state.get_release(PILOT)
+        self.assertEqual((result["result"], current["state"], current["step"], current["issue"]),
+                         ("stopped", "paused", "route", 9))
+        self.assertIn("本次发布需人批", current["pause"]["reason"])
+        self.assertTrue(any("本次发布需人批" in item["body"] for item in state.pending_notifications()))
+
+    def test_human_route_pause_retains_pinned_version_when_resuming_from_start_block(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.modules[0]["takeover"]["release"] = "human"
+        with tempfile.TemporaryDirectory() as directory:
+            state = WatchState(directory)
+            with mock.patch.object(self.io, "release_state", return_value=state):
+                self.assertEqual(self.resume()["result"], "stopped")
+            current = state.get_release(PILOT)
+        self.assertEqual((current["state"], current["issue"], current["version"], current["route"]),
+                         ("paused", 9, VERSION, "confirm"))
 
     def test_last_released_sha_uses_the_completed_record_version(self):
         self.io.history = (self.io.previous, {"1.2.3": {"target": self.io.previous, "ready": True, "completed": True}})
@@ -2734,6 +2806,33 @@ class HandoffTest(unittest.TestCase):
 
     def checklist(self):
         return self.io.blocks(engine.CHECKLIST)[-1][1]
+
+    def test_mismatched_handoff_version_keeps_pause_and_target_cannot_resume_it(self):
+        self.assertEqual(self.handoff()["result"], "waiting")
+        state = self.io.release_state()
+        pause = {"step": "await-release", "reason": "临时失败", "at": NOW}
+        state.set_release(PILOT, state="paused", issue=None, step=pause["step"], since=NOW, pause=pause)
+        before = state.get_release(PILOT)
+
+        rejected = engine.run(self.io, PILOT, target=COMMIT, version="8.0.0")
+        self.assertIn("与交接版本", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
+
+        self.io.approve()
+        rejected = engine.run(self.io, PILOT, target=COMMIT)
+        self.assertIn("进行中的发版", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
+        self.assertEqual(self.io.ran, [])
+
+    def test_mismatched_handoff_tag_keeps_waiting_state(self):
+        self.assertEqual(self.handoff()["result"], "waiting")
+        state = self.io.release_state()
+        state.set_release(PILOT, issue=None)
+        before = state.get_release(PILOT)
+        self.io.tags.append(("v8.0.0", COMMIT))
+        rejected = engine.run(self.io, PILOT, tag="v8.0.0")
+        self.assertIn("进行中的发版", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
 
     def test_handoff_waits_for_owner_then_starts_at_await_release(self):
         self.io.modules[0]["takeover"] = {"release": "human"}

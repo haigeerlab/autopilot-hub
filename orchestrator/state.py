@@ -239,12 +239,15 @@ class WatchState:
         })
 
     def resume(self, repo):
-        """Clear repository watch holds without changing release state."""
+        """Clear repository watch holds and release dispatch backoff."""
+        repo = repo.casefold()
         with self._locked_snapshot() as data:
-            record = data["repos"].get(repo.casefold(), {})
-            if "narrowed" in record or "pause" in record:
+            record = data["repos"].get(repo, {})
+            release = data.get("releases", {}).get(repo, {})
+            if "narrowed" in record or "pause" in record or "dispatchFailure" in release:
                 record.pop("narrowed", None)
                 record.pop("pause", None)
+                release.pop("dispatchFailure", None)
                 self._write(data)
 
     def record_repair(self, repo, number, reason_key, commit):
@@ -299,12 +302,16 @@ class WatchState:
     def get_release(self, repo):
         return self.read().get("releases", {}).get(repo.casefold(), {})
 
+    @staticmethod
+    def _update_release(data, repo, fields):
+        record = data.setdefault("releases", {}).setdefault(repo.casefold(), {})
+        record.setdefault("candidates", [])
+        record.update(fields)
+
     def set_release(self, repo, **fields):
         """Update release state and retain fields (including candidates) omitted by the caller."""
         with self._locked_snapshot(RELEASE_STATE_WAIT) as data:
-            record = data.setdefault("releases", {}).setdefault(repo.casefold(), {})
-            record.setdefault("candidates", [])
-            record.update(fields)
+            self._update_release(data, repo, fields)
             self._write(data)
 
     def enqueue_release_candidate(self, repo, target):
@@ -390,8 +397,8 @@ class WatchState:
     def is_done(self, key):
         return key in self.read()["done"]
 
-    def enqueue_notification(self, target, body, key, *, repo=None, number=None, release=False):
-        """Queue a notice once per key, including across successful delivery."""
+    def enqueue_notification(self, target, body, key, *, repo=None, number=None, release=False, release_fields=None):
+        """Queue a notice once per key and atomically apply any associated release update."""
         with self._locked_snapshot() as data:
             if key in data["done"] or any(item["key"] == key for item in data["outbox"]):
                 return False
@@ -401,6 +408,8 @@ class WatchState:
             if release:
                 item["release"] = True
             data["outbox"].append(item)
+            if release_fields is not None:
+                self._update_release(data, repo, release_fields)
             self._write(data)
             return True
 
