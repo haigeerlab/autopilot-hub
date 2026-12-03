@@ -1,5 +1,6 @@
 """Release engine tests with fake GitHub I/O and offline Git fixtures."""
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import copy
 import hashlib
@@ -12,13 +13,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Event
 import unittest
 from unittest import mock
+import weakref
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from admission import decide
 from orchestrator.flow import block, rest_comment
+from orchestrator.state import WatchState
 from pipeline import engine, limits, model
 
 REPO = "example/legacy-sandbox"
@@ -64,6 +68,9 @@ class FakeWork:
 
 class FakeIO:
     def __init__(self, steps=None):
+        directory = tempfile.TemporaryDirectory()
+        self.state_dir = directory.name
+        weakref.finalize(self, directory.cleanup)
         self.repo = REPO
         self.pipeline = {"template": "sandbox", "class": "sandbox", "rollback": True,
                          "steps": steps if steps is not None else [step()]}
@@ -77,6 +84,9 @@ class FakeIO:
 
     def bot_identity(self):
         return BOT
+
+    def release_state(self):
+        return WatchState(self.state_dir)
 
     def api_optional(self, path):
         self.calls.append(("GET", path, None))
@@ -95,6 +105,10 @@ class FakeIO:
                 return {"sha": self.commit}
             if "/comments" in path:
                 return copy.deepcopy(self.comments)
+            if path.endswith("/issues/9"):
+                return copy.deepcopy(self.issue)
+            if path.endswith("/issues?state=all&per_page=100"):
+                return [copy.deepcopy(self.issue)] if self.issue else []
         if method == "POST" and path.endswith("/labels"):
             self.label_exists = True
             return body
@@ -127,6 +141,9 @@ class FakeIO:
 
     def ledger(self, event):
         self.events.append(event)
+
+    def ledger_events(self, *, strict=False):
+        return list(self.events)
 
     def writes(self):
         return [call for call in self.calls if call[0] != "GET"]
@@ -789,11 +806,16 @@ class CLIIntegrationTest(unittest.TestCase):
         self.assertIn("push-tag", output)
         revoke.assert_called_once()
         io = TargetIO()
-        code, output, errors, _, revoke = self.invoke(["--tag", "v1.2.3"], io, repo=PILOT)
+        io.tags.append((f"v{VERSION}", COMMIT))
+        io.remote_tag = TAG_OBJECT, COMMIT
+        code, output, errors, mint, revoke = self.invoke(["--tag", f"v{VERSION}"], io, repo=PILOT)
         self.assertEqual(code, 1, errors)
-        self.assertIn("Task 8", output)
+        self.assertIn("确认发版", output)
         self.assertNotIn("--resume None", output)
-        self.assertEqual(io.writes(), [])
+        self.assertIn("--resume 9", output)
+        self.assertTrue(any(method == "POST" and path.endswith("/issues") for method, path, _ in io.writes()))
+        self.assertEqual(io.ran, [])
+        mint.assert_called_with(PILOT, {"contents": "read", "issues": "write"})
         revoke.assert_called_once()
 
     def test_cli_rejects_mixed_entries_and_malformed_new_arguments(self):
@@ -1131,6 +1153,7 @@ class TargetIO(FakeIO):
     def __init__(self):
         super().__init__()
         self.repo = PILOT
+        self.degrade_issues = []
         self.full_name = "HaigeerLab/Autopilot-Sandbox"
         self.owner = {"type": "User", "id": 7}
         self.previous = "b" * 40
@@ -1282,6 +1305,8 @@ class TargetIO(FakeIO):
         if method == "GET":
             if path.casefold() == "repos/" + self.repo:
                 return {"full_name": self.full_name, "default_branch": "main", "owner": self.owner}
+            if path.endswith("/issues?labels=autopilot:degrade&state=open&per_page=100"):
+                return self.degrade_issues
             if path.endswith("/pulls?per_page=100") and "/commits/" in path:
                 return [self.pr]
             if path.endswith("/issues/12/comments?per_page=100"):
@@ -1359,7 +1384,89 @@ class TargetOrderTest(unittest.TestCase):
                 self.assertEqual(result["result"], expected, result)
                 if expected == "stopped":
                     self.assertIn("分叉", result["reason"])
+                current = self.io.release_state().get_release(PILOT)
+                self.assertEqual(current["state"], "covered")
+                if expected == "stopped":
+                    self.assertEqual(current["blocked"]["target"], COMMIT)
                 self.assertEqual(self.io.writes(), [])
+
+    def test_untracked_divergence_releases_slot_and_notifies_once_per_target(self):
+        state = self.io.release_state()
+        self.io.history = ("d" * 40, {})
+        state.set_release(PILOT, state="done", target=self.io.previous, version="1.2.3", since=NOW,
+                          candidates=[COMMIT])
+        before = state.get_release(PILOT)
+        for _ in range(2):
+            result = self.start()
+            self.assertIn("分叉", result["reason"])
+            current = state.get_release(PILOT)
+            for field in ("state", "target", "version", "since"):
+                self.assertEqual(current[field], before[field], field)
+            self.assertEqual(current["blocked"]["target"], COMMIT)
+        notice, = state.pending_notifications()
+        self.assertTrue(notice["release"])
+        self.assertIn("上次发版提交与目标分叉，需人工处理", notice["body"])
+        state.dequeue_notification(notice["key"])
+
+        newer = "e" * 40
+        self.io.ancestors.add((newer, self.io.commit))
+        self.io.push_runs.append(self.io.workflow_run(head_sha=newer))
+        newer_result = self.start(target=newer)
+        self.assertIn("分叉", newer_result["reason"])
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], newer)
+
+        self.assertIn("分叉", self.start()["reason"])
+        self.assertEqual(len(state.pending_notifications()), 1)
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], newer)
+
+    def test_divergence_with_issue_still_pauses_release(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.history = ("d" * 40, {})
+        result = self.resume()
+        current = self.io.release_state().get_release(PILOT)
+        self.assertEqual((result["result"], current["state"], current["step"], current["issue"]),
+                         ("stopped", "paused", "order", 9))
+        self.assertIsNone(current.get("blocked"))
+
+    def test_legacy_preissue_order_pause_releases_slot_for_explicit_new_target(self):
+        state = self.io.release_state()
+        state.set_release(PILOT, state="paused", target=self.io.previous, issue=None, version=None, step="order",
+                          pause={"step": "order", "reason": "分叉", "at": NOW})
+        self.assertEqual(self.start()["issue"], 9)
+        self.assertEqual(state.get_release(PILOT)["blocked"]["target"], self.io.previous)
+
+    def test_tracked_release_pauses_when_recomputed_route_requires_human(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.modules[0]["takeover"]["release"] = "human"
+        result = self.resume()
+        state = self.io.release_state()
+        current = state.get_release(PILOT)
+        self.assertEqual((result["result"], current["state"], current["step"], current["issue"]),
+                         ("stopped", "paused", "route", 9))
+        self.assertIn("本次发布需人批", current["pause"]["reason"])
+        self.assertTrue(any("本次发布需人批" in item["body"] for item in state.pending_notifications()))
+
+    def test_human_route_pause_retains_pinned_version_when_resuming_from_start_block(self):
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.assertEqual(self.start()["result"], "waiting")
+        self.io.modules[0]["takeover"]["release"] = "human"
+        with tempfile.TemporaryDirectory() as directory:
+            state = WatchState(directory)
+            with mock.patch.object(self.io, "release_state", return_value=state):
+                self.assertEqual(self.resume()["result"], "stopped")
+            current = state.get_release(PILOT)
+        self.assertEqual((current["state"], current["issue"], current["version"], current["route"]),
+                         ("paused", 9, VERSION, "confirm"))
+
+    def test_last_released_sha_uses_the_completed_record_version(self):
+        self.io.history = (self.io.previous, {"1.2.3": {"target": self.io.previous, "ready": True, "completed": True}})
+        self.io.tags = [("v9.0.0", self.io.previous)]
+        result = self.start(dry_run=True)
+        self.assertEqual(result["version"], VERSION, result)
+        self.assertEqual(result["previous"]["sha"], self.io.previous)
+        self.assertEqual(result["previous"]["tag"], "v1.2.3")
 
     def test_first_release_is_human(self):
         self.io.tags = [("non-version", self.io.previous)]
@@ -1378,14 +1485,17 @@ class TargetOrderTest(unittest.TestCase):
 
     def test_release_tag_does_not_count_itself_as_previous(self):
         self.io.tags.append(("v8.0.0", COMMIT))
+        self.io.remote_tag = TAG_OBJECT, COMMIT
         result = self.start(target=None, tag="v8.0.0")
         self.assertEqual(result["target"], COMMIT, result)
         self.assertEqual(result["previous"]["tag"], "v1.2.3")
-        self.assertIn("Task 8", result["reason"])
+        self.assertIn("确认发版", result["reason"])
+        self.io = TargetIO()
         self.io.tags = [("v8.0.0", COMMIT)]
+        self.io.remote_tag = TAG_OBJECT, COMMIT
         result = self.start(target=None, tag="v8.0.0")
         self.assertEqual(result["previous"]["route"], "human")
-        self.assertEqual(self.io.writes(), [])
+        self.assertEqual((result["issue"], result["result"], self.io.ran), (9, "waiting", []))
 
     def test_release_tag_validation_and_exclusive_arguments(self):
         for options, reason in (({"target": None, "tag": "v1.02.3"}, "vX.Y.Z"),
@@ -1997,7 +2107,13 @@ class PushTagTest(unittest.TestCase):
         self.assertTrue(ready["ready"])
         self.io.history = (None, {VERSION: ready})
         self.io.tags.append((f"v{VERSION}", COMMIT))
-        self.assertEqual(self.start()["result"], "covered")
+        # A ready tag can cover an untracked target, including state from before
+        # claims were introduced. The active issue still owns its own state.
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(self.io, "release_state", return_value=WatchState(directory)):
+                self.assertEqual(self.start()["result"], "covered")
+        self.assertEqual(self.start()["result"], "stopped")
+        self.assertEqual(self.io.release_state().get_release(PILOT)["state"], "waiting-human")
         self.assertEqual(engine.run(self.io, PILOT, resume=9, confirm="已重启")["result"], "waiting")
         self.assertEqual(self.io.records()[-1]["id"], "reload-claude")
         self.assertEqual(len(self.io.tag_pushes), 1)
@@ -2243,6 +2359,795 @@ class LegacyReleaseTest(unittest.TestCase):
         self.assertNotIn("target", start)
         self.assertEqual(io.records()[-1]["id"], "reload-claude")
         self.assertEqual(io.ran[-1][2], REPO)
+
+
+class ReleaseLockTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA,
+                           release_repos=[PILOT], authorized_cap="auto-confirm")
+        patch = mock.patch.object(engine, "load_limits", return_value=self.policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.io = TargetIO()
+        self.state = self.io.release_state()
+
+    def test_simultaneous_claims_share_a_lock_and_allow_only_one_publisher(self):
+        start = Barrier(2)
+        entered, proceed = Event(), Event()
+        other = TargetIO()
+        other.state_dir = self.io.state_dir
+
+        def compete(io, spelling):
+            @contextlib.contextmanager
+            def checkout(*args):
+                entered.set()
+                if not proceed.wait(10):
+                    raise AssertionError("the other contender must return before the long step ends")
+                with TargetIO.release_checkout(io, *args) as work:
+                    yield work
+
+            io.release_checkout = checkout
+            start.wait(timeout=5)
+            return engine.run(io, spelling, target=COMMIT)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            both = [pool.submit(compete, io, spelling) for io, spelling in ((self.io, PILOT), (other, PILOT.upper()))]
+            try:
+                self.assertTrue(entered.wait(5))
+                finished, running = wait(both, timeout=5, return_when=FIRST_COMPLETED)
+                contender, = finished
+                owner, = running
+                result = contender.result()
+                self.assertEqual(result["result"], "stopped", result)
+                self.assertIn("正在", result["reason"])
+            finally:
+                proceed.set()
+            self.assertEqual(owner.result(timeout=15)["issue"], 9)
+        self.assertEqual(sum(io.issue is not None for io in (self.io, other)), 1)
+        self.assertEqual(self.state.get_release(PILOT.upper())["target"], COMMIT)
+        lock_files = list(Path(self.io.state_dir).glob("release-*.lock"))
+        self.assertEqual([p.name for p in lock_files], ["release-haigeerlab%2Fautopilot-sandbox.lock"])
+
+    def test_dead_running_claim_allows_only_original_target_to_resume(self):
+        child = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.state.set_release(PILOT, state="running", target=COMMIT, pid=child.pid, candidates=[self.io.commit])
+        blocked = engine.run(self.io, PILOT, target=self.io.commit)
+        self.assertEqual(blocked["result"], "stopped", blocked)
+        self.assertIsNone(self.io.issue)
+        resumed = engine.run(self.io, PILOT, target=COMMIT)
+        self.assertEqual(resumed["issue"], 9, resumed)
+        self.assertEqual(self.state.get_release(PILOT)["candidates"], [self.io.commit])
+
+    def test_new_target_never_replaces_waiting_paused_or_finishing(self):
+        for phase in ("waiting-human", "paused", "finishing"):
+            with self.subTest(phase=phase):
+                self.state.set_release(PILOT, state=phase, target=COMMIT, issue=9, candidates=[self.io.commit])
+                before = self.state.get_release(PILOT)
+                result = engine.run(self.io, PILOT.upper(), target=self.io.commit)
+                self.assertEqual(result["result"], "stopped", result)
+                self.assertEqual(self.state.get_release(PILOT), before)
+                self.assertEqual(self.io.ran, [])
+                self.assertEqual(self.io.writes(), [])
+
+    def test_old_entry_rejects_active_release_from_an_old_case_key(self):
+        start = {"version": VERSION, "commit": COMMIT, "template": "plugin", "level": "prepare",
+                 "pipeline_sha256": "b" * 64, "steps": ["impact"]}
+        self.io.issue = authored(block(engine.START, start), number=9, state="open")
+        self.state.path.write_text(json.dumps({
+            "releases": {self.io.full_name: {"state": "waiting-human", "target": COMMIT, "issue": 12}},
+        }), encoding="utf-8")
+        for options in ({"version": VERSION}, {"resume": 9}):
+            with self.subTest(options=options):
+                result = engine.run(self.io, PILOT.upper(), **options)
+                self.assertEqual(result["result"], "stopped", result)
+                self.assertIn("进行中", result["reason"])
+                self.assertEqual(self.io.writes(), [])
+                self.assertEqual(self.io.clones, [])
+
+    def test_live_legacy_invocation_prevents_a_new_claim_without_holding_the_file_lock(self):
+        legacy = FakeIO()
+        legacy.repo, legacy.state_dir = PILOT, self.io.state_dir
+        self.policy["release_repos"] = [REPO]
+        executing, proceed = Event(), Event()
+        run_release = FakeWork.run_release
+
+        def legacy_step(work, *args, **kwargs):
+            executing.set()
+            if not proceed.wait(10):
+                raise AssertionError("the new entry must return while the old command runs")
+            return run_release(work, *args, **kwargs)
+
+        with mock.patch.object(FakeWork, "run_release", new=legacy_step), ThreadPoolExecutor(max_workers=2) as pool:
+            old = pool.submit(run, legacy)
+            try:
+                self.assertTrue(executing.wait(5))
+                self.policy["release_repos"] = [PILOT]
+                new = pool.submit(engine.run, self.io, PILOT, target=COMMIT)
+                result = new.result(timeout=5)
+                self.assertEqual(result["result"], "stopped", result)
+                self.assertIn("旧入口", result["reason"])
+                self.assertIsNone(self.io.issue)
+            finally:
+                proceed.set()
+            self.assertEqual(old.result(timeout=10)["result"], "done")
+        self.assertIsNone(self.state.get_repo(PILOT)["legacyReleasePid"])
+
+    def test_lost_claim_stops_before_starting_the_next_step(self):
+        original = TargetWork.run_release
+
+        def take_over(work, command, *args, **kwargs):
+            result = original(work, command, *args, **kwargs)
+            self.state.set_release(PILOT, pid=os.getpid() + 1, target=self.io.commit)
+            return result
+
+        with mock.patch.object(TargetWork, "run_release", new=take_over):
+            result = engine.run(self.io, PILOT, target=COMMIT)
+        self.assertEqual(result["result"], "stopped", result)
+        self.assertIn("认领", result["reason"])
+        self.assertEqual([r[0] for r in self.io.ran], [self.io.pipeline["steps"][0]["run"]])
+        self.assertEqual(self.state.get_release(PILOT)["target"], self.io.commit)
+
+    def test_resume_observes_completion_between_entry_check_and_claim(self):
+        self.state.set_release(PILOT, state="finishing", target=COMMIT, issue=9, version=VERSION, route="auto")
+        read_release = self.state.get_release
+
+        def read_before_completion(repo):
+            record = read_release(repo)
+            if record["state"] == "finishing":
+                self.state.set_release(repo, state="done")
+            return record
+
+        with mock.patch.object(self.io, "release_state", return_value=self.state), \
+                mock.patch.object(self.state, "get_release", side_effect=read_before_completion), \
+                mock.patch.object(self.io, "release_issue", side_effect=AssertionError("issue has already closed")):
+            result = engine.run(self.io, PILOT, resume=9)
+        self.assertEqual(result["result"], "done", result)
+        self.assertEqual(self.state.get_release(PILOT)["state"], "done")
+        self.assertEqual(self.io.writes(), [])
+
+
+class _InterruptedRelease(BaseException):
+    """Abort at a durable boundary as if the worker had exited."""
+
+
+class RecoveryIO(TargetIO):
+    def __init__(self):
+        super().__init__()
+        self.valid_tag = True
+        self.release_runs = [release_run()]
+        self.pipeline["steps"] = [s for s in self.pipeline["steps"] if s["id"] not in ("restart-codex", "reload-claude")]
+        self.pipeline["steps"].append(step("after-record", at="after-release", run="after-record"))
+        self.commands = {s["id"]: s["run"] for s in self.pipeline["steps"]}
+
+    def release_history(self, repo):
+        return self.release_state().release_history(repo)
+
+    def release_intent_get(self, repo, version, target, tag_object):
+        return self.release_state().release_intent_get(repo, version, target, tag_object)
+
+    def release_intent_put(self, repo, version, record):
+        self.release_state().release_intent_put(repo, version, record)
+
+    def released_get(self, repo, version):
+        return self.release_state().released_get(repo, version)
+
+    def released_put(self, repo, version, record):
+        return self.release_state().released_put(repo, version, record)
+
+    def reply(self, body, **changes):
+        comment = dict({"id": len(self.comments) + 1, "user": self.owner, "body": body}, **changes)
+        self.comments.append(comment)
+        return comment["id"]
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA,
+                      release_repos=[PILOT], authorized_cap="auto-confirm")
+        patch = mock.patch.object(engine, "load_limits", return_value=policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.io = RecoveryIO()
+
+    def start(self):
+        return engine.run(self.io, PILOT, target=COMMIT)
+
+    def resume(self, **options):
+        return engine.run(self.io, PILOT, resume=9, **options)
+
+    def current(self):
+        return self.io.release_state().get_release(PILOT)
+
+    def attempts(self, step_id):
+        return sum(r[0] == self.io.commands[step_id] for r in self.io.ran)
+
+    @contextlib.contextmanager
+    def interrupt_step(self, step_id):
+        original = TargetWork.run_release
+
+        def run_step(work, command, *args, **kwargs):
+            result = original(work, command, *args, **kwargs)
+            if command == self.io.commands[step_id]:
+                raise _InterruptedRelease(step_id)
+            return result
+
+        with mock.patch.object(TargetWork, "run_release", new=run_step), self.assertRaises(_InterruptedRelease):
+            yield
+
+    def test_failed_and_timed_out_steps_pause_with_issue_evidence(self):
+        for failed, exit_code in (("full-test", 7), ("prepare", 124), ("install-local", 7),
+                                  ("verify-install", 7), ("record", 7), ("after-record", 7)):
+            with self.subTest(step=failed):
+                self.io = RecoveryIO()
+                original = TargetWork.run_release
+
+                def run_step(work, command, *args, **kwargs):
+                    result = original(work, command, *args, **kwargs)
+                    return dict(result, exit=exit_code) if command == self.io.commands[failed] else result
+
+                with mock.patch.object(TargetWork, "run_release", new=run_step):
+                    outcome = self.start()
+                self.assertEqual(outcome["result"], "stopped", outcome)
+                self.assertIn(f"退出码 {exit_code}", outcome["reason"])
+                record = self.current()
+                self.assertEqual((record["state"], record["step"], record["issue"]), ("paused", failed, 9))
+                self.assertEqual((record["pause"]["reason"], record["pause"]["step"]), (outcome["reason"], failed))
+                self.assertEqual(self.io.records()[-1]["status"], "stopped")
+                self.assertIn(outcome["reason"], self.io.comments[-1]["body"])
+                self.assertEqual(self.io.issue["state"], "open")
+                self.assertEqual(self.resume()["result"], "done")
+                self.assertEqual(self.attempts(failed), 2)
+
+    def test_release_workflow_timeout_pauses_await_release(self):
+        self.io.release_runs = []
+        result = self.start()
+        self.assertEqual(result["result"], "stopped", result)
+        self.assertIn("30 分钟", result["reason"])
+        self.assertEqual((self.current()["state"], self.current()["step"]), ("paused", "await-release"))
+        self.assertIn(result["reason"], self.io.comments[-1]["body"])
+        self.assertEqual(self.attempts("install-local"), 0)
+
+    def test_interrupted_local_steps_only_resume_from_that_step_or_the_next(self):
+        next_steps = {"install-local": "verify-install", "verify-install": "record", "record": "after-record"}
+        for interrupted, after in next_steps.items():
+            for restart in (interrupted, after):
+                with self.subTest(interrupted=interrupted, restart=restart):
+                    self.io = RecoveryIO()
+                    with self.interrupt_step(interrupted):
+                        self.start()
+                    pause = self.resume()
+                    self.assertEqual(pause["result"], "stopped", pause)
+                    self.assertEqual((self.current()["state"], self.current()["step"]), ("paused", interrupted))
+                    self.assertTrue(self.current()["pause"]["interrupted"])
+                    self.assertIn(interrupted, self.io.comments[-1]["body"])
+                    self.assertIn("await-release", self.io.comments[-1]["body"])
+                    self.assertEqual(self.attempts(interrupted), 1)
+                    self.assertEqual(self.attempts(after), 0)
+                    self.io.reply("继续发版 1")
+                    self.io.reply("继续发版 1 从 full-test")
+                    if interrupted != "record":
+                        self.io.reply("继续发版 1 从 after-record")
+                    self.io.reply(f"继续发版 2 从 {restart}")
+                    self.io.reply(f"继续发版 1 从 {restart}", user={"type": "User", "id": 999})
+                    self.io.edits[self.io.reply(f"继续发版 1 从 {restart}")] = NOW
+                    self.assertEqual(self.resume()["result"], "stopped")
+                    self.assertEqual(self.attempts(interrupted), 1)
+                    self.assertEqual(sum("中断" in c["body"] for c in self.io.comments), 1)
+
+                    words = f"已检查本机状态。\n\n继续发版 1 从 {restart}"
+                    self.io.reply(f"继续发版 1 从 {after if restart == interrupted else interrupted}")
+                    self.io.reply(words)
+                    self.io.reply("继续发版 1 从 prepare")
+                    result = self.resume()
+                    self.assertEqual(result["result"], "done", result)
+                    self.assertEqual(self.attempts(interrupted), 2 if restart == interrupted else 1)
+                    self.assertEqual(self.attempts(after), 1)
+                    completed = [r for r in self.io.records() if r["id"] == interrupted and r["status"] == "done"]
+                    self.assertEqual([r["confirmed_words"] for r in completed], [words])
+                    record_key = f"release_record:{PILOT}:{VERSION}"
+                    self.assertEqual([e["key"] for e in self.io.events if e["event"] == "release_record"], [record_key])
+
+    def test_resume_directive_cannot_authorize_a_second_interrupted_attempt(self):
+        with self.interrupt_step("install-local"):
+            self.start()
+        self.assertEqual(self.resume()["result"], "stopped")
+        self.io.reply("继续发版 1 从 install-local")
+        with self.interrupt_step("install-local"):
+            self.resume()
+        self.assertEqual(self.resume()["result"], "stopped")
+        self.assertEqual(self.attempts("install-local"), 2)
+        self.io.reply("继续发版 1 从 verify-install")
+        self.assertEqual(self.resume()["result"], "done")
+        self.assertEqual(self.attempts("install-local"), 2)
+
+    def test_recovers_an_issue_created_before_its_number_was_committed(self):
+        for entry in (self.start, self.resume):
+            with self.subTest(entry=entry.__name__):
+                self.io = RecoveryIO()
+                api = self.io.api
+
+                def interrupt_after_create(path, method="GET", body=None):
+                    result = api(path, method, body)
+                    if method == "POST" and path.endswith("/issues"):
+                        raise _InterruptedRelease("opened issue")
+                    return result
+
+                with mock.patch.object(self.io, "api", side_effect=interrupt_after_create), \
+                        self.assertRaises(_InterruptedRelease):
+                    self.start()
+                key = f"{PILOT}:release:{COMMIT}:{VERSION}:issue:open"
+                state = self.io.release_state()
+                self.assertEqual(self.current()["state"], "running")
+                self.assertIsNone(self.current()["issue"])
+                self.assertFalse(state.get_release_intent(key)["done"])
+                self.assertEqual(entry()["result"], "done")
+                self.assertTrue(state.get_release_intent(key)["done"])
+                self.assertEqual(sum(m == "POST" and p.endswith("/issues") for m, p, _ in self.io.calls), 1)
+
+    def test_manual_ai_step_can_wait_for_a_fresh_confirmation_after_a_known_failure(self):
+        install = next(s for s in self.io.pipeline["steps"] if s["id"] == "install-local")
+        install["auto_when"] = None
+        self.assertEqual(self.start()["result"], "waiting")
+        self.assertEqual(self.current()["step"], "install-local")
+        self.io.command_result["exit"] = 7
+        self.assertEqual(self.resume(confirm="执行安装")["result"], "stopped")
+        self.assertEqual(self.current()["state"], "paused")
+        self.io.command_result["exit"] = 0
+        self.assertEqual(self.resume()["result"], "waiting")
+        self.assertEqual(self.io.records()[-1]["status"], "waiting")
+        self.assertEqual(self.resume(confirm="重试安装")["result"], "done")
+        self.assertEqual(self.attempts("install-local"), 2)
+        record = next(r for r in self.io.records() if r["id"] == "install-local" and r["status"] == "done")
+        self.assertEqual(record["confirmed_words"], "重试安装")
+
+    def test_local_step_with_durable_result_is_not_repeated_if_its_comment_is_lost(self):
+        api = self.io.api
+
+        def interrupt_before_comment(path, method="GET", body=None):
+            record = engine.payload((body or {}).get("body", ""), engine.STEP)
+            if method == "POST" and record and record.get("id") == "verify-install":
+                raise _InterruptedRelease("verify comment")
+            return api(path, method, body)
+
+        with mock.patch.object(self.io, "api", side_effect=interrupt_before_comment), self.assertRaises(_InterruptedRelease):
+            self.start()
+        self.assertEqual(self.attempts("verify-install"), 1)
+        self.assertEqual(self.resume()["result"], "done")
+        self.assertEqual(self.attempts("verify-install"), 1)
+
+    def test_finishing_reconciles_last_sha_before_doing_the_remaining_effects(self):
+        set_repo = WatchState.set_repo
+
+        def interrupt_after_baseline(state, repo, **fields):
+            set_repo(state, repo, **fields)
+            if "lastReleasedSha" in fields:
+                raise _InterruptedRelease("lastReleasedSha")
+
+        with mock.patch.object(WatchState, "set_repo", new=interrupt_after_baseline), self.assertRaises(_InterruptedRelease):
+            self.start()
+        self.assertEqual(self.current()["state"], "finishing")
+        self.assertEqual(self.io.release_history(PILOT)[0], COMMIT)
+        self.assertIsNot(self.io.released_get(PILOT, VERSION).get("completed"), True)
+        # The start report is covered by ReportTest; the remaining events are the finishing journal.
+        self.assertEqual(self.io.events.pop(0)["event"], "release_plan")
+        self.assertEqual([e["event"] for e in self.io.events], ["release_record"])
+        self.assertEqual(self.io.issue["state"], "open")
+
+        with mock.patch.object(WatchState, "set_repo", new=interrupt_after_baseline), \
+                mock.patch.object(self.io, "release_issue", side_effect=AssertionError("no start block")), \
+                mock.patch.object(self.io, "release_checkout", side_effect=AssertionError("no checkout")):
+            self.assertEqual(self.resume()["result"], "done")
+        self.assertEqual(self.current()["state"], "done")
+        self.assertTrue(self.io.released_get(PILOT, VERSION)["completed"])
+        self.assertEqual([e["event"] for e in self.io.events], ["release_record", "release_done"])
+        self.assertEqual(self.io.issue["state"], "closed")
+        self.assertEqual(self.attempts("record"), 1)
+
+    def test_finishing_after_ledger_summary_or_close_interruption_is_idempotent(self):
+        for interrupted in ("ledger", "summary", "close"):
+            with self.subTest(interrupted=interrupted):
+                self.io = RecoveryIO()
+                api, ledger = self.io.api, self.io.ledger
+
+                def interrupt_after_api(path, method="GET", body=None):
+                    result = api(path, method, body)
+                    if (interrupted == "summary" and method == "POST"
+                            and (body or {}).get("body", "").startswith("发布全部完成")):
+                        raise _InterruptedRelease("summary")
+                    if interrupted == "close" and method == "PATCH":
+                        raise _InterruptedRelease("closed issue")
+                    return result
+
+                def interrupt_after_ledger(event):
+                    ledger(event)
+                    if interrupted == "ledger" and event["event"] == "release_done":
+                        raise _InterruptedRelease("ledger")
+
+                with mock.patch.object(self.io, "api", side_effect=interrupt_after_api), \
+                        mock.patch.object(self.io, "ledger", side_effect=interrupt_after_ledger), \
+                        self.assertRaises(_InterruptedRelease):
+                    self.start()
+                self.assertEqual(self.current()["state"], "finishing")
+                self.assertEqual(self.io.issue["state"], "closed" if interrupted == "close" else "open")
+                self.io.issue["body"] = "已经编辑：起始块不可用"
+
+                def only_unfinished_calls(path, method="GET", body=None):
+                    if interrupted == "close" and "/comments" in path:
+                        raise AssertionError("summary was already committed")
+                    return api(path, method, body)
+
+                with mock.patch.object(self.io, "release_issue", side_effect=AssertionError("no start block")), \
+                        mock.patch.object(self.io, "api", side_effect=only_unfinished_calls):
+                    self.assertEqual(self.resume()["result"], "done")
+                    self.assertEqual(self.resume()["result"], "done")
+                self.assertEqual(sum(e["event"] == "release_done" for e in self.io.events), 1)
+                self.assertEqual(sum(c["body"].startswith("发布全部完成") for c in self.io.comments), 1)
+                self.assertEqual(sum(m == "PATCH" for m, _, _ in self.io.calls), 1)
+                self.assertEqual(self.current()["state"], "done")
+
+
+class HandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.io = RecoveryIO()
+        self.io.tags.append((f"v{VERSION}", COMMIT))
+        self.io.remote_tag = TAG_OBJECT, COMMIT
+        self.policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA,
+                           release_repos=[PILOT], authorized_cap="auto-confirm")
+        policy = mock.patch.object(engine, "load_limits", return_value=self.policy)
+        policy.start()
+        self.addCleanup(policy.stop)
+
+    def handoff(self, **options):
+        return engine.run(self.io, PILOT, tag=f"v{VERSION}", **options)
+
+    def resume(self, **options):
+        return engine.run(self.io, PILOT, resume=9, **options)
+
+    def checklist(self):
+        return self.io.blocks(engine.CHECKLIST)[-1][1]
+
+    def test_mismatched_handoff_version_keeps_pause_and_target_cannot_resume_it(self):
+        self.assertEqual(self.handoff()["result"], "waiting")
+        state = self.io.release_state()
+        pause = {"step": "await-release", "reason": "临时失败", "at": NOW}
+        state.set_release(PILOT, state="paused", issue=None, step=pause["step"], since=NOW, pause=pause)
+        before = state.get_release(PILOT)
+
+        rejected = engine.run(self.io, PILOT, target=COMMIT, version="8.0.0")
+        self.assertIn("与交接版本", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
+
+        self.io.approve()
+        rejected = engine.run(self.io, PILOT, target=COMMIT)
+        self.assertIn("进行中的发版", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
+        self.assertEqual(self.io.ran, [])
+
+    def test_mismatched_handoff_tag_keeps_waiting_state(self):
+        self.assertEqual(self.handoff()["result"], "waiting")
+        state = self.io.release_state()
+        state.set_release(PILOT, issue=None)
+        before = state.get_release(PILOT)
+        self.io.tags.append(("v8.0.0", COMMIT))
+        rejected = engine.run(self.io, PILOT, tag="v8.0.0")
+        self.assertIn("进行中的发版", rejected["reason"])
+        self.assertEqual(state.get_release(PILOT), before)
+
+    def test_handoff_waits_for_owner_then_starts_at_await_release(self):
+        self.io.modules[0]["takeover"] = {"release": "human"}
+        waiting = self.handoff()
+        self.assertEqual((waiting["result"], waiting["route"], waiting["version"], waiting["target"]),
+                         ("waiting", "human", VERSION, COMMIT), waiting)
+        self.assertEqual(waiting["previous"]["tag"], "v1.2.3")
+        checklist = self.checklist()
+        self.assertEqual([s["id"] for s in checklist["steps"]],
+                         ["await-release", "install-local", "verify-install", "record", "after-record"])
+        self.assertFalse(any(s["needsUser"] for s in checklist["steps"]))
+        self.assertIn("确认发版 " + checklist["fingerprint"][:8], self.io.comments[0]["body"])
+        self.io.approve(user={"id": 99, "type": "User"})
+        edited = self.io.approve()
+        self.io.edits[edited] = NOW
+        self.assertEqual(self.resume()["result"], "waiting")
+        self.assertFalse(self.resume(confirm="同意发版")["allow_confirm"])
+        self.assertEqual((self.io.run_queries, self.io.ran, self.io.tag_clones, self.io.tag_pushes), ([], [], [], []))
+
+        approved = self.io.approve()
+        result = self.resume()
+        self.assertEqual((result["result"], result["route"], result["level"]), ("done", "human", "auto-confirm"), result)
+        self.assertEqual(self.io.records()[0]["id"], "await-release")
+        self.assertEqual(self.io.blocks(engine.CONFIRMED)[0][1]["commentId"], approved)
+        self.assertEqual([command for command, *_ in self.io.ran],
+                         [self.io.commands[s] for s in ("install-local", "verify-install", "record", "after-record")])
+        released = self.io.released_get(PILOT, VERSION)
+        self.assertEqual((released["tagObject"], released["pushedBy"], released["runId"], released["issue"],
+                          released["ready"], released["completed"]), (TAG_OBJECT, None, 11, 9, True, True))
+        self.assertEqual(self.io.release_history(PILOT)[0], COMMIT)
+        self.assertEqual(self.io.issue["state"], "closed")
+        self.assertEqual((self.io.tag_clones, self.io.tag_pushes), ([], []))
+
+    def test_missing_install_verify_and_record_entries_require_manual_completion(self):
+        self.io.contents[".github/autopr/interface.yml"] = "entries: {}"
+        self.assertEqual(self.handoff()["result"], "waiting")
+        self.assertEqual({s["id"] for s in self.checklist()["steps"] if s["needsUser"]},
+                         {"install-local", "verify-install", "record"})
+        self.io.approve()
+        self.assertEqual(self.resume()["result"], "waiting")
+        self.assertEqual(self.io.records()[-1]["id"], "install-local")
+        self.io.reply("继续发版 1", user={"id": 99, "type": "User"})
+        self.assertEqual(self.resume()["result"], "waiting")
+        self.assertEqual(self.io.records()[-1]["id"], "install-local")
+        words = "已安装。\n\n继续发版 1 从 install-local"
+        self.io.reply(words)
+        self.assertEqual(self.resume()["result"], "waiting")
+        self.assertEqual(self.io.records()[-2]["confirmed_words"], words)
+        self.assertEqual(self.io.records()[-1]["id"], "verify-install")
+        self.assertEqual(self.resume(confirm="已验证")["result"], "waiting")
+        self.assertEqual(self.io.records()[-1]["id"], "record")
+        self.assertEqual(self.resume(confirm="记录已保存")["result"], "done")
+        self.assertEqual([command for command, *_ in self.io.ran], ["after-record"])
+        self.assertEqual(sum(e["event"] == "release_record" for e in self.io.events), 1)
+
+    def test_local_creator_checks_release_identity_without_workflow(self):
+        self.policy["release_creator"] = {PILOT.upper(): "local"}
+        del self.io.contents[".github/workflows/release-tag.yml"]
+        self.io.release_runs = []
+        self.io.release_details = {"tag_name": "v9.0.0", "html_url": RELEASE_URL}
+        self.assertEqual(self.handoff()["result"], "waiting")
+        self.io.approve()
+        stopped = self.resume()
+        self.assertIn("tag_name", stopped["reason"])
+        self.assertEqual((self.io.run_queries, self.io.ran), ([], []))
+        self.io.release_details["tag_name"] = f"v{VERSION}"
+        self.assertEqual(self.resume()["result"], "done")
+        released = self.io.released_get(PILOT, VERSION)
+        self.assertEqual((released["pushedBy"], released["runId"], released["ready"]), (None, None, True))
+        self.assertEqual((self.io.run_queries, self.io.tag_pushes), ([], []))
+
+    def test_missing_off_main_or_unqualified_tag_stops_before_issue(self):
+        for case, reason in (("missing", "找不到远端"), ("off-main", "不在默认分支"), ("ci", "未成功")):
+            with self.subTest(case=case):
+                self.io = RecoveryIO()
+                if case != "missing":
+                    self.io.tags.append((f"v{VERSION}", COMMIT))
+                    self.io.remote_tag = TAG_OBJECT, COMMIT
+                if case == "off-main":
+                    self.io.ancestors.remove((COMMIT, self.io.commit))
+                if case == "ci":
+                    self.io.push_runs = [self.io.workflow_run(conclusion="failure")]
+                result = self.handoff()
+                self.assertIn(reason, result["reason"])
+                self.assertEqual((self.io.writes(), self.io.ran), ([], []))
+
+    def test_first_and_recorded_baselines_accept_the_tag_version(self):
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded):
+                self.io = RecoveryIO()
+                self.io.tags = [("v8.0.0", COMMIT)]
+                self.io.remote_tag = TAG_OBJECT, COMMIT
+                if recorded:
+                    self.io.release_state().set_repo(PILOT, lastReleasedSha=self.io.previous)
+                result = engine.run(self.io, PILOT, tag="v8.0.0")
+                expected = self.io.previous if recorded else None
+                self.assertEqual((result["result"], result["version"], result["previous"]["sha"]),
+                                 ("waiting", "8.0.0", expected), result)
+                self.assertEqual(self.io.ranges, [(expected, COMMIT)])
+                self.assertEqual(self.io.ran, [])
+
+    def test_tag_object_change_after_checklist_stops_before_installation(self):
+        self.assertEqual(self.handoff()["result"], "waiting")
+        pending = self.io.released_get(PILOT, VERSION)
+        self.assertEqual((pending["tagObject"], pending["pushedBy"], pending["ready"]), (TAG_OBJECT, None, False))
+        self.io.approve()
+        self.io.remote_tag = "0" * 40, COMMIT
+        result = self.resume()
+        self.assertIn("tag", result["reason"])
+        self.assertEqual(result["result"], "stopped", result)
+        self.assertEqual(self.io.ran, [])
+        self.assertEqual(self.io.released_get(PILOT, VERSION), pending)
+
+    def test_handoff_respects_cap_but_always_checks_release_after_owner_approval(self):
+        self.policy["repo_caps"] = {PILOT: "prepare"}
+        self.assertEqual(self.handoff()["result"], "waiting")
+        self.io.approve()
+        result = self.resume()
+        self.assertEqual((result["result"], result["level"], result["allow_confirm"]),
+                         ("waiting", "prepare", True), result)
+        self.assertEqual([(r["id"], r["status"]) for r in self.io.records()],
+                         [("await-release", "done"), ("install-local", "waiting")])
+        self.assertEqual(self.io.ran, [])
+
+
+class ReportTest(unittest.TestCase):
+    def setUp(self):
+        self.io = RecoveryIO()
+        self.state = self.io.release_state()
+        policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA,
+                      release_repos=[PILOT], authorized_cap="auto-confirm")
+        patch = mock.patch.object(engine, "load_limits", return_value=policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start(self):
+        with mock.patch("orchestrator.watch.local_notice", side_effect=AssertionError("only watch delivers")):
+            return engine.run(self.io, PILOT, target=COMMIT)
+
+    def test_auto_plan_is_logged_and_notified_before_running_steps(self):
+        self.io.modules.append(dict(self.io.modules[0], id="two"))
+        second = dict(self.io.pr, number=13)
+        third = dict(self.io.pr, number=14)
+        second_comment = authored('<!-- autopilot-evidence:v2 ' + json.dumps({
+            "head_sha": second["head"]["sha"], "module": "two", "verification": {"verdict": "pass"}}) + ' -->', id=1)
+        api = self.io.api
+
+        def scoped_prs(path, method="GET", body=None):
+            if "/commits/" in path and path.endswith("/pulls?per_page=100"):
+                return [self.io.pr, second, third]
+            if path.endswith(("/issues/13/comments?per_page=100", "/issues/14/comments?per_page=100")):
+                return [second_comment]
+            if path.endswith(("/pulls/13/files?per_page=100", "/pulls/14/files?per_page=100")):
+                return [{"filename": "src/file.py"}]
+            return api(path, method, body)
+
+        self.state.set_pr(PILOT.upper(), 12, notify="release-author")
+        self.state.set_pr(PILOT, 13, notify="release-author")
+        self.state.set_pr(PILOT, 14, notify="another-author")
+        self.state.set_pr(PILOT, 15, notify="out-of-scope")
+        self.state.record_repair(PILOT, 12, "check", "1" * 40)
+        self.state.record_repair(PILOT.upper(), 12, "verify", "1" * 40)
+        self.state.record_repair(PILOT, 12, "check", "2" * 40)
+        original = TargetWork.run_release
+
+        def observe_first_step(work, command, *args, **kwargs):
+            if not self.io.ran:
+                event, = self.io.events
+                self.assertEqual((event["event"], event["summary"], event["repo"], event["target"], event["version"],
+                                  event["route"], event["issue"]), ("release_plan", "将要做什么", PILOT, COMMIT, VERSION, "auto", 9))
+                checklist = self.io.blocks(engine.CHECKLIST)[0][1]
+                self.assertEqual(event["steps"], [{"id": s["id"], "needsUser": s["needsUser"]} for s in checklist["steps"]])
+                self.assertEqual(event["repairs"], {"12": 2, "13": 0, "14": 0})
+                self.assertEqual([(m["id"], m["releasePreauth"], m["scopeBase"], m["risk"], m["reasons"])
+                                  for m in event["modules"]], [(name, True, self.io.previous, "T2", []) for name in ("one", "two")])
+                notices = self.state.pending_notifications()
+                self.assertCountEqual([notice["target"] for notice in notices], ["release-author", "another-author"])
+                for notice in notices:
+                    self.assertIn("将要做什么", notice["body"])
+                    self.assertIn(self.io.issue["html_url"], notice["body"])
+            return original(work, command, *args, **kwargs)
+
+        with mock.patch.object(self.io, "api", side_effect=scoped_prs), \
+                mock.patch.object(TargetWork, "run_release", new=observe_first_step):
+            self.assertEqual(self.start()["result"], "done")
+
+    def test_without_session_only_user_is_notified_and_plan_records_invalidation(self):
+        self.io.risk = "T4"
+        self.io.modules[0]["takeover"]["releasePreauth"] = False
+        self.io.pr["title"] = "feat!: 修改接口"
+        result = self.start()
+        self.assertEqual((result["route"], result["result"]), ("confirm", "waiting"), result)
+        notice, = self.state.pending_notifications()
+        self.assertEqual(notice["target"], "user")
+        event, = self.io.events
+        module, = event["modules"]
+        self.assertIs(module["releasePreauth"], False)
+        self.assertIn("T4", " ".join(module["reasons"]))
+        self.assertIn("缺少有效提前授权", " ".join(module["reasons"]))
+        self.assertIn("升主版本", " ".join(module["reasons"]))
+        self.assertEqual(engine.run(self.io, PILOT, resume=9)["result"], "waiting")
+        self.assertEqual(self.io.events, [event])
+        self.assertEqual(self.state.pending_notifications(), [notice])
+
+    def test_paused_verify_install_notifies_with_release_evidence_and_never_retracts(self):
+        self.state.set_pr(PILOT, 12, notify="release-author")
+        original = TargetWork.run_release
+
+        def fail_verify(work, command, *args, **kwargs):
+            result = original(work, command, *args, **kwargs)
+            return dict(result, exit=1) if command == self.io.commands["verify-install"] else result
+
+        with mock.patch.object(TargetWork, "run_release", new=fail_verify):
+            result = self.start()
+        self.assertEqual(result["result"], "stopped", result)
+        self.assertEqual(self.state.get_release(PILOT)["state"], "paused")
+        notices = [item for item in self.state.pending_notifications() if "暂停" in item["body"]]
+        self.assertCountEqual([item["target"] for item in notices], ["user", "release-author"])
+        for notice in notices:
+            for evidence in ("verify-install", "退出码 1", f"v{VERSION}", RELEASE_URL, "运行 11",
+                             self.io.issue["html_url"]):
+                self.assertIn(evidence, notice["body"])
+        self.assertIn("verify-install", self.io.comments[-1]["body"])
+        self.assertEqual([method for method, _, _ in self.io.writes() if method == "DELETE"], [])
+        self.assertEqual(len(self.io.tag_pushes), 1)
+        self.assertEqual(self.io.remote_tag, (TAG_OBJECT, COMMIT))
+        self.assertTrue(self.io.released_get(PILOT, VERSION)["ready"])
+        self.assertEqual(self.io.issue["state"], "open")
+
+    def test_restart_codex_wait_is_queued_for_user(self):
+        self.state.set_pr(PILOT, 12, notify="release-author")
+        self.io.pipeline = model.resolve({"extends": "plugin-auto"})
+        result = self.start()
+        self.assertEqual((result["result"], self.state.get_release(PILOT)["step"]), ("waiting", "restart-codex"))
+        notice, = [item for item in self.state.pending_notifications() if item["target"] == "user"]
+        self.assertIn("restart-codex", notice["body"])
+        self.assertIn("ChatGPT／Codex", notice["body"])
+        self.assertEqual(engine.run(self.io, PILOT, resume=9)["result"], "waiting")
+        self.assertEqual([item for item in self.state.pending_notifications() if item["target"] == "user"], [notice])
+
+    def test_resume_after_interruption_between_report_and_queue_reuses_report_and_recipient(self):
+        self.state.set_pr(PILOT, 12, notify="original-author")
+        with mock.patch.object(WatchState, "enqueue_notification", side_effect=_InterruptedRelease), \
+                self.assertRaises(_InterruptedRelease):
+            self.start()
+        report, = self.io.events
+        self.assertEqual(report["event"], "release_plan")
+        self.assertEqual(self.io.ran, [])
+        self.assertEqual(self.state.pending_notifications(), [])
+        self.state.set_pr(PILOT, 12, notify="new-author")
+        self.assertEqual(engine.run(self.io, PILOT, resume=9)["result"], "done")
+        self.assertEqual([event for event in self.io.events if event["event"] == "release_plan"], [report])
+        notice, = self.state.pending_notifications()
+        self.assertEqual(notice["target"], "original-author")
+
+    def test_guard_step_timeout_and_interrupted_installation_all_queue_a_pause(self):
+        original = TargetWork.run_release
+        for cause, step_id, text in (("guard", "full-test", "发版守卫"), ("timeout", "full-test", "退出码 124"),
+                                     ("interruption", "install-local", "中断")):
+            with self.subTest(cause=cause):
+                self.io = RecoveryIO()
+                self.state = self.io.release_state()
+                self.state.set_pr(PILOT, 12, notify="release-author")
+
+                def stop_step(work, command, *args, **kwargs):
+                    if cause == "guard" and command == self.io.commands["impact"]:
+                        self.state.set_frozen(True)
+                    if command == self.io.commands[step_id]:
+                        if cause == "timeout":
+                            return {"exit": 124, "output": "timeout"}
+                        if cause == "interruption":
+                            raise _InterruptedRelease(step_id)
+                    return original(work, command, *args, **kwargs)
+
+                with mock.patch.object(TargetWork, "run_release", new=stop_step):
+                    if cause == "interruption":
+                        with self.assertRaises(_InterruptedRelease):
+                            self.start()
+                        outcome = engine.run(self.io, PILOT, resume=9)
+                    else:
+                        outcome = self.start()
+                self.assertIn(text, outcome["reason"])
+                record = self.state.get_release(PILOT)
+                self.assertEqual((record["state"], record["step"]), ("paused", step_id))
+                pauses = [item for item in self.state.pending_notifications() if "发版已暂停" in item["body"]]
+                self.assertCountEqual([item["target"] for item in pauses], ["release-author", "user"])
+                self.assertTrue(all(text in item["body"] and step_id in item["body"] for item in pauses))
+
+    def test_finishing_error_notifies_and_resumes_only_the_remaining_effects(self):
+        from degrade.run import ApiError
+
+        self.state.set_pr(PILOT, 12, notify="release-author")
+        api = self.io.api
+
+        def lose_close_response(path, method="GET", body=None):
+            result = api(path, method, body)
+            if method == "PATCH" and path.endswith("/issues/9"):
+                raise ApiError("没有收到关闭 issue 的响应")
+            return result
+
+        with mock.patch.object(self.io, "api", side_effect=lose_close_response):
+            result = self.start()
+        self.assertEqual(result["result"], "stopped", result)
+        record = self.state.get_release(PILOT)
+        self.assertEqual((record["state"], record["step"], self.io.issue["state"]), ("paused", "close-issue", "closed"))
+        pauses = [item for item in self.state.pending_notifications() if "发版已暂停" in item["body"]]
+        self.assertCountEqual([item["target"] for item in pauses], ["user", "release-author"])
+        self.assertTrue(all("关闭 issue" in item["body"] and "/issues/9" in item["body"] for item in pauses))
+        self.assertEqual(next(item for item in pauses if item["target"] == "user")["number"], 9)
+        wrong = engine.run(self.io, PILOT, resume=9, confirm="已完成")
+        self.assertEqual((wrong["result"], self.state.get_release(PILOT)["state"]), ("stopped", "paused"))
+        with mock.patch.object(self.io, "release_checkout", side_effect=AssertionError("no checkout")):
+            self.assertEqual(engine.run(self.io, PILOT, resume=9)["result"], "done")
+        self.assertEqual(sum(method == "PATCH" for method, _, _ in self.io.writes()), 1)
+        self.assertEqual(sum(event["event"] == "release_done" for event in self.io.events), 1)
 
 
 if __name__ == "__main__":

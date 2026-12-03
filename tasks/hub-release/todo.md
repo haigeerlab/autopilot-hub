@@ -18,18 +18,18 @@
 - [x] Task 5：建 tag、推 tag、等 Release 守卫步骤
   - 验证：R6、R7、R8
   - 文件：`pipeline/engine.py`、`orchestrator/cli.py`、`orchestrator/token.py`、`tests/test_engine.py`、`tests/test_release_checkout.py`
-- [ ] Checkpoint 2（gate）：推送并开实现 PR 一（Task 1～5），用户说「合并」
-- [ ] Task 6：发版状态、锁、幂等与收尾
+- [x] Checkpoint 2（gate）：推送并开实现 PR 一（Task 1～5），用户说「合并」（2026-11-29 hub#107 由用户合并，4703038；合并前两份独立审查 5 条成立已修）
+- [x] Task 6：发版状态、锁、幂等与收尾
   - 验证：R11（RecoveryTest）
   - 文件：`orchestrator/state.py`、`pipeline/engine.py`、`tests/test_state.py`、`tests/test_engine.py`
-- [ ] Task 7：watch 接入
+- [x] Task 7：watch 接入
   - 验证：R9（ReleaseQueueTest）、R10、R11（ReleaseResumeTest）、R17
   - 文件：`orchestrator/watch.py`、`orchestrator/state.py`、`orchestrator/cli.py`、`tests/test_watch.py`
-- [ ] Task 8：人批交接与通知
+- [x] Task 8：人批交接与通知
   - 验证：R12、R13
   - 文件：`pipeline/engine.py`、`orchestrator/cli.py`、`orchestrator/watch.py`、`tests/test_engine.py`、`tests/test_watch.py`
-- [ ] Checkpoint 3（report）：R9～R13、R17 通过
-- [ ] Task 9：README、CHANGELOG、职责边界
+- [x] Checkpoint 3（report）：R9～R13、R17 通过（2026-11-30：R12＋R13 24 项；R17 test_orchestrator／watch／state／classify 327 项；engine 等六组 281 项，含 R9～R11 各类；validate.sh --quick 通过）
+- [x] Task 9：README、CHANGELOG、职责边界
   - 验证：R18
   - 文件：`README.md`、`README.en.md`、`CHANGELOG.md`、`CLAUDE.md`、`AGENTS.md`
 - [ ] Checkpoint 4（gate）：推送并开实现 PR 二（Task 6～9），用户说「合并」

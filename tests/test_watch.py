@@ -3,12 +3,14 @@
 import base64
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io as streams
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -17,6 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 from degrade.run import ApiError, NotFound
 from orchestrator import cli, flow
 from orchestrator.state import StateLockedError, WatchState
+from pipeline import engine, limits
+from test_engine import COMMIT, PILOT, TargetIO
 
 
 REPO = "example/widget"
@@ -1101,6 +1105,947 @@ class ResumeTest(WatchTestCase):
         self.assertEqual(len(self.effects("narrow-push")), 1)
         self.assertEqual(len(self.effects("narrow-pr")), 1)
         self.assertEqual(self.state.pending_intents(), {})
+
+
+class ReleaseGitHub(FakeGitHub):
+    owner = {"id": 7, "type": "User"}
+
+    def __init__(self, state):
+        super().__init__(state)
+        self.ancestors = set()
+        self.edits = {}
+
+    def _api(self, path, method, body):
+        result = super()._api(path, method, body)
+        return dict(result, full_name=REPO.upper(), owner=self.owner) if path == f"repos/{REPO}" else result
+
+    def release_is_ancestor(self, repo, older, newer):
+        assert repo == REPO
+        return older == newer or (older, newer) in self.ancestors
+
+    def release_main_workflows(self, repo, target):
+        return {"CI"}
+
+    def release_workflow_name(self, repo, run_id):
+        assert repo == REPO
+        return self.runs[run_id]["name"]
+
+    def release_issue(self, repo, number):
+        return self.api(f"repos/{repo}/issues/{number}")
+
+    def release_comment_edited_at(self, comment):
+        return self.edits.get(comment["id"])
+
+
+class ReleaseWatchCase(WatchTestCase):
+    def setUp(self):
+        super().setUp()
+        self.github = ReleaseGitHub(self.state)
+        self.local_io.return_value = self.github
+        self.config["repos"][REPO]["watchMainRed"] = True
+        self.policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA, release_repos=[REPO.upper()])
+        policy = mock.patch.object(limits, "load_limits", return_value=self.policy)
+        self.addCleanup(policy.stop)
+        policy.start()
+        self.launches = []
+        self.real_spawn = cli.spawn_watch_release
+        launcher = mock.patch.object(cli, "spawn_watch_release", side_effect=self.launch)
+        self.launcher = launcher.start()
+        self.addCleanup(launcher.stop)
+        self.state.set_cursor(REPO, 0)
+
+    def launch(self, repo, option, value):
+        with WatchState(self.state.path.parent).lock():
+            self.launches.append((repo, option, value))
+
+    def successful_push(self, number, sha=MAIN, *, workflow_id=19, name="CI", attempt=1):
+        self.github.runs[number] = dict(ci(number, "push", head=sha, conclusion="success", attempt=attempt),
+                                        workflow_id=workflow_id, name=name)
+
+    def events(self, event):
+        return [row for row in LOCAL_IO.ledger_events() if row["event"] == event]
+
+
+class ReleaseQueueTest(ReleaseWatchCase):
+    def test_successful_default_push_enqueues_once_and_persists_workflow_id(self):
+        self.successful_push(10)
+        self.successful_push(11)
+        self.successful_push(12, PATCH)
+        self.github.runs[12]["head_branch"] = "feature"
+        self.github.runs[13] = ci(13, conclusion="success")
+
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [MAIN])
+        self.assertEqual(self.state.get_run(REPO, 10, 1)["workflow_id"], 19)
+        self.assertEqual(self.state.get_cursor(REPO), 11)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_candidate_is_durable_before_cursor_and_replays_without_duplicate(self):
+        self.successful_push(10)
+        with mock.patch.object(self.state, "set_cursor", side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):
+                self.once()
+        reopened = WatchState(self.directory)
+        self.assertEqual(reopened.get_release(REPO)["candidates"], [MAIN])
+        self.assertEqual(reopened.get_cursor(REPO), 0)
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(reopened.get_release(REPO)["candidates"], [MAIN])
+        self.assertEqual(reopened.get_cursor(REPO), 10)
+
+    def test_crash_before_enqueue_retries_success_after_pending_run_has_passed_cursor(self):
+        self.github.runs[10] = ci(10, "push", conclusion=None)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_cursor(REPO), 10)
+        self.successful_push(10)
+        with mock.patch.object(self.state, "enqueue_release_candidate", side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):
+                self.once()
+        reopened = WatchState(self.directory)
+        self.assertEqual(reopened.get_run(REPO, 10, 1)["state"], "pending")
+        self.assertEqual(reopened.get_release(REPO), {})
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(reopened.get_run(REPO, 10, 1)["state"], "green")
+        self.assertEqual(reopened.get_release(REPO)["candidates"], [MAIN])
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_first_main_watch_keeps_historical_successes_out_of_queue(self):
+        self.state = self.github.state = WatchState(self.directory / "initial", clock=lambda: NOW)
+        self.successful_push(10)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_cursor(REPO), 10)
+        self.assertEqual(self.state.get_release(REPO), {})
+        self.successful_push(11, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+
+    def test_descendant_is_chosen_then_ancestors_are_covered_on_done(self):
+        self.github.ancestors.add((HEAD, MAIN))
+        # Arrival order alone cannot choose the head.
+        self.successful_push(10, MAIN)
+        self.successful_push(11, HEAD)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+        self.state.set_release(REPO, state="done", target=MAIN, version="1.0.1")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["state"], "done")
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [])
+        self.assertEqual([row["target"] for row in self.events("watch-release-covered")], [HEAD])
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_incomparable_candidates_are_preserved_and_reported(self):
+        self.successful_push(10, MAIN)
+        self.successful_push(11, HEAD)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [MAIN, HEAD])
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.events("watch-release-diverged")[0]["candidates"], [MAIN, HEAD])
+
+    def test_incomparable_candidates_notify_once_per_set(self):
+        self.successful_push(10, MAIN)
+        self.successful_push(11, HEAD)
+        self.assertEqual(self.once(), 0)
+        notice, = self.state.pending_notifications()
+        self.assertTrue(notice["release"])
+        self.assertIn("候选", notice["body"])
+        self.assertIn(MAIN, notice["body"])
+        self.assertIn(HEAD, notice["body"])
+        self.state.set_release(REPO, candidates=[HEAD, MAIN])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual(self.state.pending_notifications(), [])
+        self.assertEqual(self.launches, [])
+
+    def test_blocked_candidate_does_not_prevent_dispatching_another_target(self):
+        self.state.set_release(REPO, candidates=[MAIN], blocked={"target": MAIN, "reason": "分叉", "at": RECENT})
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.successful_push(10, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+
+    def test_each_divergent_target_is_kept_in_history_without_blocking_later_candidates(self):
+        self.state.set_repo(REPO, lastReleasedSha=BASE)
+        for run, target in ((10, MAIN), (11, HEAD)):
+            self.successful_push(run, target)
+            self.assertEqual(self.once(), 0)
+            self.assertEqual(self.state.get_release(REPO)["blocked"]["target"], target)
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [MAIN, HEAD])
+
+        self.github.ancestors.add((BASE, PATCH))
+        self.successful_push(12, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+        self.assertEqual(len(self.effects("desktop")), 2)
+
+    def test_legacy_preissue_order_pause_does_not_hold_new_candidate(self):
+        self.state.set_release(REPO, state="paused", target=MAIN, issue=None, version=None, step="order",
+                               pause={"step": "order", "reason": "分叉", "at": RECENT}, candidates=[MAIN, PATCH])
+        self.assertEqual(self.once(), 0)
+        current = self.state.get_release(REPO)
+        self.assertIsNone(current["state"])
+        self.assertEqual(current["blocked"]["target"], MAIN)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+
+    def test_covered_cleanup_preserves_incomparable_candidate(self):
+        self.github.ancestors.add((HEAD, MAIN))
+        self.state.set_release(REPO, state="done", target=MAIN, candidates=[HEAD, MAIN, PATCH])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [PATCH])
+        self.assertEqual(self.state.get_release(REPO)["blocked"]["target"], PATCH)
+        self.assertEqual(self.events("watch-release-diverged")[0]["candidates"], [PATCH])
+        self.assertEqual(self.launches, [])
+
+    def test_completed_release_covers_pending_ancestors_even_with_a_new_hold(self):
+        self.github.ancestors.add((HEAD, MAIN))
+        self.state.set_release(REPO, state="done", target=MAIN, candidates=[HEAD, MAIN])
+        self.state.set_frozen(True)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [])
+        self.assertEqual([row["target"] for row in self.events("watch-release-covered")], [HEAD])
+        self.assertEqual(self.launches, [])
+
+    def test_unfinished_candidate_stays_and_a_newer_one_takes_priority(self):
+        self.successful_push(10, COMMIT)
+        self.assertEqual(self.once(), 0)
+        io = TargetIO()
+        io.repo, io.full_name = REPO, REPO.upper()
+        io.modules[0].update(overallDesign=None, status="in_progress")
+        with mock.patch.object(io, "release_state", return_value=self.state), \
+                mock.patch.object(engine, "load_limits", return_value=self.policy):
+            outcome = engine.run(io, REPO, target=COMMIT)
+        self.assertIn("需求未做完", outcome["reason"])
+        self.assertEqual(io.writes(), [])
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [COMMIT])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", COMMIT)] * 2)
+        self.github.ancestors.add((COMMIT, PATCH))
+        self.successful_push(11, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches[-1], (REPO, "--target", PATCH))
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [COMMIT, PATCH])
+
+    def test_active_release_keeps_new_successes_without_dispatch(self):
+        self.successful_push(10, MAIN)
+        for phase in ("running", "waiting-human", "paused", "finishing"):
+            with self.subTest(phase=phase):
+                self.state.set_release(REPO, state=phase, target=HEAD)
+                self.assertEqual(self.once(), 0)
+                self.assertEqual(self.state.get_release(REPO)["candidates"], [MAIN])
+                self.assertEqual(self.state.get_release(REPO)["state"], phase)
+                self.assertEqual(self.launches, [])
+
+    def test_nonpilot_or_disabled_main_watch_does_not_enqueue(self):
+        self.successful_push(10)
+        self.config["repos"][REPO]["watchMainRed"] = False
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_cursor(REPO), 0)
+        self.policy["release_repos"] = ["other/widget"]
+        self.config["repos"][REPO]["watchMainRed"] = True
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_cursor(REPO), 10)
+        self.assertEqual(self.state.get_release(REPO), {})
+        self.assertEqual(self.launches, [])
+
+    def test_supervisor_starts_detached_and_inherits_no_git_or_github_credentials(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "token", "GITHUB_ENTERPRISE_TOKEN": "token",
+                                         "GIT_CONFIG_COUNT": "1"}), \
+                mock.patch.object(subprocess, "Popen") as popen:
+            popen.return_value.pid = 1234
+            self.assertEqual(self.real_spawn(REPO, "--target", MAIN), 1234)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[1:3], ["-B", "-c"])
+        self.assertEqual(command[-3:], [REPO, "--target", MAIN])
+        options = popen.call_args.kwargs
+        self.assertEqual(options["cwd"], cli.HUB)
+        self.assertTrue(options["start_new_session"])
+        self.assertTrue(options["close_fds"])
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        self.assertTrue({"GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GIT_CONFIG_COUNT"}.isdisjoint(options["env"]))
+
+    def test_supervisor_requires_persisted_dispatch_and_logs_child_result(self):
+        with mock.patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "需求未做完，这次不发\n", "ghs_fake_token\n")
+            cli.watch_release_process(REPO, "--target", MAIN)
+            run.assert_not_called()
+            self.state.set_release(REPO, candidates=[MAIN], watchPid=os.getpid())
+            cli.watch_release_process(REPO, "--target", MAIN)
+        self.assertEqual(run.call_args.args[0],
+                         [sys.executable, "-B", "orchestrator/cli.py", "release", "--repo", REPO, "--target", MAIN])
+        self.assertEqual(run.call_args.kwargs["cwd"], cli.HUB)
+        self.assertTrue(run.call_args.kwargs["close_fds"])
+        event, = self.events("watch-release-exit")
+        self.assertEqual((event["target"], event["returncode"], event["stdout"], event["stderr"]),
+                         (MAIN, 1, "需求未做完，这次不发", "[redacted]"))
+        self.assertIsNone(self.state.get_release(REPO)["watchPid"])
+        self.assertEqual(self.state.get_release(REPO)["candidates"], [MAIN])
+
+    def test_release_child_uses_supervisor_python(self):
+        self.state.set_release(REPO, candidates=[MAIN], watchPid=os.getpid())
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+                mock.patch.object(sys, "executable", "current-interpreter"):
+            cli.watch_release_process(REPO, "--target", MAIN)
+        self.assertEqual(run.call_args.args[0][0], "current-interpreter")
+
+    def test_watch_loop_reaps_completed_children_with_nonblocking_wait(self):
+        with mock.patch.object(os, "waitpid", side_effect=[(42, 0), (43, 0), (0, 0), ChildProcessError]) as waitpid, \
+                mock.patch.object(cli.time, "sleep", side_effect=[None, KeyboardInterrupt]):
+            self.assertEqual(self.command("watch"), 0)
+        self.assertEqual(waitpid.call_args_list, [mock.call(-1, os.WNOHANG)] * 4)
+
+
+class ReleaseDispatchTest(ReleaseWatchCase):
+    def setUp(self):
+        super().setUp()
+        self.now = NOW
+        self.state = self.github.state = WatchState(self.directory, clock=lambda: self.now)
+        self.state.set_release(REPO, candidates=[MAIN])
+
+    def child_failure(self, result, *, option="--target", value=MAIN):
+        self.state.set_release(REPO, watchPid=os.getpid())
+        with mock.patch.object(subprocess, "run") as run:
+            if isinstance(result, OSError):
+                run.side_effect = result
+            else:
+                run.return_value = result
+            cli.watch_release_process(REPO, option, value)
+
+    def test_unclaimed_dispatch_failures_back_off_and_notify_at_first_and_cap(self):
+        # Test both token setup failure and inability to spawn the child.
+        nonzero = subprocess.CompletedProcess([], 2, "", "换不出机器人令牌 ghs_fake_token")
+        missing = FileNotFoundError(2, "No such file or directory", "python3")
+        for count, delay in enumerate((5, 15, 60, 60), 1):
+            failure = nonzero if count == 1 else missing
+            self.child_failure(failure)
+            record = self.state.get_release(REPO)
+            self.assertEqual(record.get("dispatchFailure"), {
+                "target": MAIN, "option": "--target", "returncode": 2 if count == 1 else None,
+                "detail": "换不出机器人令牌 [redacted]" if count == 1 else "No such file or directory",
+                "at": self.now.isoformat(), "count": count,
+            })
+            self.assertIsNone(record["watchPid"])
+            self.assertEqual(len(self.state.pending_notifications()), int(count in (1, 3)))
+            self.now += timedelta(minutes=delay, seconds=-1)
+            self.assertEqual(self.once(), 0)
+            self.assertEqual(len(self.launches), count - 1)
+            self.now += timedelta(seconds=1)
+            self.assertEqual(self.once(), 0)
+            self.assertEqual(len(self.launches), count)
+        self.assertEqual(len(self.effects("desktop")), 2)
+
+    def test_new_target_and_watch_resume_clear_dispatch_backoff(self):
+        failure = subprocess.CompletedProcess([], 2, "", "令牌签发失败")
+        self.child_failure(failure)
+        self.github.ancestors.add((MAIN, PATCH))
+        self.successful_push(10, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+        self.assertIsNone(self.state.get_release(REPO).get("dispatchFailure"))
+        self.child_failure(failure, value=PATCH)
+        self.assertIsNotNone(self.state.get_release(REPO).get("dispatchFailure"))
+        self.assertEqual(self.command("watch", "--resume", REPO.upper()), 0)
+        self.assertIsNone(self.state.get_release(REPO).get("dispatchFailure"))
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)] * 2)
+
+    def test_supervisor_spawn_error_is_subject_to_dispatch_backoff(self):
+        self.launcher.side_effect = OSError("无法启动监督进程")
+        self.once()
+        failure = self.state.get_release(REPO).get("dispatchFailure")
+        self.assertIsNotNone(failure)
+        self.assertEqual((failure["target"], failure["returncode"], failure["count"]), (MAIN, None, 1))
+        self.once()
+        self.assertEqual(self.launcher.call_count, 1)
+
+    def test_child_that_pauses_release_does_not_add_dispatch_failure(self):
+        self.state.set_release(REPO, watchPid=os.getpid())
+
+        def pause(*args, **kwargs):
+            self.state.set_release(REPO, target=MAIN, state="paused", pause={"reason": "步骤失败"}, issue=100)
+            return subprocess.CompletedProcess([], 1, "步骤失败", "")
+
+        with mock.patch.object(subprocess, "run", side_effect=pause):
+            cli.watch_release_process(REPO, "--target", MAIN)
+        self.assertIsNone(self.state.get_release(REPO).get("dispatchFailure"))
+
+    def test_child_that_claims_but_defers_candidate_is_not_a_dispatch_failure(self):
+        io = TargetIO()
+        io.modules[0].update(overallDesign=None, status="in_progress")
+        self.state.set_release(PILOT, candidates=[COMMIT], watchPid=os.getpid())
+
+        def defer(*args, **kwargs):
+            result = engine.run(io, PILOT, target=COMMIT)
+            self.assertIn("需求未做完", result["reason"])
+            return subprocess.CompletedProcess([], result["code"], result["reason"], "")
+
+        with mock.patch.object(subprocess, "run", side_effect=defer), \
+                mock.patch.object(io, "release_state", return_value=self.state), \
+                mock.patch.object(engine, "load_limits", return_value={"release_repos": [PILOT]}), \
+                mock.patch.object(os, "getppid", return_value=os.getpid()):
+            cli.watch_release_process(PILOT, "--target", COMMIT)
+        self.assertIsNone(self.state.get_release(PILOT).get("dispatchFailure"))
+        self.assertIsNone(self.state.get_release(PILOT)["state"])
+
+
+GUARD_CASES = {
+    "freeze": "冻结", "narrow": "收紧", "watch pause": "巡检暂停",
+    "workflow pause": "工作流", "red": "工作流", "degrade": "降级 issue",
+}
+
+
+def set_release_guard(state, repo, kind, issues):
+    if kind == "freeze":
+        state.set_frozen(True)
+    elif kind == "narrow":
+        state.narrow_repo(repo, "main-red", "11:1")
+    elif kind == "watch pause":
+        state.set_repo(repo, pause={"reason": "API 失败"})
+    elif kind == "degrade":
+        issues.append(dict(number=100, state="open", labels=["autopilot:degrade"], body="降级待处理"))
+    else:
+        state.set_run(repo, 11, 1, event="push", headSha=HEAD, workflow_id=19,
+                      state="paused" if kind == "workflow pause" else "red-classified",
+                      pause={"reason": "配置错误"} if kind == "workflow pause" else None)
+        state.set_run(repo, 12, 1, event="push", headSha=MAIN, state="green", workflow_id=20)
+
+
+class ReleaseGuardTest(ReleaseWatchCase):
+    def test_recovery_read_errors_do_not_pause_inspection_or_open_release_guard(self):
+        failures = (("release_is_ancestor", ApiError("compare 失败")),
+                    ("release_workflow_name", NotFound("workflow 未读到")),
+                    ("release_main_workflows", flow.Stop("eligibility", "无法读取降级 caller")),
+                    ("release_main_workflows", OSError("clone 失败")),
+                    ("release_main_workflows", subprocess.TimeoutExpired("clone", 60)))
+        for index, (method, error) in enumerate(failures):
+            with self.subTest(method=method, error=error):
+                self.state = self.github.state = WatchState(self.directory / str(index), clock=lambda: NOW)
+                self.state.set_cursor(REPO, 12)
+                self.state.set_run(REPO, 11, 1, event="push", headSha=HEAD, state="paused", pause={"reason": "红"})
+                self.state.set_run(REPO, 12, 1, event="push", headSha=MAIN, state="green")
+                self.github.runs.clear()
+                self.github.runs[11] = ci(11, "push", head=HEAD, conclusion="startup_failure")
+                self.successful_push(12)
+                self.successful_push(13, PATCH)
+                self.github.ancestors = {(HEAD, MAIN)}
+                with mock.patch.object(self.github, method, side_effect=error):
+                    self.assertEqual(self.once(), 0)
+                    self.assertNotIn("pause", self.state.get_repo(REPO))
+                    self.assertEqual(self.state.get_cursor(REPO), 13)
+                    self.assertEqual(self.state.get_run(REPO, 11, 1)["state"], "paused")
+                    self.assertIn("尚无后继成功", cli.watch.release_guard(self.state, REPO, self.github))
+                self.assertEqual(self.launches, [])
+                event = self.events("watch-release-recovery-error")[-1]
+                self.assertEqual((event["run_id"], event["attempt"]), (11, 1))
+                expected = "本机命令超时" if isinstance(error, subprocess.TimeoutExpired) else str(error)
+                self.assertIn(expected, event["detail"])
+
+    def test_legacy_workflow_names_by_target_are_cached_across_watch_rounds(self):
+        self.state.set_cursor(REPO, 12)
+        self.state.set_run(REPO, 11, 1, event="push", headSha=HEAD, state="paused")
+        self.state.set_run(REPO, 12, 1, event="push", headSha=MAIN, state="green", workflow_name="Other")
+        self.github.runs[11] = ci(11, "push", head=HEAD, conclusion="startup_failure")
+        self.github.ancestors = {(HEAD, MAIN)}
+        with mock.patch.object(self.github, "release_main_workflows", return_value={"CI"}) as workflows, \
+                mock.patch.object(cli.time, "sleep", side_effect=[None, KeyboardInterrupt]):
+            self.assertEqual(self.command("watch"), 0)
+        workflows.assert_called_once_with(REPO, MAIN)
+
+    def test_recovery_error_keeps_dispatch_guard_closed_until_next_watch_round(self):
+        self.state.set_cursor(REPO, 12)
+        self.state.set_run(REPO, 11, 1, event="push", headSha=HEAD, state="paused", workflow_id=19)
+        self.state.set_run(REPO, 12, 1, event="push", headSha=MAIN, state="green", workflow_id=19)
+        self.github.runs[11] = ci(11, "push", head=HEAD, conclusion="startup_failure")
+        self.github.ancestors = {(HEAD, MAIN), (HEAD, PATCH)}
+        self.successful_push(13, PATCH)
+        with mock.patch.object(self.github, "release_is_ancestor", side_effect=[ApiError("临时失败"), True]):
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_cursor(REPO), 13)
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+
+    def test_watch_and_engine_leave_guarded_candidates_unclaimed(self):
+        for kind, reason in GUARD_CASES.items():
+            with self.subTest(guard=kind):
+                watch_state = self.state
+                path = self.directory / kind
+                self.state = self.github.state = WatchState(path, clock=lambda: NOW)
+                try:
+                    self.state.set_release(REPO, candidates=[MAIN])
+                    self.github.issues = []
+                    self.github.ancestors.add((HEAD, MAIN))
+                    set_release_guard(self.state, REPO, kind, self.github.issues)
+                    self.assertEqual(self.once(), 0)
+                    self.assertEqual(self.state.get_release(REPO), {"candidates": [MAIN]})
+                    self.assertEqual(self.launches, [])
+                    self.assertEqual(self.effects("issue"), [])
+                    self.assertIn("等守卫解除：" + reason, self.events("watch-release-blocked")[-1]["reason"])
+                finally:
+                    self.state = self.github.state = watch_state
+
+                io = TargetIO()
+                state = io.release_state()
+                state.set_release(PILOT, candidates=[COMMIT])
+                set_release_guard(state, PILOT, kind, io.degrade_issues)
+                result = engine.run(io, PILOT, target=COMMIT)
+                self.assertIn("等守卫解除：" + reason, result["reason"])
+                self.assertEqual(state.get_release(PILOT), {"candidates": [COMMIT]})
+                self.assertEqual(io.writes(), [])
+
+    def test_started_release_pauses_before_next_step_for_each_guard(self):
+        for kind, reason in GUARD_CASES.items():
+            with self.subTest(guard=kind):
+                io = TargetIO()
+                state = io.release_state()
+                execute = engine._execute
+
+                def trip_guard(*args, **kwargs):
+                    result = execute(*args, **kwargs)
+                    set_release_guard(state, PILOT, kind, io.degrade_issues)
+                    return result
+
+                with mock.patch.object(engine, "_execute", side_effect=trip_guard):
+                    outcome = engine.run(io, PILOT, target=COMMIT)
+                release = state.get_release(PILOT)
+                self.assertEqual(outcome["result"], "stopped", outcome)
+                self.assertEqual(release["state"], "paused")
+                self.assertEqual(release["step"], "full-test")
+                self.assertIn(reason, release["pause"]["reason"])
+                self.assertEqual(len(io.ran), 1)
+
+    def test_preflight_rechecks_local_holds_after_reading_github(self):
+        io = TargetIO()
+        state = io.release_state()
+        state.set_release(PILOT, candidates=[COMMIT])
+        api = io.api
+
+        def freeze_on_read(path, *args, **kwargs):
+            if "?labels=autopilot:degrade&state=open" in path:
+                state.set_frozen(True)
+            return api(path, *args, **kwargs)
+
+        with mock.patch.object(io, "api", side_effect=freeze_on_read):
+            result = engine.run(io, PILOT, target=COMMIT)
+        self.assertIn("等守卫解除：冻结", result["reason"])
+        self.assertEqual(state.get_release(PILOT), {"candidates": [COMMIT]})
+        self.assertEqual(io.writes(), [])
+
+    def test_other_workflow_and_older_success_do_not_clear_but_later_descendant_does(self):
+        self.state.set_cursor(REPO, 12)
+        self.state.set_release(REPO, candidates=[MAIN])
+        self.github.ancestors.add((HEAD, MAIN))
+        set_release_guard(self.state, REPO, "workflow pause", self.github.issues)
+        self.github.runs[11] = dict(ci(11, "push", head=HEAD, conclusion="startup_failure"), workflow_id=19)
+        self.state.set_run(REPO, 10, 1, event="push", headSha=MAIN, state="green", workflow_id=19)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.successful_push(13, PATCH, workflow_id=19)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.successful_push(14, MAIN, workflow_id=19)
+        self.assertEqual(self.once(), 0)
+        # The guard has cleared. PATCH and MAIN still lack a common descendant in the queue.
+        self.assertEqual(self.events("watch-release-diverged")[-1]["candidates"], [MAIN, PATCH])
+        self.successful_push(15, BASE, workflow_id=19)
+        self.github.ancestors.update({(HEAD, BASE), (MAIN, BASE), (PATCH, BASE)})
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", BASE)])
+
+    def test_each_failed_workflow_needs_its_own_recovery(self):
+        self.state.set_cursor(REPO, 12)
+        self.state.set_release(REPO, candidates=[MAIN])
+        self.github.ancestors.add((HEAD, MAIN))
+        for run, workflow_id in ((10, 19), (11, 20)):
+            self.state.set_run(REPO, run, 1, event="push", headSha=HEAD, state="paused", workflow_id=workflow_id)
+            self.github.runs[run] = dict(ci(run, "push", head=HEAD), workflow_id=workflow_id)
+        self.successful_push(13, MAIN, workflow_id=19)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.successful_push(14, MAIN, workflow_id=20)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_legacy_run_is_released_only_by_main_ci_on_a_descendant(self):
+        self.state.set_cursor(REPO, 10)
+        self.state.set_run(REPO, 10, 1, event="push", headSha=HEAD, state="paused", pause={"reason": "红"})
+        self.github.runs[10] = ci(10, "push", head=HEAD, conclusion="startup_failure")
+        self.github.ancestors.add((HEAD, MAIN))
+        self.successful_push(11, MAIN, workflow_id=20, name="Other")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.successful_push(12, MAIN)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+        self.assertNotIn("workflow_id", self.state.get_run(REPO, 10, 1))
+
+    def test_existing_success_without_a_workflow_name_uses_the_read_only_actions_io(self):
+        self.state.set_run(REPO, 10, 1, event="push", headSha=MAIN, state="paused")
+        self.state.set_run(REPO, 11, 1, event="push", headSha=MAIN, state="green")
+        io = LOCAL_IO("issues-write", None)
+        reader = mock.Mock()
+        reader.api_optional.return_value = {"name": "CI"}
+        with mock.patch.object(io, "release_read_io") as read_io, \
+                mock.patch.object(io, "release_main_workflows", return_value={"CI"}), \
+                mock.patch.object(io, "api", return_value=[]):
+            read_io.return_value.__enter__.return_value = reader
+            self.assertIsNone(cli.watch.release_guard(self.state, REPO, io))
+        read_io.assert_called_once_with(REPO)
+        reader.api_optional.assert_called_once_with(f"repos/{REPO}/actions/runs/11")
+
+    def test_successful_rerun_of_already_observed_failure_clears_same_sha(self):
+        self.state.set_cursor(REPO, 10)
+        self.state.set_run(REPO, 10, 1, event="push", headSha=MAIN, state="paused", workflow_id=19)
+        self.successful_push(10, attempt=2)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_run(REPO, 10, 2)["state"], "green")
+        self.assertEqual(self.state.get_cursor(REPO), 10)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_later_start_of_an_older_run_id_can_recover_the_workflow(self):
+        self.state.set_cursor(REPO, 12)
+        self.state.set_release(REPO, candidates=[MAIN])
+        self.state.set_run(REPO, 11, 1, event="push", headSha=MAIN, state="paused", workflow_id=19,
+                           startedAt=RECENT)
+        self.github.runs[11] = dict(ci(11, "push", conclusion="startup_failure"), workflow_id=19)
+        self.state.set_run(REPO, 10, 1, event="push", headSha=MAIN, state="green", workflow_id=19,
+                           startedAt=OLD)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.state.set_run(REPO, 10, 2, event="push", headSha=MAIN, state="green", workflow_id=19,
+                           startedAt=NOW.isoformat())
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--target", MAIN)])
+
+    def test_compare_reads_only_the_status_and_rejects_unrecognised_responses(self):
+        io = LOCAL_IO("watch-token", None)
+        for status, expected in (("ahead", True), ("identical", True), ("behind", False), ("diverged", False)):
+            with self.subTest(status=status), mock.patch.object(io, "api", return_value={"status": status}) as api:
+                self.assertIs(io.release_is_ancestor(REPO, HEAD, MAIN), expected)
+                api.assert_called_once_with(f"repos/{REPO}/compare/{HEAD}...{MAIN}?per_page=1", paginate=False)
+        with mock.patch.object(io, "api", return_value={}), self.assertRaises(ApiError):
+            io.release_is_ancestor(REPO, HEAD, MAIN)
+
+
+class ReleaseResumeTest(ReleaseWatchCase):
+    def track_release(self, phase, *, since=RECENT, step="approve", pause=None, route="confirm"):
+        self.state.set_release(REPO, state=phase, issue=100, step=step, pause=pause, since=since,
+                               target=MAIN, version="1.0.1", route=route, candidates=[MAIN])
+        start = dict(repo=REPO, target=MAIN, commit=MAIN, template="plugin-auto", route=route,
+                     version="1.0.1", level="prepare", pipeline_sha256="d" * 64,
+                     steps=["approve", "install-local", "verify-install", "record"])
+        if route == "human":
+            start["tagObject"] = PATCH
+            start["steps"][0] = "await-release"
+        self.github.issues.append(dict(number=100, state="open", labels=["autopilot:release"],
+                                       created_at=RECENT, updated_at=RECENT, user=BOT_USER,
+                                       body=flow.block(engine.START, start)))
+        self.checklist = dict(seq=3, target=MAIN, version="1.0.1", route=route, reasons=[], modules=[],
+                              steps=[{"id": step} for step in start["steps"]])
+        self.checklist["fingerprint"] = engine._checklist_fingerprint(self.checklist)
+        self.github.comment(100, flow.block(engine.CHECKLIST, self.checklist))
+
+    def reply(self, text, user=None):
+        item = self.github.comment(100, text)
+        item.update(user=user or self.github.owner, created_at="2026-01-01T11:59:00Z",
+                    updated_at="2026-01-01T11:59:00Z")
+        return item["id"]
+
+    def test_paused_owner_resume_dispatches_only_once_across_watch_rounds(self):
+        self.track_release("paused")
+        comment = self.reply("继续发版 3")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+        self.assertEqual(self.state.get_release(REPO)["consumedCommentIds"], [comment])
+
+    def test_pause_during_eligibility_can_resume_the_first_unfinished_pipeline_step(self):
+        self.track_release("paused", step="eligibility")
+        self.reply("继续发版 3")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_valid_directive_waits_for_guard_without_being_consumed(self):
+        self.track_release("paused")
+        comment = self.reply("继续发版 3")
+        self.state.set_repo(REPO, pause={"reason": "巡检出错"})
+        self.assertEqual(self.once(), 0)
+        self.assertIn(("GET", f"repos/{REPO}/issues/100/comments?per_page=100"), self.github.requests)
+        self.assertEqual(self.launches, [])
+        self.assertNotIn("consumedCommentIds", self.state.get_release(REPO))
+        self.assertEqual(self.command("watch", "--resume", REPO), 0)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+        self.assertEqual(self.state.get_release(REPO)["consumedCommentIds"], [comment])
+
+    def test_failed_process_spawn_leaves_comment_available_after_backoff(self):
+        now = NOW
+        self.state = self.github.state = WatchState(self.directory, clock=lambda: now)
+        self.track_release("paused")
+        comment = self.reply("继续发版 3")
+        self.launcher.side_effect = OSError("无法创建进程")
+        self.assertEqual(self.once(), 1)
+        self.assertEqual(self.launches, [])
+        self.assertNotIn("consumedCommentIds", self.state.get_release(REPO))
+        self.launcher.side_effect = self.launch
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        now += timedelta(minutes=5)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+        self.assertEqual(self.state.get_release(REPO)["consumedCommentIds"], [comment])
+
+    def test_waiting_owner_checklist_confirmation_dispatches_resume(self):
+        self.track_release("waiting-human")
+        self.reply("确认发版 " + self.checklist["fingerprint"][:8])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_handoff_watch_accepts_owner_approval_and_rejects_other_comments(self):
+        self.track_release("waiting-human", route="human")
+        directive = "确认发版 " + self.checklist["fingerprint"][:8]
+        self.reply(directive, {"id": 88, "type": "User"})
+        self.github.edits[self.reply(directive)] = RECENT
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.reply(directive)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_watch_can_resume_paused_finishing_after_issue_was_closed(self):
+        self.track_release("paused", step="close-issue", pause={"finishing": True})
+        self.github.issues[0]["state"] = "closed"
+        self.reply("继续发版 3")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_non_owner_edited_wrong_fingerprint_and_old_checklist_stay_waiting(self):
+        self.track_release("waiting-human")
+        approval = "确认发版 " + self.checklist["fingerprint"][:8]
+        self.reply(approval, {"id": 88, "type": "User"})
+        edited = self.reply(approval)
+        self.github.edits[edited] = RECENT
+        self.reply("确认发版 00000000")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.reply(approval)
+        self.checklist["seq"] += 1
+        self.github.comment(100, flow.block(engine.CHECKLIST, self.checklist))
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.state.get_release(REPO)["state"], "waiting-human")
+
+    def test_interrupted_local_step_requires_explicit_restart_step(self):
+        self.track_release("paused", step="install-local", pause={"interrupted": True})
+        self.state.set_release_intent(f"{REPO}:release:{MAIN}:1.0.1:install-local:execute",
+                                      done=False, afterCommentId=1)
+        self.reply("继续发版 3")
+        self.reply("继续发版 3 从 record")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [])
+        self.reply("继续发版 3 从 verify-install")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_waiting_over_24_hours_becomes_paused_with_reason(self):
+        self.track_release("waiting-human", since=(NOW - timedelta(hours=24)).isoformat())
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["state"], "waiting-human")
+        self.state.set_release(REPO, since=(NOW - timedelta(hours=24, seconds=1)).isoformat())
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["state"], "paused")
+        self.assertIn("24 小时", self.state.get_release(REPO)["pause"]["reason"])
+        self.assertEqual(self.launches, [])
+
+    def test_timeout_retains_unconsumed_confirmation_posted_during_wait(self):
+        self.track_release("waiting-human", since=(NOW - timedelta(hours=25)).isoformat())
+        self.reply("确认发版 " + self.checklist["fingerprint"][:8])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO)["state"], "paused")
+        self.assertEqual(self.launches, [])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_watch_resume_repo_clears_watch_pause_and_hold_only(self):
+        self.track_release("paused", pause={"reason": "发版暂停"})
+        self.state.set_repo(REPO, narrowed={"reason": "收紧"}, pause={"reason": "巡检出错"})
+        before = self.state.get_release(REPO)
+        self.assertEqual(self.command("watch", "--resume", REPO.upper()), 0)
+        self.assertEqual(self.state.get_repo(REPO), {"cursor": 0})
+        self.assertEqual(self.state.get_release(REPO), before)
+        self.assertEqual(self.launches, [])
+
+    def test_unclaimed_resume_dispatch_retries_the_same_owner_comment_after_backoff(self):
+        now = NOW
+        self.state = self.github.state = WatchState(self.directory, clock=lambda: now)
+        self.track_release("waiting-human")
+        self.reply("确认发版 " + self.checklist["fingerprint"][:8])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+        self.state.set_release(REPO, watchPid=os.getpid())
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, "", "令牌失败")):
+            cli.watch_release_process(REPO, "--resume", "100")
+        record = self.state.get_release(REPO)
+        self.assertEqual(record.get("consumedCommentIds"), [])
+        self.assertEqual((record["dispatchFailure"]["target"], record["dispatchFailure"]["option"]), (MAIN, "--resume"))
+        self.assertEqual(record["state"], "waiting-human")
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.launches), 1)
+        now += timedelta(minutes=5)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)] * 2)
+
+
+class ReleaseNoticeTest(ReleaseWatchCase):
+    def record_release(self, version, target=BASE, *, ready=True, run_id=123):
+        link = f"https://github.com/{REPO}/releases/tag/v{version}"
+        self.state.released_put(REPO, version, dict(target=target, tagObject=PATCH, pushedBy=None,
+                                                   ready=ready, runId=run_id, attempt=2,
+                                                   releaseUrl=link, issue=55))
+        return link
+
+    def report(self, *args):
+        return self.command("report-failure", "--repo", REPO.upper(), "--stage", "release",
+                            "--detail", "安装后发现问题", *args)
+
+    def test_main_red_selects_latest_ready_ancestor_and_ignores_unready_and_unrelated(self):
+        self.github.ancestors = {(HEAD, MAIN), (BASE, MAIN)}
+        self.record_release("1.9.0", HEAD)
+        link = self.record_release("1.10.0", BASE)
+        self.record_release("1.11.0", MAIN, ready=False)
+        self.record_release("2.0.0", PATCH)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        desktop, = self.effects("desktop")
+        for evidence in ("涉及的已发版本 v1.10.0", "tag v1.10.0", link, "运行 123",
+                         f"https://github.com/{REPO}/issues/55"):
+            self.assertIn(evidence, desktop[1])
+        for excluded in ("v1.9.0", "v1.11.0", "v2.0.0"):
+            self.assertNotIn(excluded, desktop[1])
+        notices = [c["body"] for c in self.github.comments[100] if "autopilot-watch-notice" in c["body"]]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("涉及的已发版本 v1.10.0", notices[0])
+        self.assertFalse(any(method == "DELETE" for method, _ in self.github.requests))
+
+    def test_main_red_accepts_equal_sha(self):
+        self.github.ancestors = {(BASE, MAIN)}
+        self.record_release("1.0.0")
+        self.record_release("1.0.1", MAIN)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        self.assertIn("涉及的已发版本 v1.0.1", self.effects("desktop")[0][1])
+
+    def test_main_red_leaves_version_out_if_no_ready_ancestor(self):
+        self.record_release("1.1.0", MAIN, ready=False)
+        self.record_release("2.0.0", PATCH)
+        self.github.runs[20] = ci(20, "push")
+        self.assertEqual(self.once(), 0)
+        desktop, = self.effects("desktop")
+        self.assertNotIn("涉及的已发版本", desktop[1])
+
+    def test_release_report_without_pr_enqueues_evidence_only_once(self):
+        link = self.record_release("1.3.0")
+        initial_release = self.state.released_get(REPO, "1.3.0")
+        for _ in range(2):
+            self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.assertEqual((item["target"], item["repo"], item["number"]), ("user", REPO, None))
+        for evidence in ("v1.3.0", "tag v1.3.0", "安装后发现问题", link, "运行 123",
+                         f"https://github.com/{REPO}/issues/55"):
+            self.assertIn(evidence, item["body"])
+        self.assertEqual(self.state.read()["prs"], {})
+        self.assertEqual(self.state.released_get(REPO, "1.3.0"), initial_release)
+        self.assertEqual(self.github.effects, [])
+        self.mint.assert_not_called()
+        self.assertEqual(len(self.events("release_failure_reported")), 1)
+
+    def test_release_report_unknown_version_still_notifies(self):
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.assertIn("v1.3.0", item["body"])
+        self.assertIn("没有这个版本的发版记录", item["body"])
+
+    def test_release_report_reads_issue_evidence_from_older_issue_intent(self):
+        version = "1.3.0"
+        self.state.released_put(REPO, version, dict(target=BASE, tagObject=PATCH, pushedBy=None, ready=True))
+        key = f"{REPO}:release:{BASE}:{version}:issue:open"
+        self.state.set_release_intent(key, done=True, result=[55, f"https://github.com/{REPO}/issues/55"])
+        self.assertEqual(self.report("--version", f"v{version}"), 0)
+        item, = self.state.pending_notifications()
+        self.assertIn(f"https://github.com/{REPO}/issues/55", item["body"])
+
+    def test_release_report_requires_version_and_nonrelease_still_requires_pr(self):
+        self.assertEqual(self.report(), 2)
+        self.assertIn("--version", self.errors.getvalue())
+        self.assertEqual(self.report("--version", "1.3.0"), 2)
+        self.assertEqual(self.command("report-failure", "--repo", REPO, "--stage", "push", "--detail", "oops"), 2)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_delivery_failure_keeps_release_notice_and_next_round_retries(self):
+        self.record_release("1.3.0")
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        item, = self.state.pending_notifications()
+        self.fail_desktop = True
+        self.assertEqual(self.once(), 1)
+        pending, = self.state.pending_notifications()
+        self.assertEqual(pending["key"], item["key"])
+        self.assertIn("发送失败", pending["pause"]["reason"])
+        self.assertEqual(self.effects("desktop"), [])
+        self.fail_desktop = False
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.pending_notifications(), [])
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_human_timeout_queues_desktop_issue_and_responsible_session(self):
+        self.state.set_release(REPO, state="waiting-human", target=MAIN, version="1.3.0", issue=100,
+                               step="install-local", since=(NOW - timedelta(hours=25)).isoformat(), notify=["author"])
+        start = dict(repo=REPO, target=MAIN, commit=MAIN, version="1.3.0", route="auto", level="auto-confirm",
+                     template="plugin-auto", steps=["install-local"], pipeline_sha256="0" * 64)
+        self.github.issues.append(dict(number=100, state="open", labels=["autopilot:release"], user=BOT_USER,
+                                       created_at=RECENT, updated_at=RECENT, body=flow.block(engine.START, start)))
+        self.assertEqual(self.once(), 0)
+        record = self.state.get_release(REPO)
+        self.assertEqual(record["state"], "paused")
+        items = self.state.pending_notifications()
+        self.assertCountEqual([item["target"] for item in items], ["user", "author"])
+        for item in items:
+            for evidence in ("24 小时", "install-local", f"https://github.com/{REPO}/issues/100"):
+                self.assertIn(evidence, item["body"])
+        self.assertEqual(next(item for item in items if item["target"] == "user")["number"], 100)
+        self.assertEqual(self.effects("desktop"), [])
+        self.assertEqual(self.effects("relay"), [])
+
+        from orchestrator import watch
+
+        send = watch.local_notice
+
+        def check_notification(args, body=None):
+            if Path(args[0]).name == "agent-relay":
+                self.assertNotIn("--expects-reply", args)
+            return send(args, body)
+
+        with mock.patch.object(watch, "local_notice", side_effect=check_notification):
+            self.fail_relay = True
+            self.assertEqual(self.once(), 1)
+            pending, = self.state.pending_notifications()
+            self.assertEqual(pending["target"], "author")
+            self.assertEqual(len(self.effects("desktop")), 1)
+            self.assertIn("24 小时", self.github.comments[100][0]["body"])
+            self.fail_relay = False
+            self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual(len(self.effects("relay")), 1)
+        self.assertEqual(self.state.pending_notifications(), [])
+
+    def test_frozen_watch_can_deliver_release_notices(self):
+        self.state.set_frozen(True)
+        self.state.enqueue_notification("old-author", "PR notice", "pr-notice")
+        self.assertEqual(self.report("--version", "v1.3.0"), 0)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(len(self.effects("desktop")), 1)
+        self.assertEqual([item["key"] for item in self.state.pending_notifications()], ["pr-notice"])
 
 
 if __name__ == "__main__":

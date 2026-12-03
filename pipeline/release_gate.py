@@ -556,7 +556,7 @@ def parse_confirmation(comment, *, owner_id, owner_type, checklist_comment_id, f
 
 
 def parse_resume(comment, *, owner_id, owner_type, checklist_comment_id, last_edited_at,
-                 seq, interrupted_step, step_ids):
+                 seq, interrupted_step, step_ids, require_step=False):
     """Accept a trusted resume directive and resolve its starting step."""
     result = _owner_comment(comment, owner_id, owner_type, checklist_comment_id, last_edited_at)
     if result["status"] != "accepted":
@@ -566,6 +566,8 @@ def parse_resume(comment, *, owner_id, owner_type, checklist_comment_id, last_ed
         return {"status": "ignored", "reason": "没有唯一且位于段首、对应当前清单 seq 的继续指令"}
     if interrupted_step not in step_ids:
         return {"status": "ignored", "reason": "当前清单找不到中断步骤"}
+    if require_step and match[2] is None:
+        return {"status": "ignored", "reason": "本机步骤中断后须明确声明从哪一步继续"}
     step = match[2] or interrupted_step
     index = step_ids.index(interrupted_step)
     if step not in step_ids[index:index + 2]:

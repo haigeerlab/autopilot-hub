@@ -607,7 +607,7 @@ class Work:
                 for tag in tags if release_gate.VERSION_TAG.fullmatch(tag)]
 
     def release_commits(self, previous, target):
-        return self.git("rev-list", "--topo-order", f"{previous}..{target}").splitlines()
+        return self.git("rev-list", "--topo-order", f"{previous}..{target}" if previous else target).splitlines()
 
     def release_main_workflows(self):
         """Read the main CI names declared by the pinned tree's degrade callers."""
@@ -849,6 +849,29 @@ class LocalIO:
             work.git("checkout", "-q", "--detach", commit)
             yield work
 
+    def release_is_ancestor(self, repo, older, newer):
+        if not all(isinstance(sha, str) and engine.SHA.fullmatch(sha) for sha in (older, newer)):
+            raise flow.Stop("history", "无法核对发版历史：缺少完整提交 SHA")
+        result = self.api(f"repos/{repo}/compare/{older}...{newer}?per_page=1", paginate=False)
+        status = result.get("status") if isinstance(result, dict) else None
+        if status not in ("ahead", "identical", "behind", "diverged"):
+            raise ApiError("GitHub 未返回可核对的提交祖先关系")
+        return status in ("ahead", "identical")
+
+    def release_main_workflows(self, repo, target):
+        info = self.api(f"repos/{repo}")
+        base = info.get("default_branch") if isinstance(info, dict) else None
+        if not base:
+            raise ApiError("GitHub 未返回默认分支")
+        with self.release_checkout(repo, base, target) as work:
+            return work.release_main_workflows()
+
+    def release_workflow_name(self, repo, run_id):
+        # The release command's issue token has no Actions permission.
+        with self.release_read_io(repo) as reader:
+            run = reader.api_optional(f"repos/{repo}/actions/runs/{run_id}")
+        return (run or {}).get("name")
+
     @staticmethod
     def _release_origin(repo):
         return f"https://github.com/{repo}"
@@ -973,9 +996,12 @@ class LocalIO:
         return None
 
     @staticmethod
+    def release_state():
+        return WatchState(STATE)
+
+    @staticmethod
     def release_history(repo):
-        # Task 6 will supply lastReleasedSha after installation and finishing.
-        return None, WatchState(STATE).released_versions(repo)
+        return WatchState(STATE).release_history(repo)
 
     @staticmethod
     def release_intent_get(repo, version, target, tag_object):
@@ -1544,13 +1570,21 @@ class LocalIO:
         os.makedirs(STATE, exist_ok=True)
         with open(os.path.join(STATE, "ledger.jsonl"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            if event.get("key") and event.get("event") in ("release_plan", "release_record", "release_done",
+                                                            "release_failure_reported"):
+                fh.flush()
+                os.fsync(fh.fileno())
 
     @staticmethod
-    def ledger_events():
+    def ledger_events(*, strict=False):
         try:
             with open(os.path.join(STATE, "ledger.jsonl"), encoding="utf-8") as fh:
                 return [json.loads(line) for line in fh if line.strip()]
+        except FileNotFoundError:
+            return []
         except (OSError, ValueError):
+            if strict:
+                raise
             return []
 
     @staticmethod
@@ -1588,7 +1622,7 @@ def release(args):
     except flow.Stop as error:
         print("autopilot: " + error.reason, file=sys.stderr)
         return 2
-    permissions = {"contents": "read", "issues": "read" if args.dry_run or args.tag is not None else "write"}
+    permissions = {"contents": "read", "issues": "read" if args.dry_run else "write"}
     try:
         token = tokens.mint(args.repo, permissions)
     except tokens.TokenError as error:
@@ -1717,7 +1751,59 @@ class WatchNarrowIO:
             repo, base, module, issue, reason, watch_state=self.state)
 
 
-def watch_round(state):
+def spawn_watch_release(repo, option, value):
+    # A detached supervisor logs the result even when watch --once has already exited.
+    supervise = "import sys; from orchestrator.cli import watch_release_process; watch_release_process(*sys.argv[1:])"
+    env = {key: value for key, value in _clean_env().items()
+           if not key.startswith("GIT_") and key != "GITHUB_ENTERPRISE_TOKEN"}
+    return subprocess.Popen([sys.executable, "-B", "-c", supervise, repo, option, str(value)], cwd=HUB,
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True).pid
+
+
+def watch_release_process(repo, option, value):
+    state = WatchState(STATE)
+    pid = os.getpid()
+    # Watch holds this lock until it has persisted the dispatch and its comment ID.
+    with state.release_lock(repo):
+        dispatch = state.get_release(repo)
+        if dispatch.get("watchPid") != pid:
+            return
+    target = value if option == "--target" else dispatch.get("target")
+    event = dict(event="watch-release-exit", repo=repo, pid=pid, at=LocalIO.now())
+    event["target" if option == "--target" else "issue"] = value if option == "--target" else int(value)
+    try:
+        try:
+            result = subprocess.run([sys.executable, "-B", "orchestrator/cli.py", "release",
+                                     "--repo", repo, option, value], cwd=HUB, stdin=subprocess.DEVNULL,
+                                    close_fds=True, capture_output=True, encoding="utf-8", errors="replace")
+            event.update(returncode=result.returncode, stdout=watch.clean_detail(result.stdout),
+                         stderr=watch.clean_detail(result.stderr))
+        except OSError as error:
+            event.update(returncode=None, stdout="", stderr=watch.clean_detail(error.strerror or str(error)))
+        event["at"] = LocalIO.now()
+        LocalIO.ledger(event)
+    finally:
+        with state.release_lock(repo):
+            record = state.get_release(repo)
+            if record.get("watchPid") == pid:
+                fields = dict(watchPid=None, watchClaimed=None)
+                claimed = record.get("watchClaimed") == pid or any(
+                    record.get(key) != dispatch.get(key) for key in ("state", "target", "issue", "pause", "pid"))
+                if target and "returncode" in event and event["returncode"] != 0 and not claimed:
+                    detail = event["stderr"] or event["stdout"] or f"发版进程退出（{event['returncode']}）"
+                    if option == "--resume":
+                        # The saved dispatch comment is still needed when no engine claimed the release.
+                        fields["consumedCommentIds"] = dispatch.get("consumedCommentIds", [])[:-1]
+                    watch.record_dispatch_failure(state, repo, target, option, event["returncode"], detail, **fields)
+                else:
+                    if event.get("returncode") == 0 and (record.get("dispatchFailure") or {}).get("target") == target:
+                        fields["dispatchFailure"] = None
+                    state.set_release(repo, **fields)
+
+
+@contextlib.contextmanager
+def watch_round(state, main_workflows_cache):
     connections = {}
 
     def mint_io(repo, permissions):
@@ -1762,31 +1848,37 @@ def watch_round(state):
 
     watcher = watch.Watch(state, LocalIO.local_config(), io_for, followups=recover_followups,
                           disable_automerge=disable_automerge, narrow=narrow,
-                          ledger=LocalIO.ledger, ledger_events=LocalIO.ledger_events)
+                          ledger=LocalIO.ledger, ledger_events=LocalIO.ledger_events,
+                          spawn_release=spawn_watch_release, main_workflows_cache=main_workflows_cache)
     try:
-        watcher.round()
+        yield watcher
     finally:
         for (repo, _), io in connections.items():
             revoke(repo, io)
-    return 1 if watcher.failed else 0
 
 
 def watch_command(args):
     state = WatchState(STATE)
+    main_workflows_cache = {}
     controls = [flag for flag, enabled in (("--freeze", args.freeze), ("--unfreeze", args.unfreeze),
                                            ("--resume", args.resume)) if enabled]
     try:
         while True:
+            watch.reap_watch_workers()
             try:
-                with state.lock(wait_seconds=WATCH_LOCK_WAIT if controls else 0):
-                    if args.freeze or args.unfreeze:
-                        state.set_frozen(args.freeze)
-                    if args.resume:
-                        repo, number = args.resume.groups()
-                        watch.resume(state, repo, int(number) if number is not None else None)
-                    if (args.unfreeze or args.resume) and not (args.once or args.freeze):
-                        return 0
-                    status = watch_round(state)
+                with contextlib.ExitStack() as stack:
+                    with state.lock(wait_seconds=WATCH_LOCK_WAIT if controls else 0):
+                        if args.freeze or args.unfreeze:
+                            state.set_frozen(args.freeze)
+                        if args.resume:
+                            repo, number = args.resume.groups()
+                            watch.resume(state, repo, int(number) if number is not None else None)
+                        if (args.unfreeze or args.resume) and not (args.once or args.freeze):
+                            return 0
+                        watcher = stack.enter_context(watch_round(state, main_workflows_cache))
+                        watcher.round()
+                    watcher.release_round()
+                status = 1 if watcher.failed else 0
             except StateLockedError:
                 if controls:
                     print(f"autopilot: watch 等待状态锁超时，{'、'.join(controls)} 未生效，请重试", file=sys.stderr)
@@ -1808,13 +1900,22 @@ def watch_command(args):
 
 
 def report_failure_command(args):
-    if args.pr < 0 or not re.fullmatch(r"[\w.-]+", args.stage) or not args.detail.strip():
+    if ((args.pr is not None and args.pr < 0) or (args.pr is None and args.stage != "release")
+            or not re.fullmatch(r"[\w.-]+", args.stage) or not args.detail.strip()):
         print("autopilot: --pr 需为非负整数，--stage 需为步骤名，--detail 不能为空", file=sys.stderr)
+        return 2
+    if args.stage == "release":
+        if not args.version or not release_gate.VERSION_TAG.fullmatch(args.version):
+            print("autopilot: --stage release 需要 --version vX.Y.Z", file=sys.stderr)
+            return 2
+    elif args.version is not None:
+        print("autopilot: --version 只用于 --stage release", file=sys.stderr)
         return 2
     state = WatchState(STATE)
     try:
         with state.lock(wait_seconds=WATCH_LOCK_WAIT):
-            watch.report_failure(state, args.repo, args.pr, args.stage, args.detail, LocalIO.ledger)
+            watch.report_failure(state, args.repo, args.pr, args.stage, args.detail, LocalIO.ledger,
+                                 version=args.version[1:] if args.version else None, ledger_events=LocalIO.ledger_events)
     except StateLockedError:
         print("autopilot: report-failure 等待状态锁超时，失败未记录，请重试", file=sys.stderr)
         return 1
@@ -1911,8 +2012,9 @@ def main(argv=None):
     w.add_argument("--resume", metavar="REPO[#PR]", help="解除仓库收紧或 PR 暂停")
     failure = sub.add_parser("report-failure", help="登记 watch 无法观察到的失败并排队通知用户")
     failure.add_argument("--repo", required=True, help="owner/name")
-    failure.add_argument("--pr", required=True, type=int, help="PR 编号，尚无编号时填 0")
+    failure.add_argument("--pr", type=int, help="PR 编号，尚无编号时填 0，--stage release 时可省略")
     failure.add_argument("--stage", required=True)
+    failure.add_argument("--version", metavar="vX.Y.Z", help="--stage release 时必填的发版版本")
     failure.add_argument("--detail", required=True)
     bat = sub.add_parser("batch", help="推进一个 module-crew 合并第一段模块")
     bat.add_argument("--repo", required=True, help="owner/name")
@@ -1925,7 +2027,7 @@ def main(argv=None):
     target = rel.add_mutually_exclusive_group()
     rel.add_argument("--version", help="旧入口的发布版本，或与 --target 自动计算出的版本比对")
     target.add_argument("--target", metavar="SHA", help="从固定的完整提交 SHA 发起试点发版")
-    target.add_argument("--tag", metavar="vX.Y.Z", help="核对人批交接使用的远端版本 tag")
+    target.add_argument("--tag", metavar="vX.Y.Z", help="交接人批发版已推送的远端版本 tag")
     target.add_argument("--resume", type=int, help="续跑的跟踪 issue 号")
     rel.add_argument("--confirm", help="人工确认原话，原样记录")
     rel.add_argument("--dry-run", action="store_true", help="只读预演，不开 issue、不执行命令")

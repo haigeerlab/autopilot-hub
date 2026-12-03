@@ -1,6 +1,7 @@
 """Tests for the local state shared by run and watch (R13)."""
 
 from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest import mock
 
@@ -77,6 +79,66 @@ state.release_intent_put("Owner/Repo", "1.2.3", {
         self.assertEqual(disk["released"], {REPO: {"1.2.3": ready}})
         key = f"{REPO}:release:{HEAD}:1.2.3:push-tag:push:{BASE}"
         self.assertEqual(disk["releasePushIntents"], {key: dict(intent, done=True)})
+
+    def test_release_keys_read_old_case_and_migrate_on_write(self):
+        from orchestrator import cli
+
+        old = "Owner/REPO"
+        key_suffix = f":release:{HEAD}:1.2.3:push-tag:push:{BASE}"
+        intent = {"target": HEAD, "tagObject": BASE, "pushedAt": STAMP, "done": False}
+        release = {"state": "waiting-human", "target": HEAD, "candidates": [BASE]}
+        other_version = {"target": BASE, "tagObject": HEAD, "ready": True}
+        self.path.write_text(json.dumps({
+            "repos": {old: {"lastReleasedSha": BASE, "cursor": 11}, REPO: {"watchMainRed": True}},
+            "releases": {old: release},
+            "released": {old: {"1.2.2": other_version}},
+            "releasePushIntents": {old + key_suffix: intent},
+        }), encoding="utf-8")
+
+        self.assertEqual(self.state.get_release(old.lower()), release)
+        self.assertEqual(self.state.get_cursor(REPO), 11)
+        self.assertEqual(self.state.release_intent_get(REPO, "1.2.3", HEAD, BASE), intent)
+        with mock.patch.object(cli, "STATE", str(self.directory)):
+            self.assertEqual(cli.LocalIO("outer", None).release_history(old), (BASE, {"1.2.2": other_version}))
+        self.assertIn(old, json.loads(self.path.read_text(encoding="utf-8"))["repos"])
+
+        self.state.set_release(old, step="install-local")
+        self.state.released_put(old, "1.2.3", {
+            **intent, "pushedBy": "hub", "ready": True,
+        })
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(data["repos"], {REPO: {"lastReleasedSha": BASE, "cursor": 11, "watchMainRed": True}})
+        self.assertEqual(data["releases"], {REPO: dict(release, step="install-local")})
+        self.assertEqual(set(data["released"]), {REPO})
+        self.assertEqual(set(data["released"][REPO]), {"1.2.2", "1.2.3"})
+        self.assertEqual(data["releasePushIntents"], {REPO + key_suffix: dict(intent, done=True)})
+
+    def test_concurrent_release_and_watch_writes_preserve_fields_and_intents(self):
+        start = Barrier(2)
+        key = f"{REPO}:release:{HEAD}:1.2.3:install-local:execute"
+
+        def release_writer():
+            state = self.open_state()
+            start.wait(timeout=5)
+            state.set_release(REPO.upper(), state="running", target=HEAD)
+            state.set_release_intent(key, done=False, startedAt=STAMP)
+            state.set_release_intent(key, done=True)
+
+        def watch_writer():
+            state = self.open_state()
+            start.wait(timeout=5)
+            with state.lock(wait_seconds=5):
+                state.set_release(REPO, candidates=[BASE])
+                state.set_repo(REPO, cursor=13)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(writer) for writer in (release_writer, watch_writer)]
+            for result in results:
+                result.result(timeout=15)
+        reopened = self.open_state()
+        self.assertEqual(reopened.get_release(REPO), {"state": "running", "target": HEAD, "candidates": [BASE]})
+        self.assertEqual(reopened.get_cursor(REPO), 13)
+        self.assertEqual(reopened.get_release_intent(key), {"done": True, "startedAt": STAMP})
 
     def test_lock_is_exclusive_and_released_on_exception(self):
         other = self.open_state()
