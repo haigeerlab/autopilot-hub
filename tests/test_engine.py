@@ -1796,7 +1796,12 @@ class TargetOrderTest(unittest.TestCase):
         self.assertIn("升主版本", "".join(self.checklist()["reasons"]))
 
     def test_v1_policy_falls_back_to_built_in_pilot_and_caps_at_prepare(self):
-        self.load_limits.return_value = limits.load_limits()
+        self.load_limits.return_value = {
+            "schema": "autopilot.release-limits/v1",
+            "pipeline_own": [],
+            "repo_caps": {},
+            "sandbox_repos": [PILOT],
+        }
         result = self.start()
         self.assertEqual((result["route"], result["level"], result["result"]), ("auto", "prepare", "waiting"))
         self.assertTrue(next(s for s in self.checklist()["steps"] if s["id"] == "tag-and-release")["needsUser"])

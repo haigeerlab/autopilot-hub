@@ -30,7 +30,15 @@ class ReleaseLimitsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             try:
                 os.chdir(directory)
-                self.assertEqual(load_limits(), POLICY)
+                policy = load_limits()
+                self.assertIsNotNone(policy)
+                self.assertEqual(policy["schema"], limits.V2_SCHEMA)
+                for key in ("pipeline_own", "repo_caps", "sandbox_repos"):
+                    self.assertEqual(policy[key], POLICY[key])
+                self.assertEqual(len(policy["release_repos"]), len(limits.BUILTIN_RELEASE_REPOS))
+                self.assertEqual(limits.release_repos(policy), limits.BUILTIN_RELEASE_REPOS)
+                self.assertEqual(policy["authorized_cap"], "auto-confirm")
+                self.assertEqual(policy["release_creator"], {"haigeerlab/spec-guard-plugin": "local"})
             finally:
                 os.chdir(original)
 
