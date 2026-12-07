@@ -1,9 +1,10 @@
 """Plugin standard B1: every version declaration of a plugin is the same string (card).
 
-Spec: docs/plugin-standard.md (B1). Declarations: `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`
-(`version`, grouped by their `name`) and the entries of `.claude-plugin/marketplace.json` (`plugins[].version`,
-by `name`). A place that is absent does not take part; the same name twice in one marketplace fails. Versions are
-compared as raw strings. With --changed-files only runs when the change touched a declaration (or adds one).
+Spec: docs/plugin-standard.md (B1). Declarations: `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
+and `.antigravity-plugin/plugin.json` (`version`, grouped by their `name`), plus the entries of
+`.claude-plugin/marketplace.json` (`plugins[].version`, by `name`). A place that is absent does not take part;
+the same name twice in one marketplace fails. Versions are compared as raw strings. With --changed-files only runs
+when the change touched a declaration (or adds one).
 Exit codes: 0 pass, 1 violation, 2 bad input.
 
     python3 -B rules/version_consistency.py --repo <checkout> [--changed-files files.json] [--out-md out.md]
@@ -18,7 +19,7 @@ if __package__ in (None, ""):
 
 RULE = "version-consistency"
 SPEC = "docs/plugin-standard.md（B1）"
-MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json")
+MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".antigravity-plugin/plugin.json")
 MARKETPLACE = ".claude-plugin/marketplace.json"
 SKIP_DIRS = {".git", ".claude", ".hub", "node_modules", ".venv", "venv", "__pycache__"}  # .claude: local worktrees; .hub: CI checkout of the hub
 
@@ -85,7 +86,7 @@ def render(errors):
     if not errors:
         return f"{RULE}: 通过"
     return "\n".join([f"{RULE}: {len(errors)} 个问题"] + [f"- {e}" for e in errors] + [
-        "为什么：版本号不一致时，Claude 和 Codex 装到的不是同一个版本，排查时还会误以为是同一份。",
+        "为什么：版本号不一致时，Claude、Codex 和 Antigravity 装到的不是同一个版本，排查时还会误以为是同一份。",
         "改成：把这个插件所有已存在的版本声明改成同一个字符串（发版命令的 prepare 会一起改）。",
         f"详见：{SPEC}"])
 

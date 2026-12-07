@@ -48,17 +48,18 @@
 ## B. 版本与发版
 
 **B1 版本号各处一致（卡）**
-- 规则：同一个插件所有已存在的版本声明必须相等。版本声明有三处：
+- 规则：同一个插件所有已存在的版本声明必须相等。版本声明有四处：
   - Claude 清单 `.claude-plugin/plugin.json` 的 `version`；
   - Codex 清单 `.codex-plugin/plugin.json` 的 `version`；
+  - Antigravity（AGY）清单 `.antigravity-plugin/plugin.json` 的 `version`；
   - 仓库 marketplace 中同名插件条目的 `version`。
 - 两种情况怎么算：
-  - 某处没有，例如 delegate 没有 Codex 清单，或 marketplace 条目没写版本，这一处不参与比较。缺清单归 D2 提醒，B1 不因此失败。
+  - 某处没有，例如 delegate 没有 Codex 清单、未适配 AGY 的插件没有 `.antigravity-plugin/plugin.json`，或 marketplace 条目没写版本，这一处不参与比较。缺必需清单归 D2 提醒，B1 不因此失败。
   - 同一个 marketplace 里同名条目出现多次，算失败。
 - 版本号按原字符串比较，不做规范化。
 - 查什么范围：PR 改到任一处版本声明，或新建插件时，比较这个插件的全部版本声明。
 - 在哪拦：PR 的检查；发版命令的 check 步骤。
-- 为什么：版本号不一致时，Claude 和 Codex 装到的不是同一个版本，排查时还会误以为装的是同一份。
+- 为什么：版本号不一致时，Claude、Codex 和 Antigravity 装到的不是同一个版本，排查时还会误以为装的是同一份。
 
 **B2 统一发版命令（提醒；新插件必须有）**
 - 规则：
@@ -123,7 +124,7 @@
 - 为什么：macOS 自带的 bash 是 3.2，用了新语法的脚本在用户机器上会直接报错。
 
 **C7 插件清单与元信息校验（卡）**
-- 规则：CI 跑官方的 `claude plugin validate --strict`，校验 marketplace 和插件清单，CLI 版本由 hub 模板统一钉住；再用脚本真正解析所有 skill、command、agent 文件开头的元信息（frontmatter）：YAML 能解析；skill 和 agent 的 `name`、`description` 必填，command 只要求 `description`（command 的名字取自文件名，元信息里没有 `name`）。官方命令不检查 YAML 能否解析，不带 `--strict` 时缺 `description` 也只报警告（kb-lead 11-24 在 2.1.321 和 2.1.328 上实测）。插件代码在仓库根目录的（目前只有 module-crew），先用 `git archive` 导出一份去掉根目录 `CLAUDE.md`、`AGENTS.md` 的副本，再对副本跑 `--strict`：官方命令会把插件根目录下的 CLAUDE.md 判为错误，而这两份是给开发者的规矩，插件运行时不读。Codex 清单暂无官方校验器，按 B1 和 D2 检查。
+- 规则：CI 跑官方的 `claude plugin validate --strict`，校验 marketplace 和插件清单，CLI 版本由 hub 模板统一钉住；再用脚本真正解析所有 skill、command、agent 文件开头的元信息（frontmatter）：YAML 能解析；skill 和 agent 的 `name`、`description` 必填，command 只要求 `description`（command 的名字取自文件名，元信息里没有 `name`）。官方命令不检查 YAML 能否解析，不带 `--strict` 时缺 `description` 也只报警告（kb-lead 11-24 在 2.1.321 和 2.1.328 上实测）。插件代码在仓库根目录的（目前只有 module-crew），先用 `git archive` 导出一份去掉根目录 `CLAUDE.md`、`AGENTS.md` 的副本，再对副本跑 `--strict`：官方命令会把插件根目录下的 CLAUDE.md 判为错误，而这两份是给开发者的规矩，插件运行时不读。Codex 清单暂无官方校验器，按 B1 和 D2 检查。适配 Antigravity（AGY）的插件提供 `.antigravity-plugin/plugin.json`（仅允许 AGY 规范顶层字段，不写 `license` 等未知字段）以及可选的插件根目录 `hooks.json`、`mcp_config.json`，建议使用 `agy plugin validate --json` 校验。
 - 查什么范围：每次 PR 都查全部插件文件。
 - 在哪拦：PR 的检查，作为 `CI required` 的一部分。
 - 为什么：我们自己写的检查跟不上官方格式的变化；元信息缺字段或 YAML 写错，本地不报错，用户装上才失败。官方插件市场在 CI 里就是这么查的。
@@ -148,9 +149,9 @@
 - 例外：module-crew 维持在仓库根目录，不迁移。
 - 为什么：目录统一后，发版、证据比对和 hub 检查都按同一个路径找清单，不用逐仓写特例。
 
-**D2 Claude 和 Codex 两份清单都要有（提醒）**
-- 规则：`.claude-plugin/` 和 `.codex-plugin/` 两份都要有，不依赖 Codex 的自动迁移。
-- 为什么：靠自动迁移时，Codex 侧的内容不受版本控制，B1 也比不到。delegate 目前缺 Codex 清单。
+**D2 Claude 和 Codex 两份清单都要有，适配 Antigravity 时补齐 AGY 清单（提醒）**
+- 规则：`.claude-plugin/plugin.json` 和 `.codex-plugin/plugin.json` 两份为必需清单，不依赖 Codex 的自动迁移；适配 Antigravity（AGY）的插件同步提供 `.antigravity-plugin/plugin.json`（第一版作为可选扩展清单，未适配仓库缺少时不判为 D2 缺失，仅在体检详情提示；存在时须与其余清单保持 B1 版本一致，且仅使用 AGY 支持的顶层字段）。
+- 为什么：靠自动迁移时，Codex / AGY 侧的内容不受版本控制，B1 也比不到。delegate 目前缺 Codex 清单。
 
 **D3 统一命名（提醒）**
 - 规则：测试文件统一叫 `test_*.py`。下列共用能力的脚本名以本表为准，新增共用能力时在表里加一行：
@@ -319,7 +320,7 @@
 | C9 Dependabot 冷却 | 提醒 | 体检项「规范C9」Dependabot 只升级 Actions、冷却 7 天 | 已写 |
 | C10 CI 检查工作区干净 | 提醒 | 体检项「规范C10」CI 最后检查工作区干净 | 已写 |
 | D1 插件目录 | 提醒 | 体检项「规范D1」插件放在 plugins/<名>/（module-crew 为规范例外） | 已写 |
-| D2 两份清单 | 提醒 | 体检项「规范D2」Claude 和 Codex 两份清单 | 已写 |
+| D2 插件清单 | 提醒 | 体检项「规范D2」Claude 和 Codex 必需清单（可选提示 `.antigravity-plugin/plugin.json`） | 已写 |
 | D3 统一命名 | 提醒 | 体检项「规范D3」测试文件统一命名 | 已写 |
 | E1 interface.json | 提醒 | 体检项「规范E1」interface.json 两段版本 | 已写 |
 | E2 按接口版本判断依赖 | 提醒 | — | 不做成体检项（行为规则） |

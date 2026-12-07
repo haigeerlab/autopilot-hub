@@ -25,12 +25,14 @@ def write(root, rel, data):
         fh.write(data if isinstance(data, str) else json.dumps(data))
 
 
-def plugin_repo(root, claude="1.2.0", codex="1.2.0", market="1.2.0", name="demo", sub="plugins/demo"):
+def plugin_repo(root, claude="1.2.0", codex="1.2.0", market="1.2.0", name="demo", sub="plugins/demo", agy=None):
     base = sub + "/" if sub else ""
     if claude is not None:
         write(root, base + ".claude-plugin/plugin.json", {"name": name, "version": claude})
     if codex is not None:
         write(root, base + ".codex-plugin/plugin.json", {"name": name, "version": codex})
+    if agy is not None:
+        write(root, base + ".antigravity-plugin/plugin.json", {"name": name, "version": agy})
     entry = {"name": name, "source": "./" + sub if sub else "./"}
     if market is not None:
         entry["version"] = market
@@ -95,6 +97,29 @@ class VersionConsistencyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             plugin_repo(root)
             self.assertEqual(vc.versions_by_plugin(root)["demo"], "1.2.0")
+
+    def test_antigravity_manifest_agrees_passes(self):
+        with tempfile.TemporaryDirectory() as root:
+            plugin_repo(root, agy="1.2.0")
+            self.assertEqual(vc.check(root), [])
+            self.assertEqual(vc.versions_by_plugin(root)["demo"], "1.2.0")
+
+    def test_antigravity_manifest_mismatch_and_scope(self):
+        with tempfile.TemporaryDirectory() as root:
+            plugin_repo(root, agy="1.3.0")
+            errors = vc.check(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn(".antigravity-plugin/plugin.json", errors[0])
+            self.assertIn("1.3.0", errors[0])
+            self.assertEqual(vc.check(root, changed=["README.md"]), [])
+            self.assertEqual(len(vc.check(root, changed=["plugins/demo/.antigravity-plugin/plugin.json"])), 1)
+
+    def test_antigravity_manifest_unreadable_and_root_layout(self):
+        with tempfile.TemporaryDirectory() as root:
+            plugin_repo(root, sub="", agy="1.1.0")
+            self.assertEqual(len(vc.check(root)), 1)
+            write(root, ".antigravity-plugin/plugin.json", "{broken")
+            self.assertTrue(any("读不懂" in e for e in vc.check(root)))
 
 
 def git(cwd, *args):

@@ -4,7 +4,7 @@
   "common": {
     "T4": [
       ".github/workflows/**",
-      ".claude-plugin/**", ".codex-plugin/**", "package.json", "pyproject.toml", "RELEASING.md",
+      ".claude-plugin/**", ".codex-plugin/**", ".antigravity-plugin/**", "package.json", "pyproject.toml", "RELEASING.md",
       ".github/autopr/**", "*.pem", "**/*.pem", ".env*",
       ".agent/config.json", "audit/baselines.json", "release-limits.json", "bot-identity.json", "standard-target.json"
     ],
@@ -37,6 +37,8 @@
     "plugin": {
       "default": "T2",
       "T4": [".claude-plugin/**", "**/.claude-plugin/**", ".codex-plugin/**", "**/.codex-plugin/**",
+             ".antigravity-plugin/**", "**/.antigravity-plugin/**",
+             "hooks.json", "plugins/*/hooks.json", "mcp_config.json", "plugins/*/mcp_config.json",
              "plugin.json", "**/plugin.json", "interface.json", "**/interface.json",
              "RELEASING*.md", "**/RELEASING*.md", "scripts/validate.sh", "**/scripts/validate.sh"],
       "T2": ["commands/**", "skills/**", "**/commands/**", "**/skills/**"],

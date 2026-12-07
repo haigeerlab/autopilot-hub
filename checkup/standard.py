@@ -37,7 +37,9 @@ REMINDERS = {
     "C5": ("Bash 3.2 兼容", "新 Bash 语法在 macOS 自带 Bash 上会失败。", "将 shell 脚本中的 Bash 4 语法改为 Bash 3.2 兼容写法"),
     "C6": ("Actions 引用钉完整 SHA", "可移动的标签不能保证运行审过的代码。", "将外部 uses 引用钉为 40 位小写十六进制提交 SHA"),
     "D1": ("插件放在 plugins/<名>/", "目录不统一，发版和检查无法按统一路径发现插件。", "将插件放在 plugins/<名>/；haigeerlab/module-crew 按规范例外保留"),
-    "D2": ("Claude 和 Codex 两份清单", "缺少清单会让两侧安装内容无法共同管理。", "为每个插件补齐 .claude-plugin/plugin.json 和 .codex-plugin/plugin.json"),
+    "D2": ("Claude、Codex 与 Antigravity 插件清单",
+           "缺少必需清单会让两侧安装内容无法共同管理。",
+           "为每个插件补齐必需的 .claude-plugin/plugin.json 和 .codex-plugin/plugin.json；适配 Antigravity 时同步提供 .antigravity-plugin/plugin.json（可选）"),
     "D3": ("测试文件统一命名", "测试发现可能漏掉命名不一致的文件。", "将 tests/ 下的 Python 测试命名为 test_*.py"),
     "E1": ("interface.json 两段版本", "接口版本格式不统一，调用方无法判断兼容性。", "将 interface.json 的 interface 或 version 字段写为主.次两段数字字符串"),
     "F2": ("PR 模板", "审查者无法按固定位置找到验证和风险说明。", "添加 .github/pull_request_template.md 或 PULL_REQUEST_TEMPLATE 模板"),
@@ -56,6 +58,8 @@ DEFAULT_TARGET = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__
 COPYRIGHT = "Copyright (c) 2026 haigeerlab"
 MIT_MARKERS = ("MIT License", "Permission is hereby granted, free of charge")
 MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json")
+AGY_MANIFEST = ".antigravity-plugin/plugin.json"
+ALL_MANIFESTS = MANIFESTS + (AGY_MANIFEST,)
 SKIP_DIRS = {".git", ".claude", ".hub", "node_modules", ".venv", "venv", "__pycache__"}
 
 
@@ -128,7 +132,7 @@ def a3(root):
         problems.append("版权行不是 `%s`" % COPYRIGHT)
     unreadable = []
     for rel in _files(root):
-        if any(rel == m or rel.endswith("/" + m) for m in MANIFESTS):
+        if any(rel == m or rel.endswith("/" + m) for m in ALL_MANIFESTS):
             try:
                 data = json.loads(_read(root, rel) or "")
             except (ValueError, RecursionError):
@@ -483,11 +487,11 @@ def c6(root):
 
 def _plugin_dirs(root):
     return sorted({rel.rsplit("/", 2)[0] if rel.count("/") >= 2 else ""
-                   for rel in _files(root) if any(rel == m or rel.endswith("/" + m) for m in MANIFESTS)})
+                   for rel in _files(root) if any(rel == m or rel.endswith("/" + m) for m in ALL_MANIFESTS)})
 
 
 def d1(root, repo=None):
-    manifests = [rel for rel in _files(root) if rel == MANIFESTS[0] or rel.endswith("/" + MANIFESTS[0])]
+    manifests = [rel for rel in _files(root) if any(rel == m or rel.endswith("/" + m) for m in ALL_MANIFESTS)]
     if not manifests:
         return _finding("规范D1", "ok", "不是插件仓库")
     if not repo:
@@ -500,16 +504,30 @@ def d1(root, repo=None):
             pass
     if repo == "haigeerlab/module-crew":
         return _finding("规范D1", "ok", "规范例外：haigeerlab/module-crew 保留根目录插件")
-    problems = [rel for rel in manifests if not re.fullmatch(r"plugins/[^/]+/\.claude-plugin/plugin\.json", rel)]
+    problems = [rel for rel in manifests
+                if not re.fullmatch(r"plugins/[^/]+/\.(?:claude|codex|antigravity)-plugin/plugin\.json", rel)]
     return _result("D1", problems, "插件均位于 plugins/<名>/")
 
 
 def d2(root):
     plugins = _plugin_dirs(root)
     files = set(_files(root))
-    problems = [os.path.join(plugin, manifest).replace(os.sep, "/") for plugin in plugins for manifest in MANIFESTS
+    problems = [os.path.join(plugin, manifest).replace(os.sep, "/").lstrip("/")
+                for plugin in plugins for manifest in MANIFESTS
                 if os.path.join(plugin, manifest).replace(os.sep, "/").lstrip("/") not in files]
-    return _result("D2", problems, "两份插件清单齐全" if plugins else "不是插件仓库")
+    if not plugins:
+        return _result("D2", problems, "不是插件仓库")
+    missing_agy = [os.path.join(plugin, AGY_MANIFEST).replace(os.sep, "/").lstrip("/")
+                   for plugin in plugins
+                   if os.path.join(plugin, AGY_MANIFEST).replace(os.sep, "/").lstrip("/") not in files]
+    if not problems:
+        if missing_agy:
+            return _result("D2", [], "Claude 与 Codex 两份必需清单齐全（未配置可选 Antigravity 清单：%s）"
+                           % "、".join(missing_agy))
+        return _result("D2", [], "Claude、Codex 与 Antigravity 三份插件清单齐全")
+    if missing_agy:
+        problems.append("另有可选 Antigravity 清单未配置：" + "、".join(missing_agy))
+    return _result("D2", problems, "")
 
 
 def d3(root):
