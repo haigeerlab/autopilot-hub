@@ -31,12 +31,18 @@ def load_limits(path=DEFAULT):
     if data["schema"] == V2_SCHEMA:
         repos = data.get("release_repos")
         creators = data.get("release_creator", {})
+        verified = data.get("verified_tag_rulesets", {})
         if (not isinstance(repos, list) or not repos
                 or any(not isinstance(repo, str) or not repo.strip() for repo in repos)
                 or ("authorized_cap" in data and data["authorized_cap"] != "auto-confirm")
                 or not isinstance(creators, dict)
                 or any(not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not isinstance(creator, str)
-                       for repo, creator in creators.items())):
+                       for repo, creator in creators.items())
+                or not isinstance(verified, dict)
+                or any(not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+                       or not isinstance(ids, list) or not ids
+                       or any(type(rid) is not int or rid <= 0 for rid in ids)
+                       for repo, ids in verified.items())):
             return None
     return data
 
@@ -49,6 +55,19 @@ def release_repos(limits):
     if limits is not None and limits.get("schema") == V2_SCHEMA:
         return frozenset(map(str.casefold, limits["release_repos"]))
     return BUILTIN_RELEASE_REPOS
+
+
+def verified_tag_rulesets(repo, limits):
+    """Return case-insensitively matched verified tag ruleset IDs from v2 limits."""
+    if limits is None or limits.get("schema") != V2_SCHEMA:
+        return frozenset()
+    target = repo.casefold()
+    return frozenset(
+        rid
+        for name, ids in (limits.get("verified_tag_rulesets") or {}).items()
+        if name.casefold() == target
+        for rid in ids
+    )
 
 
 def effective_level(repo, raw_level, pipeline, limits, *, authorized=False):

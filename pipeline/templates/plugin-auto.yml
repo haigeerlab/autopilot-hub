@@ -49,6 +49,10 @@ steps:
     at: after-release
     run: "在每个在用的 Claude Code 会话里打 /reload-plugins（不必 /clear）"
     by: human
+  - id: reload-agy
+    at: after-release
+    run: "在 Antigravity（AGY）中重开会话以加载新版本插件与技能"
+    by: human
   - id: record
     at: after-release
     run: 'python3 -B "$AUTOPILOT_HUB/pipeline/entry.py" release_record'
