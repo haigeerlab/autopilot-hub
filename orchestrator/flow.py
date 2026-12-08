@@ -1178,7 +1178,7 @@ def pause_for_repair(state, repo, number, head, stop):
 
 
 def run(io, repo, number, *, dry_run=False, merge_method=None, state=None, notify=None, author_host=None,
-        sleep=time.sleep):
+        sleep=time.sleep, fast_t0=False):
     """Check one PR and return its result, route, and evidence context."""
     notes, pr, head = [], None, None
     result_info, manual_reasons = {}, []
@@ -1266,6 +1266,8 @@ def run(io, repo, number, *, dry_run=False, merge_method=None, state=None, notif
                 result_info.update(route="direct", routeReasons=["mergeMode=direct"])
 
             checking = True
+            t0_fast_path = False
+            pre_risk = pre_risk_item = None
             if not batch_merge and state.has_failure_on_other_head(repo, number, head):
                 scope_module = module_candidates[0] if len(module_candidates) == 1 else None
                 repair_baseline, existing_paths = work.changed_existing_files(scope_module)
@@ -1303,36 +1305,53 @@ def run(io, repo, number, *, dry_run=False, merge_method=None, state=None, notif
                         raise Stop("risk", risk_item["detail"])
                     manual_reasons.append(risk_item["detail"])
 
-            command = work.find_check()
-            if not command:
-                raise Stop("check", "基础分支上找不到检查命令（interface.yml 的 entries.check.run 或 PR workflow），硬卡无法满足")
-            check = work.run_check(command)
-            if check["exit"] != 0:
-                reason = f"检查 `{command}` 退出码 {check['exit']}，交作者修"
-                raise Stop("check", reason, failures={f"check:{command}": reason})
-            evidence = check_evidence(repo, head, command, check, io.now())
-            io.write_check_evidence(repo, evidence)
-            try:
-                pipeline_text = work.read_pipeline()
-                steps = pipeline_model.resolve(yamlsub.loads(pipeline_text))["steps"] if pipeline_text is not None else []
-            except (OSError, ValueError) as error:
-                raise Stop("pre-merge", "基础分支 pipeline.yml 读不了或校验失败：%s" % error) from error
-            for step in steps:
-                if step["at"] != "pre-merge":
-                    continue
-                identifier, cmd = step["id"], step["run"]
-                if step["by"] != "ai" or cmd.startswith("ask:"):
-                    raise Stop("pre-merge", "合并前追加步骤 %s 要人做：%s" % (identifier, cmd))
-                try:
-                    result = work.run_check(cmd)
-                except Stop as error:
-                    failures = {f"check:{identifier}": error.reason} if error.failures else None
-                    raise Stop("pre-merge", "合并前追加步骤 %s：%s" % (identifier, error.reason), failures=failures) from error
-                evidence["checks"].append(dict(result, cmd=cmd))
+            if fast_t0 and unassigned and not dependabot and not batch_merge:
+                pre_risk = classify_pr_risk(io, repo, pr, set())
+                pre_risk_item, _ = d.risk_item(pre_risk)
+                if pre_risk["tier"] == "T0" and pre_risk_item["ok"]:
+                    t0_fast_path = True
+                else:
+                    notes.append(f"改动含非 T0 风险（{pre_risk['tier']}），--fast-t0 已回退执行完整仓库检查")
+            if t0_fast_path:
+                command = "t0-fast-path"
+                digest = hashlib.sha256(
+                    (head + json.dumps(pre_risk, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+                ).hexdigest()
+                check = {"exit": 0, "output_sha256": digest, "tail": []}
+                evidence = check_evidence(repo, head, command, check, io.now())
                 io.write_check_evidence(repo, evidence)
-                if result["exit"] != 0:
-                    reason = "合并前追加步骤 %s `%s` 退出码 %d，交作者修" % (identifier, cmd, result["exit"])
-                    raise Stop("pre-merge", reason, failures={f"check:{identifier}": reason})
+                notes.append("纯 T0 文档改动启用 --fast-t0 快速通道：已跳过重型仓库检查与合并前脚本")
+            else:
+                command = work.find_check()
+                if not command:
+                    raise Stop("check", "基础分支上找不到检查命令（interface.yml 的 entries.check.run 或 PR workflow），硬卡无法满足")
+                check = work.run_check(command)
+                if check["exit"] != 0:
+                    reason = f"检查 `{command}` 退出码 {check['exit']}，交作者修"
+                    raise Stop("check", reason, failures={f"check:{command}": reason})
+                evidence = check_evidence(repo, head, command, check, io.now())
+                io.write_check_evidence(repo, evidence)
+                try:
+                    pipeline_text = work.read_pipeline()
+                    steps = pipeline_model.resolve(yamlsub.loads(pipeline_text))["steps"] if pipeline_text is not None else []
+                except (OSError, ValueError) as error:
+                    raise Stop("pre-merge", "基础分支 pipeline.yml 读不了或校验失败：%s" % error) from error
+                for step in steps:
+                    if step["at"] != "pre-merge":
+                        continue
+                    identifier, cmd = step["id"], step["run"]
+                    if step["by"] != "ai" or cmd.startswith("ask:"):
+                        raise Stop("pre-merge", "合并前追加步骤 %s 要人做：%s" % (identifier, cmd))
+                    try:
+                        result = work.run_check(cmd)
+                    except Stop as error:
+                        failures = {f"check:{identifier}": error.reason} if error.failures else None
+                        raise Stop("pre-merge", "合并前追加步骤 %s：%s" % (identifier, error.reason), failures=failures) from error
+                    evidence["checks"].append(dict(result, cmd=cmd))
+                    io.write_check_evidence(repo, evidence)
+                    if result["exit"] != 0:
+                        reason = "合并前追加步骤 %s `%s` 退出码 %d，交作者修" % (identifier, cmd, result["exit"])
+                        raise Stop("pre-merge", reason, failures={f"check:{identifier}": reason})
             module = acceptance = artifacts = verification = None
             flow_v2 = False
             if not checks_only:
@@ -1373,8 +1392,8 @@ def run(io, repo, number, *, dry_run=False, merge_method=None, state=None, notif
                 patch_id = verification["patch_id"] if flow_v2 else work.patch_id()
 
         if checks_only:
-            risk = classify_pr_risk(io, repo, pr, set())
-            risk_item, _ = d.risk_item(risk)
+            risk = pre_risk if pre_risk is not None else classify_pr_risk(io, repo, pr, set())
+            risk_item, _ = (pre_risk_item, None) if pre_risk_item is not None else d.risk_item(risk)
             if not risk_item["ok"]:
                 manual_reasons.append(risk_item["detail"])
 
@@ -1430,6 +1449,8 @@ def run(io, repo, number, *, dry_run=False, merge_method=None, state=None, notif
             metadata.update(patch_id=patch_id, authorHost=author_host)
             if checks_only:
                 metadata["riskTier"] = risk["tier"]
+            if t0_fast_path:
+                metadata["fastPath"] = "T0"
             if route != "automerge":
                 # A new success status can unblock a queue left by an earlier run.
                 disable_queued_automerge(io, repo, number)

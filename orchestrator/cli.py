@@ -40,7 +40,7 @@ from admission import decide as d
 from checkup import workflow
 from checkup import yamlsub
 from degrade.run import ApiError, NotFound, parse_pages
-from orchestrator import batch, flow, token as tokens, watch
+from orchestrator import batch, flow, report, token as tokens, watch
 from orchestrator.state import StateCorruptError, StateLockedError, WatchState
 from pipeline import engine, model as pipeline_model, release_gate
 from risk import tiers as risk_tiers
@@ -1990,6 +1990,42 @@ def clear_direct_merge_pause(state, repo, number):
         print(f"autopilot: PR 已合并，更新本机暂停记录失败：{error}", file=sys.stderr)
 
 
+def report_command(args):
+    try:
+        slug = report.safe_slug(args.name)
+    except ValueError as error:
+        print(f"autopilot: {error}", file=sys.stderr)
+        return 2
+    checkout = args.checkout
+    if not checkout:
+        checkout = LocalIO.checkout_of(args.repo)
+        if not checkout:
+            checkouts = LocalIO.local_config().get("checkouts")
+            if isinstance(checkouts, dict):
+                target_repo = args.repo.casefold()
+                checkout = next((os.path.expanduser(v) for k, v in checkouts.items()
+                                 if isinstance(k, str) and k.casefold() == target_repo and isinstance(v, str) and v),
+                                None)
+    state = WatchState(STATE)
+    ledger_path = Path(STATE) / "ledger.jsonl"
+    try:
+        map_view, map_note = report.load_map_view(checkout, find_map_view())
+        data = report.collect(args.repo, slug, state=state, ledger_path=ledger_path,
+                              map_view=map_view, map_note=map_note, modules=args.module)
+        out_path = (Path(args.out).expanduser() if args.out
+                    else report.default_report_path(args.repo, slug, reports_dir=Path(STATE) / "reports"))
+        report.write_report(out_path, report.render_markdown(data))
+    except (OSError, ValueError, StateCorruptError) as error:
+        print(f"autopilot: 无法生成行车记录：{error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({"path": str(out_path), "repo": data["repo"], "name": data["name"], "summary": data},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(f"autopilot report {data['repo']}：{out_path}")
+    return 0
+
+
 def authorize_command(args):
     try:
         path = authorization_path(args.repo)
@@ -2048,6 +2084,7 @@ def main(argv=None):
     r.add_argument("--notify", metavar="SESSION", help="queue handoff notices for this session")
     r.add_argument("--author-host", choices=("claude-code", "codex"),
                    help="record the author's host and select the other host for AI regression cases")
+    r.add_argument("--fast-t0", action="store_true", help="对未归属模块的纯 T0 文档改动跳过重型仓库检查")
     auth = sub.add_parser("authorize", help="记录或收回仓库的 AI 回归用例执行授权")
     auth.add_argument("--repo", required=True, help="owner/name")
     auth.add_argument("--quote", help="用户打开自动路时的原话")
@@ -2087,6 +2124,13 @@ def main(argv=None):
     target.add_argument("--batch", action="store_true", help="攒批发版：自动取默认分支最新提交汇总发版清单，确认一次后执行")
     rel.add_argument("--confirm", help="人工确认原话，原样记录")
     rel.add_argument("--dry-run", action="store_true", help="只读预演，不开 issue、不执行命令")
+    rep = sub.add_parser("report", help="生成本机需求／发版行车记录报告")
+    rep.add_argument("--repo", required=True, help="owner/name")
+    rep.add_argument("--name", required=True, help="报告名称（如需求或版本名）")
+    rep.add_argument("--module", action="append", help="只输出指定模块（可重复）")
+    rep.add_argument("--checkout", help="本地仓库检出路径（默认读取 config.json checkouts）")
+    rep.add_argument("--out", help="自定义输出 Markdown 路径")
+    rep.add_argument("--json", action="store_true", help="标准输出打印 JSON 摘要")
     a = p.parse_args(argv)
     if a.cmd == "watch":
         if a.resume is not None:
@@ -2104,6 +2148,8 @@ def main(argv=None):
         return authorize_command(a)
     if a.cmd == "release":
         return release(a)
+    if a.cmd == "report":
+        return report_command(a)
     if a.cmd == "report-failure":
         return report_failure_command(a)
     if a.cmd == 'followups':
@@ -2138,7 +2184,7 @@ def main(argv=None):
     try:
         io = LocalIO(token, None, automerge_target=(state, a.repo, a.pr))
         result = flow.run(io, a.repo, a.pr, dry_run=a.dry_run,
-                          state=state, notify=a.notify, author_host=a.author_host)
+                          state=state, notify=a.notify, author_host=a.author_host, fast_t0=a.fast_t0)
     except (ApiError, OSError, StateCorruptError, StateLockedError, subprocess.TimeoutExpired) as error:
         summary = ("本机命令超时" if isinstance(error, subprocess.TimeoutExpired)
                    else watch.clean_detail(str(error).replace(token, "[redacted]"))[:350])
