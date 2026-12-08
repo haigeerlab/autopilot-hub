@@ -3453,5 +3453,107 @@ class VerifyArtifactsFlowTest(unittest.TestCase):
         self.assertEqual(flow.defang('a <!-- b --> c').count('-->'), 0)
 
 
+class AgyPluginDiscoveryTest(unittest.TestCase):
+    def test_delegate_discovery_priority_and_agy_fallback(self):
+        from orchestrator import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache = tmp_path / 'claude-cache'
+            agy = tmp_path / 'agy-delegate'
+            write_files(str(cache / '0.14.0'), {
+                '.claude-plugin/plugin.json': json.dumps({'version': '0.14.0'}),
+                'scripts/delegate-exec.sh': '#!/bin/sh\n',
+            })
+            write_files(str(agy), {
+                '.antigravity-plugin/plugin.json': json.dumps({'version': '0.15.0'}),
+                'scripts/delegate-exec.sh': '#!/bin/sh\n',
+            })
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'DELEGATE_CACHE', str(cache)), \
+                    mock.patch.object(cli, 'DELEGATE_AGY', str(agy)):
+                self.assertEqual(cli.find_delegate(), str(cache / '0.14.0' / 'scripts/delegate-exec.sh'))
+            with mock.patch.dict(os.environ, {'AUTOPILOT_DELEGATE': '/env/delegate-exec.sh'}, clear=True), \
+                    mock.patch.object(cli, 'DELEGATE_CACHE', str(cache)), \
+                    mock.patch.object(cli, 'DELEGATE_AGY', str(agy)):
+                self.assertEqual(cli.find_delegate(), '/env/delegate-exec.sh')
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'DELEGATE_CACHE', str(tmp_path / 'missing-cache')), \
+                    mock.patch.object(cli, 'DELEGATE_AGY', str(agy)):
+                self.assertEqual(cli.find_delegate(), str(agy / 'scripts/delegate-exec.sh'))
+            write_files(str(agy), {'.antigravity-plugin/plugin.json': json.dumps({'version': '0.9.9'})})
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'DELEGATE_CACHE', str(tmp_path / 'missing-cache')), \
+                    mock.patch.object(cli, 'DELEGATE_AGY', str(agy)):
+                self.assertIsNone(cli.find_delegate())
+
+    def test_spec_guard_discovery_priority_and_agy_manifests(self):
+        from orchestrator import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache = tmp_path / 'sg-cache'
+            agy = tmp_path / 'agy-sg'
+            write_files(str(cache / '0.96.0'), {
+                '.claude-plugin/plugin.json': json.dumps({'version': '0.96.0'}),
+                'hooks/project_config.py': '',
+                'hooks/map_view.py': '',
+            })
+            write_files(str(agy), {
+                '.antigravity-plugin/plugin.json': json.dumps({'version': '0.97.0'}),
+                'hooks/project_config.py': '',
+                'hooks/map_view.py': '',
+            })
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'SPEC_GUARD_CACHE', str(cache)), \
+                    mock.patch.object(cli, 'SPEC_GUARD_AGY', str(agy)):
+                self.assertEqual(cli.find_project_config(), str(cache / '0.96.0' / 'hooks/project_config.py'))
+                self.assertEqual(cli.find_map_view(), str(cache / '0.96.0' / 'hooks/map_view.py'))
+                self.assertEqual(cli.find_spec_guard_root((0, 96, 0)), str(cache / '0.96.0') + os.sep)
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'SPEC_GUARD_CACHE', str(tmp_path / 'missing-cache')), \
+                    mock.patch.object(cli, 'SPEC_GUARD_AGY', str(agy)):
+                self.assertEqual(cli.find_project_config(), str(agy / 'hooks/project_config.py'))
+                self.assertEqual(cli.find_map_view(), str(agy / 'hooks/map_view.py'))
+                self.assertEqual(cli.find_spec_guard_root((0, 96, 0)), str(agy))
+                self.assertIsNone(cli.find_spec_guard_root((0, 98, 0)))
+            agy_claude = tmp_path / 'agy-sg-claude'
+            write_files(str(agy_claude), {
+                '.claude-plugin/plugin.json': json.dumps({'version': '0.96.1'}),
+                'hooks/map_view.py': '',
+            })
+            with mock.patch.dict(os.environ, {'AUTOPILOT_SPEC_GUARD_ROOT': str(agy)}, clear=True), \
+                    mock.patch.object(cli, 'SPEC_GUARD_CACHE', str(tmp_path / 'missing-cache')), \
+                    mock.patch.object(cli, 'SPEC_GUARD_AGY', str(agy_claude)):
+                self.assertEqual(cli.find_spec_guard_root((0, 96, 0)), str(agy))
+                self.assertEqual(cli.find_map_view(), str(agy / 'hooks' / 'map_view.py'))
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(cli, 'SPEC_GUARD_CACHE', str(tmp_path / 'missing-cache')), \
+                    mock.patch.object(cli, 'SPEC_GUARD_AGY', str(agy_claude)):
+                self.assertEqual(cli.find_spec_guard_root((0, 96, 0)), str(agy_claude))
+                self.assertIsNone(cli.find_project_config())
+
+    def test_run_delegate_reads_antigravity_manifest_version(self):
+        from orchestrator import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / 'agy-delegate'
+            script = plugin / 'scripts' / 'delegate-exec.sh'
+            write_files(str(plugin), {
+                '.antigravity-plugin/plugin.json': json.dumps({'version': '0.13.1'}),
+                'scripts/delegate-exec.sh': '#!/bin/sh\n',
+            })
+            work = cli.Work.__new__(cli.Work)
+            work.delegate = str(script)
+            work.repo = 'o/r'
+            run, reason = work.run_delegate('codex', HEAD, 'task')
+            self.assertIsNone(run)
+            self.assertEqual(reason, 'delegate 版本低于 0.13.2（0.13.1）')
+            write_files(str(plugin), {
+                '.antigravity-plugin/plugin.json': json.dumps({'version': '0.14.0'}),
+            })
+            with mock.patch.object(cli, 'STATE', str(Path(tmp) / 'missing-state')):
+                run, reason = work.run_delegate('codex', HEAD, 'task')
+            self.assertIsNone(run)
+            self.assertIn('授权', reason)
+
+
 if __name__ == "__main__":
     unittest.main()

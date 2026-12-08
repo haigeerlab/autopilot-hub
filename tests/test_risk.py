@@ -49,6 +49,18 @@ class FileTierTest(unittest.TestCase):
         self.assertEqual(self.one("plugins/agent-relay/bridge/LICENSE", cfg), "T2")
         self.assertEqual(self.one("plugins/delegate/scripts/review.py", cfg), "T2")
 
+    def test_plugin_template_covers_antigravity_files(self):
+        cfg = {"extends": "plugin"}
+        for path in [".antigravity-plugin/plugin.json", ".antigravity-plugin/extra.json",
+                     "plugins/kb/.antigravity-plugin/plugin.json", "plugins/kb/.antigravity-plugin/extra.json",
+                     "hooks.json", "plugins/agent-relay/hooks.json",
+                     "mcp_config.json", "plugins/agent-relay/mcp_config.json"]:
+            self.assertEqual(self.one(path, cfg), "T4", path)
+        self.assertEqual(self.one(".antigravity-plugin/plugin.json"), "T4")
+        self.assertEqual(self.one(".antigravity-plugin/extra.json"), "T4")
+        self.assertEqual(self.one("tests/fixtures/hooks.json", cfg), "T1")
+        self.assertEqual(self.one("src/mcp_config.json", cfg), "T2")
+
     def test_contract_is_all_T4(self):
         self.assertEqual(self.one("spec/messages.md", {"extends": "contract"}), "T4")
         self.assertEqual(self.one("anything.txt", {"extends": "contract"}), "T4")

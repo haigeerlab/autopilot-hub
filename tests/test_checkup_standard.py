@@ -226,6 +226,29 @@ class StandardItemsTest(unittest.TestCase):
         self.assertEqual(self.run_on(files)["规范D2"]["status"], "missing")
         self.assertEqual(self.run_on({})["规范D2"]["status"], "ok")
 
+    def test_d2_antigravity_manifest_is_optional_and_reported(self):
+        files = {"plugins/x/.claude-plugin/plugin.json": PLUGIN, "plugins/x/.codex-plugin/plugin.json": PLUGIN}
+        missing_agy = self.run_on(files)["规范D2"]
+        self.assertEqual(missing_agy["status"], "ok")
+        self.assertIn("Antigravity", missing_agy["detail"])
+        files["plugins/x/.antigravity-plugin/plugin.json"] = PLUGIN
+        all_three = self.run_on(files)["规范D2"]
+        self.assertEqual(all_three["status"], "ok")
+        self.assertIn("Antigravity", all_three["detail"])
+        agy_only = self.run_on({"plugins/x/.antigravity-plugin/plugin.json": PLUGIN})["规范D2"]
+        self.assertEqual(agy_only["status"], "missing")
+
+    def test_b3_and_a3_with_antigravity_manifest(self):
+        files = {"LICENSE": MIT, "plugins/x/.claude-plugin/plugin.json": PLUGIN,
+                 "plugins/x/.antigravity-plugin/plugin.json": PLUGIN}
+        evidence = {"docs/releases/v1.2.3-%s.json" % kind: "{}" for kind in ("source", "package", "claude", "codex")}
+        out = self.run_on(dict(files, **evidence))
+        self.assertEqual(out["规范A3"]["status"], "ok")
+        self.assertEqual(out["规范B3"]["status"], "ok")
+        mismatch = dict(files, **evidence)
+        mismatch["plugins/x/.antigravity-plugin/plugin.json"] = PLUGIN.replace("1.2.3", "1.2.4")
+        self.assertEqual(self.run_on(mismatch)["规范B3"]["status"], "unknown")
+
     def test_d3_test_names(self):
         files = {"tests/" + name: "" for name in ("test_good.py", "__init__.py", "conftest.py", "_helper.py")}
         self.assertEqual(self.run_on(files)["规范D3"]["status"], "ok")

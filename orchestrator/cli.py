@@ -50,6 +50,9 @@ HUB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.expanduser("~/.autopilot")
 DELEGATE_CACHE = os.path.expanduser("~/.claude/plugins/cache/delegate-marketplace/delegate")
 SPEC_GUARD_CACHE = os.path.expanduser("~/.claude/plugins/cache/spec-guard-marketplace/spec-guard")
+DELEGATE_AGY = os.path.expanduser("~/.gemini/config/plugins/delegate")
+SPEC_GUARD_AGY = os.path.expanduser("~/.gemini/config/plugins/spec-guard")
+PLUGIN_MANIFESTS = (".antigravity-plugin/plugin.json", ".claude-plugin/plugin.json")
 SAFE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")
 DELEGATE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "CODEX_HOME",
                 "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
@@ -83,8 +86,45 @@ def _newest(cache, minimum, rel):
     return os.path.join(cache, best, rel)
 
 
+def _plugin_version(root):
+    """Read ((major, minor, patch), raw_version) from .antigravity-plugin or .claude-plugin manifest."""
+    base = Path(root)
+    for rel in PLUGIN_MANIFESTS:
+        manifest = base / rel
+        try:
+            is_file = manifest.is_file()
+        except OSError:
+            return None, None
+        if not is_file:
+            continue
+        try:
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        raw = metadata.get("version") if isinstance(metadata, dict) else None
+        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", raw):
+            return None, None
+        parts = tuple(int(part) for part in raw.split("."))
+        return (parts + (0,))[:3], raw
+    return None, None
+
+
+def _agy_plugin(folder, minimum, rel=""):
+    if not folder or not os.path.isdir(folder):
+        return None
+    version, _ = _plugin_version(folder)
+    if version is None or version < minimum:
+        return None
+    if not rel:
+        return folder
+    target = os.path.join(folder, rel)
+    return target if os.path.isfile(target) else None
+
+
 def find_delegate():
-    return os.environ.get("AUTOPILOT_DELEGATE") or _newest(DELEGATE_CACHE, (0, 10, 0), "scripts/delegate-exec.sh")
+    return (os.environ.get("AUTOPILOT_DELEGATE")
+            or _newest(DELEGATE_CACHE, (0, 10, 0), "scripts/delegate-exec.sh")
+            or _agy_plugin(DELEGATE_AGY, (0, 10, 0), "scripts/delegate-exec.sh"))
 
 
 def authorization_path(repo):
@@ -152,7 +192,9 @@ def _read_delegate_result(output, clone):
 
 def find_project_config():
     """spec-guard 0.91+ `hooks/project_config.py` (slice 11 runs its `narrow`)."""
-    return os.environ.get("AUTOPILOT_SPEC_GUARD_CONFIG") or _newest(SPEC_GUARD_CACHE, (0, 91, 0), "hooks/project_config.py")
+    return (os.environ.get("AUTOPILOT_SPEC_GUARD_CONFIG")
+            or _newest(SPEC_GUARD_CACHE, (0, 91, 0), "hooks/project_config.py")
+            or _agy_plugin(SPEC_GUARD_AGY, (0, 91, 0), "hooks/project_config.py"))
 
 
 def find_map_view():
@@ -160,21 +202,21 @@ def find_map_view():
     root = os.environ.get("AUTOPILOT_SPEC_GUARD_ROOT")
     if root:
         return os.path.join(root, "hooks", "map_view.py")
-    return os.environ.get("AUTOPILOT_SPEC_GUARD_MAP") or _newest(SPEC_GUARD_CACHE, (0, 91, 0), "hooks/map_view.py")
+    return (os.environ.get("AUTOPILOT_SPEC_GUARD_MAP")
+            or _newest(SPEC_GUARD_CACHE, (0, 91, 0), "hooks/map_view.py")
+            or _agy_plugin(SPEC_GUARD_AGY, (0, 91, 0), "hooks/map_view.py"))
 
 
 def find_spec_guard_root(minimum=(0, 92, 0)):
     """Find the installed plugin satisfying the requested minimum version."""
     root = os.environ.get("AUTOPILOT_SPEC_GUARD_ROOT")
-    if root and minimum >= (0, 96, 0):
-        try:
-            metadata = json.loads((Path(root) / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-            version = tuple(int(part) for part in metadata["version"].split("."))
-            if version < minimum:
+    if root:
+        if minimum >= (0, 96, 0):
+            version, _ = _plugin_version(root)
+            if version is None or version < minimum:
                 return None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return None
-    return root or _newest(SPEC_GUARD_CACHE, minimum, "")
+        return root
+    return _newest(SPEC_GUARD_CACHE, minimum, "") or _agy_plugin(SPEC_GUARD_AGY, minimum)
 
 
 def verification_plugin():
@@ -396,13 +438,10 @@ class Work:
             return None, "找不到 delegate-exec.sh"
         try:
             script = Path(script).resolve()
-            manifest = script.parent.parent / ".claude-plugin" / "plugin.json"
-            version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
-            if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
-                return None, "无法确认 delegate 版本"
-            version_parts = tuple(map(int, version.split(".")))
-            version_tuple = (version_parts + (0,))[:3]
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            version_tuple, version = _plugin_version(script.parent.parent)
+        except (OSError, RuntimeError):
+            return None, "无法确认 delegate 版本"
+        if version_tuple is None:
             return None, "无法确认 delegate 版本"
         if version_tuple < DELEGATE_AI_MINIMUM:
             return None, f"delegate 版本低于 0.13.2（{version}）"
