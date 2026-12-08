@@ -39,6 +39,8 @@ class ReleaseLimitsTest(unittest.TestCase):
                 self.assertEqual(limits.release_repos(policy), limits.BUILTIN_RELEASE_REPOS)
                 self.assertEqual(policy["authorized_cap"], "auto-confirm")
                 self.assertEqual(policy["release_creator"], {"haigeerlab/spec-guard-plugin": "local"})
+                self.assertEqual(limits.verified_tag_rulesets("haigeerlab/delegate-plugin", policy),
+                                 frozenset({29017022}))
             finally:
                 os.chdir(original)
 
