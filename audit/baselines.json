@@ -3,10 +3,10 @@
   "repos": {
     "haigeerlab/agent-relay": {
       "since": "2026-11-23",
-      "approval": "agent-relay#194（合并提交 9181505，只接管 Plan），用户原话「同意写入并开 PR」见 PR 正文，「同意，体检过了再开」经 agent-relay-owner 转述（ecosystem-lead #22319）",
-      "hub_pin": "713a3d81f24d226e5c31c1802c0e7ab912e54812",
+      "approval": "agent-relay#194（合并提交 9181505，只接管 Plan）；2026-12-09 agent-relay#219（合并提交 7b3ffba8）经用户批准升级至 fcb1c9c 并开启 autopilot 档位（主干 Ruleset 27708068、tag Ruleset 29035022）",
+      "hub_pin": "fcb1c9c4c030bbeeff49ba1a637f0fdb1b7927d7",
       "takeover": {
-        "project": "plan",
+        "project": "autopilot",
         "modules": {}
       },
       "checkup": {
@@ -87,10 +87,10 @@
     },
     "haigeerlab/kb-plugin": {
       "since": "2026-11-23",
-      "approval": "kb-plugin#5（合并提交 772166b，只接管 Plan），用户原话「kb-plugin 接管档位设为 plan」（ecosystem-lead #22319 转）。钉仍是旧版 3081e7b，按 #22320 推荐升到 713a3d8 后要更新本项",
-      "hub_pin": "3081e7b47fc192b5c2652cc3397937297d7c7f12",
+      "approval": "kb-plugin#5（合并提交 772166b，只接管 Plan）；2026-12-09 kb-plugin#20（合并提交 63bef0df）经用户批准升级至 fcb1c9c 并开启 autopilot 档位（主干 Ruleset 27799016、tag Ruleset 29033954）",
+      "hub_pin": "fcb1c9c4c030bbeeff49ba1a637f0fdb1b7927d7",
       "takeover": {
-        "project": "plan",
+        "project": "autopilot",
         "modules": {}
       },
       "checkup": {
