@@ -1288,7 +1288,27 @@ class ReleaseQueueTest(ReleaseWatchCase):
         current = self.state.get_release(REPO)
         self.assertIsNone(current["state"])
         self.assertEqual(current["blocked"]["target"], MAIN)
-        self.assertEqual(self.launches, [(REPO, "--target", PATCH)])
+
+    def test_auto_release_false_skips_main_push_queue_while_keeping_watch_main_red(self):
+        self.config["repos"][REPO]["autoRelease"] = False
+        self.successful_push(10, MAIN)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO).get("candidates", []), [])
+        self.assertEqual(self.launches, [])
+
+        del self.config["repos"][REPO]["autoRelease"]
+        self.config["autoRelease"] = False
+        self.successful_push(11, PATCH)
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.state.get_release(REPO).get("candidates", []), [])
+        self.assertEqual(self.launches, [])
+
+        self.github.runs[12] = dict(ci(12, "push", head=HEAD, conclusion="failure"), workflow_id=19, name="CI")
+        self.assertEqual(self.once(), 0)
+        self.assertTrue(self.state.get_repo(REPO)["narrowed"])
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertIn("autopilot:degrade", self.github.issues[0]["labels"])
+        self.assertEqual(self.launches, [])
 
     def test_covered_cleanup_preserves_incomparable_candidate(self):
         self.github.ancestors.add((HEAD, MAIN))
@@ -1798,6 +1818,13 @@ class ReleaseResumeTest(ReleaseWatchCase):
         self.assertEqual(self.state.get_release(REPO)["consumedCommentIds"], [comment])
 
     def test_waiting_owner_checklist_confirmation_dispatches_resume(self):
+        self.track_release("waiting-human")
+        self.reply("确认发版 " + self.checklist["fingerprint"][:8])
+        self.assertEqual(self.once(), 0)
+        self.assertEqual(self.launches, [(REPO, "--resume", 100)])
+
+    def test_auto_release_false_still_resumes_existing_waiting_release(self):
+        self.config["repos"][REPO]["autoRelease"] = False
         self.track_release("waiting-human")
         self.reply("确认发版 " + self.checklist["fingerprint"][:8])
         self.assertEqual(self.once(), 0)

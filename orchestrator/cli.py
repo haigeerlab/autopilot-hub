@@ -749,9 +749,10 @@ class ReleaseClone:
 
 
 class LocalIO:
-    def __init__(self, token, delegate, *, automerge_target=None):
+    def __init__(self, token, delegate, *, automerge_target=None, release_template=None):
         self.token, self.delegate = token, delegate
         self.automerge_target = automerge_target
+        self.release_template = release_template
 
     def api(self, path, method="GET", body=None, *, graphql_rejection=False, paginate=True, timeout=60):
         args = ["gh", "api", path, "--method", method]
@@ -1395,11 +1396,11 @@ class LocalIO:
             if template is None:
                 raise pipeline_model.PipelineError(["没有 pipeline.yml，无法从风险配置识别流程类别，请声明 extends"])
             if release_target and template == "plugin":
-                template = "plugin-auto"
+                template = getattr(self, "release_template", None) or "plugin-auto"
             notes.append("没有 pipeline.yml，按类别 %s 套模板 %s" % (category, template))
             config = {"extends": template}
         if release_target and isinstance(config, dict) and config.get("extends") == "plugin":
-            config = dict(config, extends="plugin-auto")
+            config = dict(config, extends=getattr(self, "release_template", None) or "plugin-auto")
         pipeline = pipeline_model.resolve(config)
         if release_target:
             pipeline.update(replaced=[step["id"] for step in config.get("replace", [])],
@@ -1589,6 +1590,23 @@ class LocalIO:
         return config if isinstance(config, dict) else {}
 
     @staticmethod
+    def release_template_for(repo):
+        """Return the configured plugin release template for `repo`, defaulting to `plugin-auto`."""
+        config = LocalIO.local_config()
+        repos = config.get("repos")
+        settings = None
+        if isinstance(repos, dict):
+            key = release_gate.canonical_repo(repo)
+            settings = next(
+                (v for k, v in repos.items() if isinstance(v, dict) and release_gate.canonical_repo(k) == key),
+                None,
+            )
+        choice = settings.get("releaseTemplate") if isinstance(settings, dict) else None
+        if choice is None:
+            choice = config.get("releaseTemplate")
+        return choice if choice in release_gate.AUTO_PLUGIN_TEMPLATES else "plugin-auto"
+
+    @staticmethod
     def checkout_of(repo):
         """The user's own checkout of `repo`, from ~/.autopilot/config.json {"checkouts": {"owner/name": path}}."""
         checkouts = LocalIO.local_config().get("checkouts")
@@ -1685,6 +1703,7 @@ def release(args):
         return 2
     try:
         io = LocalIO(token, None)
+        io.release_template = LocalIO.release_template_for(args.repo)
 
         def refresh_release_token():
             nonlocal token
@@ -1717,7 +1736,12 @@ def release(args):
         if result["level_cap_reason"] is None:
             print("档位说明：未降档")
         for step in result["plan"]:
-            action = "会执行" if step["status"] == "execute" else "会停下等人（%s）" % step["reason"]
+            if step["status"] == "execute":
+                action = "会执行"
+            elif step["status"] == "notify":
+                action = "会提醒（不阻塞：%s）" % step["reason"]
+            else:
+                action = "会停下等人（%s）" % step["reason"]
             print("  %s：%s" % (step["id"], action))
     if result["url"]:
         print("跟踪 issue：" + result["url"], file=stream)

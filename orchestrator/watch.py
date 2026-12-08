@@ -784,6 +784,22 @@ class Watch:
         settings = repos.get(repo) if isinstance(repos, dict) else None
         return settings if isinstance(settings, dict) else {}
 
+    def auto_release_enabled(self, repo):
+        """Return whether green main pushes queue automatic release candidates for `repo`."""
+        settings = self.repo_settings(repo)
+        if "autoRelease" in settings:
+            return settings.get("autoRelease") is not False
+        repos = self.config.get("repos")
+        if isinstance(repos, dict):
+            key = release_gate.canonical_repo(repo)
+            matched = next(
+                (v for k, v in repos.items() if isinstance(v, dict) and release_gate.canonical_repo(k) == key),
+                None,
+            )
+            if isinstance(matched, dict) and "autoRelease" in matched:
+                return matched.get("autoRelease") is not False
+        return self.config.get("autoRelease", True) is not False
+
     def main_pr(self, io, repo, head, base):
         candidates = io.api(f"repos/{repo}/commits/{head}/pulls?per_page=100") or []
         # Match the merge commit to avoid linking a PR that later picked up the same commit.
@@ -939,7 +955,8 @@ class Watch:
 
         for run in sorted(runs, key=lambda item: item["id"]):
             run_id = run["id"]
-            if self.inspect_ci_run(io, repo, run, base=base, queue_release=pilot) == "retry":
+            if self.inspect_ci_run(io, repo, run, base=base,
+                                   queue_release=pilot and self.auto_release_enabled(repo)) == "retry":
                 break
             cursor = max(cursor, run_id)
         return cursor

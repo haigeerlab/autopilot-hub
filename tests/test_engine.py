@@ -3275,6 +3275,54 @@ class BatchReleaseTest(unittest.TestCase):
         self.assertTrue(run_mock.call_args.kwargs["batch"])
         self.assertTrue(run_mock.call_args.kwargs["dry_run"])
 
+    def test_plugin_solo_notice_step_finishes_without_blocking_and_enqueues_desktop_notice(self):
+        self.io.pipeline = model.resolve({"extends": "plugin-solo"})
+        self.io.valid_tag = True
+        self.io.release_runs = [
+            {"id": 91, "run_number": 1, "run_attempt": 1, "head_branch": f"v{VERSION}", "head_sha": COMMIT,
+             "status": "completed", "conclusion": "success", "created_at": "2026-11-22T01:00:05Z",
+             "html_url": f"https://github.com/{PILOT}/actions/runs/91"}
+        ]
+        self.io.command_result["output"] = f"ok\n{RELEASE_URL}\n"
+        first = engine.run(self.io, PILOT, batch=True)
+        self.assertEqual((first["result"], first["route"]), ("waiting", "confirm"), first)
+        self.io.approve()
+        resumed = engine.run(self.io, PILOT, resume=9)
+        self.assertEqual(resumed["result"], "done", resumed)
+        self.assertEqual(self.io.issue["state"], "closed")
+        self.assertFalse(any("ChatGPT/Codex" in cmd for cmd, *_ in self.io.ran))
+        self.assertIn("**收尾提醒**", self.io.comments[-1]["body"])
+        self.assertIn("ChatGPT/Codex", self.io.comments[-1]["body"])
+        notices = [n for n in self.io.release_state().pending_notifications()
+                   if n["target"] == "user" and "发布完成" in n["body"]]
+        self.assertEqual(len(notices), 1)
+        self.assertIsNone(notices[0]["number"])
+        self.assertTrue(notices[0]["release"])
+        self.assertIn("ChatGPT/Codex", notices[0]["body"])
+
+    def test_local_io_release_template_for_reads_repo_and_top_level_config_with_safe_default(self):
+        from orchestrator import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(cli, "STATE", tmp):
+                self.assertEqual(cli.LocalIO.release_template_for(PILOT), "plugin-auto")
+                Path(tmp, "config.json").write_text(json.dumps({"releaseTemplate": "unknown"}), encoding="utf-8")
+                self.assertEqual(cli.LocalIO.release_template_for(PILOT), "plugin-auto")
+                Path(tmp, "config.json").write_text(json.dumps({"releaseTemplate": "plugin-solo"}), encoding="utf-8")
+                self.assertEqual(cli.LocalIO.release_template_for(PILOT), "plugin-solo")
+                Path(tmp, "config.json").write_text(json.dumps({
+                    "releaseTemplate": "plugin-solo",
+                    "repos": {PILOT.upper(): {"releaseTemplate": "plugin-auto"}},
+                }), encoding="utf-8")
+                self.assertEqual(cli.LocalIO.release_template_for(PILOT), "plugin-auto")
+
+            fake = FakeIO()
+            fake.contents[".github/autopr/risk-tiers.yml"] = "extends: plugin"
+            io = cli.LocalIO("token", None, release_template="plugin-solo")
+            with mock.patch.object(io, "api_optional", side_effect=fake.api_optional):
+                resolved = io.resolve_pipeline(PILOT, COMMIT, [], release_target=True)
+            self.assertEqual(resolved["template"], "plugin-solo")
+
 
 if __name__ == "__main__":
     unittest.main()

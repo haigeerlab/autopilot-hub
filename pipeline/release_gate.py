@@ -9,6 +9,7 @@ from rules import commit_format
 
 
 VERSION_TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+AUTO_PLUGIN_TEMPLATES = ("plugin-auto", "plugin-solo")
 
 
 def canonical_repo(full_name):
@@ -346,8 +347,8 @@ def entry_readiness(pipeline, *, replaced, removed, entries, has_release_tag_wor
     details (None for a detail that could not be read).
     """
     reasons = []
-    if pipeline.get("template") != "plugin-auto":
-        reasons.append("发布流水线必须使用 plugin-auto 模板")
+    if pipeline.get("template") not in AUTO_PLUGIN_TEMPLATES:
+        reasons.append("发布流水线必须使用 plugin-auto 或 plugin-solo 模板")
     steps = pipeline["steps"]
     positions = {step["id"]: index for index, step in enumerate(steps)}
     removed = set(removed)
