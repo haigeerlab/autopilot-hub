@@ -43,6 +43,7 @@ autopilot-hub 替各插件仓库做两件事：
 - **切片 16**：模板与体检。提供 plugin、npm、site 发布模板，通过 `pipeline/entry.py` 调用项目 `interface.yml` 登记的命令；保留插件重开与会话加载、npm 2FA 等人工步骤。体检新增 C14 流程校验，缺失时生成 T4 草稿 `pipeline.patch`；合并前在核心检查通过后执行基础分支流程追加的 pre-merge 步骤，结果进入本机和评论证据。首版无条件分支，不含自动回滚步骤。规格见 [docs/spec/slice-16.md](docs/spec/slice-16.md)。
 - **切片 18**：合规监测。`audit/baselines.json` 登记每个仓库批准的接管档位、钉和体检状态（改它算 T4）；18a 已能检查接管档位有没有被改宽、钉有没有变、体检有没有退化、有没有挂着的降级。18b 读 spec-guard 的 map_view，检查已开工的模块 Plan 是否真被批过、Codex 批的是否在档位允许之内、重要需求的 Spec 是否由人批。18c 加了命令 `python3 -B audit/cli.py`，结果写进 hub 的"autopilot 合规周报" issue；有违规时，每个仓库每类违规开一个 `autopilot:audit` issue，之后只追加评论，从不自动关闭。基线已登记 agent-relay、沙盒、delegate-plugin、spec-guard-plugin、kb-plugin。18d 用 spec-guard 0.93 的审查轮次，独立核验 Codex 批准有没有依据、两轮仍有阻断有没有转人批。规格见 [docs/spec/slice-18.md](docs/spec/slice-18.md)。
 - **module-crew 合并第一段**：`orchestrator/cli.py batch --repo <owner/name> [--dry-run]` 每次推进一个本地合并模块，由 autopilot 推 batch 分支、开 PR、补验收并按现有准入合并；规格见 [docs/spec/module-crew-batch.md](docs/spec/module-crew-batch.md)。
+- **Antigravity（AGY）原生插件支持**：规范检查 B1（`rules/version_consistency.py`）在存在 `.antigravity-plugin/plugin.json` 时一并核对版本号一致性；规范体检 D2（`checkup/standard.py`）将 `.antigravity-plugin/plugin.json` 作为适配 AGY 时的可选扩展清单检查并建议用 `agy plugin validate --json` 校验；风险模板（`risk/templates.json`）将 `.antigravity-plugin/**` 与 `**/.antigravity-plugin/**` 列为 T4 路径；本机编排（`orchestrator/cli.py`）在发现本机 `delegate` 与 `spec-guard` 插件时支持从 `~/.gemini/config/plugins/` 回退查找。
 - 其余部分都还在设计阶段，设计稿在 plugin-ecosystem 总账的 `research/2026-11-18-自动PR系统设计/`。
 
 ## 安装与操作 watch

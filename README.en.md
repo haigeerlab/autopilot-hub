@@ -35,6 +35,7 @@ Development standard for the plugin repositories: [docs/plugin-standard.md](docs
 - **Slice 16**: plugin, npm and site release templates, the `pipeline/entry.py` entry runner, checkup C14, and pre-merge pipeline steps. [Spec](docs/spec/slice-16.md).
 - **Slice 18**: compliance audit. `audit/baselines.json` records each repository's approved takeover levels, pins and checkup state (T4 to change). `python3 -B audit/cli.py` checks takeover widening, pin changes, checkup regressions, open degrade issues and Plan approvals (including review rounds), writes a weekly report issue on the hub and one `autopilot:audit` issue per repository and kind of violation, and never closes them automatically. [Spec](docs/spec/slice-18.md).
 - **module-crew first-stage merges**: `orchestrator/cli.py batch --repo <owner/name> [--dry-run]`. [Spec](docs/spec/module-crew-batch.md).
+- **Antigravity (AGY) native plugin support**: standard check B1 (`rules/version_consistency.py`) checks `.antigravity-plugin/plugin.json` version consistency when present; checkup D2 (`checkup/standard.py`) reports optional `.antigravity-plugin/plugin.json` status and recommends `agy plugin validate --json`; risk templates (`risk/templates.json`) mark `.antigravity-plugin/**` and `**/.antigravity-plugin/**` as T4 paths; local orchestrator discovery (`orchestrator/cli.py`) falls back to `~/.gemini/config/plugins/` for `delegate` and `spec-guard`.
 - Everything else is still in design; design notes live in the plugin-ecosystem ledger.
 
 ## Install and operate watch

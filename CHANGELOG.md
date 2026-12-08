@@ -7,6 +7,7 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 ## [Unreleased]
 
 ### Documentation
+- README「现状」补充 Antigravity（AGY）原生插件支持说明（B1 版本一致、D2 清单检查、T4 路径与本机 `~/.gemini/config/plugins/` 发现）；同步更新中英两份 README。不需要升钉。
 - README「打开自动路之前」清单按检查点 5 沙盒实测补四项：本机 `config.json` 配 `appId`；watch 的发件身份在 agent-relay 登记；主干规则用规则集（旧版分支保护需 App 有 Administration 只读权限）；新流程模块的开发会话先登记作者。不需要升钉。
 
 ### Changed
@@ -28,6 +29,7 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 - 删掉 `correction/cli.py` 里没人用的 `CANDIDATE_BLOCK` 正则（候选块照常写入）。`pipeline/engine.py` 写进本机账本的 `release_done` 是切片 14 Spec 定的发布完成记录，保留并在代码里注明暂无读取方。不需要升钉。
 
 ### Added
+- 插件规范与本机编排支持 Antigravity（AGY）原生插件（#110）：`rules/version_consistency.py`（B1）纳入 `.antigravity-plugin/plugin.json` 版本校验；`checkup/standard.py`（D2）检查并提示可选 `.antigravity-plugin/plugin.json`；`risk/templates.json` 将 `.antigravity-plugin/**` 与 `**/.antigravity-plugin/**` 列入 T4 路径；`orchestrator/cli.py` 支持 `~/.gemini/config/plugins/` 下本机 `delegate` 与 `spec-guard` 插件发现；更新 `docs/plugin-standard.md`。**需要升钉**（改到 `rules/` 与 `risk/`）。
 - hub-release 实现一（#107）加入发布判定、发版新入口和推 tag 守卫。实现二加入每仓库发版状态与锁、watch 入队和续跑、人批交接与发版通知。本机编排改动，不需要升钉。
 - hub-auto-merge 第二批的 AI 操作用例通过 `cli.py authorize` 记录用户打开仓库自动路时的原话，可用 `--revoke` 收回。合并前验证对已批模块的 `ai-operate` 用例逐条在一次性克隆中用 `--write --authorized-by` 调用非作者 delegate 后端。验证报告保留结果、证据、delegate 结果文件中的 `authorization` 原对象和 hub 启动前计算的完整授权文件 SHA-256。授权缺失或授权来源不匹配、作者是 Codex、delegate 低于 0.13.2 或不可用、要人回答或结果无法解析时转人工。只有旧格式授权来源的用例会重新验证。不需要升钉。
 - hub-auto-merge 第二批的 CI 分类（`orchestrator/classify.py`）：环境失败最多重跑两次，配置错误暂停交人，测试失败进入会话分析或主干收紧。不需要升钉。
