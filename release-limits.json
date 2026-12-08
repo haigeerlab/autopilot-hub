@@ -17,5 +17,8 @@
     "haigeerlab/autopilot-sandbox"
   ],
   "authorized_cap": "auto-confirm",
-  "release_creator": {"haigeerlab/spec-guard-plugin": "local"}
+  "release_creator": {"haigeerlab/spec-guard-plugin": "local"},
+  "verified_tag_rulesets": {
+    "haigeerlab/delegate-plugin": [29017022]
+  }
 }
