@@ -460,6 +460,13 @@ class RouteTest(unittest.TestCase):
             "human", "Team(21)",
         )
 
+    def test_entry_readiness_accepts_plugin_solo_without_human_reload_steps(self):
+        solo = dict(self.pipeline, template="plugin-solo", steps=[
+            *self.pipeline["steps"],
+            {"id": "reload-hosts", "at": "after-release", "by": "notice", "run": "reload"},
+        ])
+        self.assertEqual(self.readiness(pipeline=solo), {"route": None, "reasons": []})
+
 
 class VersionTest(unittest.TestCase):
     def test_hyphenated_breaking_change_footer_bumps_major_version(self):

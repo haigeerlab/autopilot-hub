@@ -92,6 +92,20 @@ class TemplatesTest(unittest.TestCase):
         for level in model.LEVELS:
             self.assertEqual(engine.decision(impact, level)[0], "execute")
 
+    def test_plugin_solo_places_record_after_verify_and_reload_hosts_as_notice(self):
+        pipeline = model.resolve({"extends": "plugin-solo"})
+        self.assertEqual(pipeline["class"], "plugin")
+        ids = [step["id"] for step in pipeline["steps"]]
+        steps = {step["id"]: step for step in pipeline["steps"]}
+        self.assertTrue({"restart-codex", "reload-claude", "reload-agy", "push-tag", "await-release"}.isdisjoint(ids))
+        self.assertLess(ids.index("verify-install"), ids.index("record"))
+        self.assertLess(ids.index("record"), ids.index("reload-hosts"))
+        notice = steps["reload-hosts"]
+        self.assertEqual((notice["at"], notice["by"], notice["evidence"]), ("after-release", "notice", []))
+        for level in model.LEVELS:
+            with self.subTest(level=level):
+                self.assertEqual(engine.decision(notice, level), ("notify", notice["run"]))
+
 
 class EntryTest(unittest.TestCase):
     def setUp(self):

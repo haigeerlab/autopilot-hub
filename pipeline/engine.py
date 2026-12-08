@@ -96,6 +96,8 @@ def decision(step, level):
     command = step["run"]
     if command.startswith("ask:"):
         return "waiting", "等 %s 确认" % command[4:].strip()
+    if step["by"] == "notice":
+        return "notify", command
     if step["by"] == "human":
         return "waiting", "这一步要你本人做：" + command
     if step["by"] == "external":
@@ -440,7 +442,10 @@ def _run_steps(io, repo, issue, steps, records, decide_step, execute_step, *, co
         if record is None:
             record = {"id": identifier, "status": "waiting", "exit": None, "evidence": {},
                       "reason": reason, "confirmed_words": None}
-            if action == "execute":
+            if action == "notify":
+                record = {"id": identifier, "status": "done", "exit": 0, "evidence": {},
+                          "reason": reason, "confirmed_words": None}
+            elif action == "execute":
                 try:
                     record = execute_step(step)
                 except _ReleaseBusy:
@@ -930,8 +935,8 @@ def _run_legacy(io, repo, version, info, bot, limits, start, resume, confirm, dr
         base_ref = info["default_branch"]
         current_commit = io.api(f"repos/{repo}/commits/{quote(base_ref, safe='')}")["sha"]
         pipeline = io.resolve_pipeline(repo, current_commit, notes)
-        if pipeline["template"] == "plugin-auto":
-            raise Stop("pipeline", "plugin-auto 模板需要发版新入口")
+        if pipeline["template"] in release_gate.AUTO_PLUGIN_TEMPLATES:
+            raise Stop("pipeline", f"{pipeline['template']} 模板需要发版新入口")
         digest = pipeline_sha256(pipeline)
         steps = [step for step in pipeline["steps"] if step["at"] != "pre-merge"]
         identifiers = [step["id"] for step in steps]
@@ -1308,7 +1313,8 @@ def _post_checklist(journal, checklist):
     for step in checklist["steps"]:
         evidence = "、".join(step["evidence"]) or "无"
         stop = step["stop_if"] or "默认"
-        label = f" · 需人工（{step['reason']}）" if step["needsUser"] else ""
+        label = (" · 非阻塞提醒" if step["by"] == "notice"
+                 else f" · 需人工（{step['reason']}）" if step["needsUser"] else "")
         lines += [f"- {step['id']} · {step['at']} · {step['by']}{label} · 证据 {evidence} · 停止条件 {stop}", ""]
         lines += ["    " + line for line in step["run"].splitlines()]
         lines.append("")
@@ -1478,7 +1484,7 @@ def _execute_local_step(journal, identifier, perform, authorization, confirmed_w
     return record
 
 
-def _finish_release(journal):
+def _finish_release(journal, notices=()):
     claim, io = journal.claim, journal.io
     repo, target, version = journal.repo, journal.target, journal.version
     if not journal.issue or not release_gate.VERSION_TAG.fullmatch(f"v{version}"):
@@ -1504,6 +1510,16 @@ def _finish_release(journal):
         if issue["state"] == "open":
             io.api(journal.issue_path, "PATCH", {"state": "closed"})
 
+    def enqueue_notices():
+        with claim.owned(), journal.state.lock(wait_seconds=RELEASE_STATE_WAIT):
+            enqueue_release_notice(
+                journal.state,
+                repo,
+                journal.key("summary", "notice"),
+                ["user"],
+                f"{repo} v{version} 发布完成。{'；'.join(notices)}",
+            )
+
     def effect(step, action, perform):
         def apply():
             claim.update(step=step)
@@ -1515,15 +1531,20 @@ def _finish_release(journal):
     effect("released", "complete", mark_released)
     claim.update(step="release-done")
     journal.ledger("release-done", "release_done")
+    if notices:
+        effect("summary-notice", "enqueue", enqueue_notices)
     claim.update(step="summary")
-    journal.comment("summary", f"发布全部完成。v{version} 已完成安装与验证。\n\n目标提交 `{target}`。")
+    summary_body = f"发布全部完成。v{version} 已完成安装与验证。\n\n目标提交 `{target}`。"
+    if notices:
+        summary_body += "\n\n**收尾提醒**：\n" + "\n".join(f"- {item}" for item in notices)
+    journal.comment("summary", summary_body)
     effect("close-issue", "close", close_issue)
     claim.update(state="done", step=None, pause=None)
 
 
-def _finish_or_pause(journal):
+def _finish_or_pause(journal, notices=()):
     try:
-        _finish_release(journal)
+        _finish_release(journal, notices=notices)
     except RELEASE_ERRORS as error:
         with journal.claim.owned() as current:
             step = current.get("step") or "finishing"
@@ -1847,8 +1868,8 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             if records.get("record", {}).get("status") == "done":
                 journal.ledger("record", "release_record")
 
-            optional_impact = pipeline["template"] == "plugin-auto" and "impact" not in pipeline["replaced"] and (
-                "impact" not in entries)
+            optional_impact = (pipeline["template"] in release_gate.AUTO_PLUGIN_TEMPLATES
+                               and "impact" not in pipeline["replaced"] and "impact" not in entries)
             authorized = {}
 
             def recover_step(identifier, action):
@@ -1901,7 +1922,8 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             if record is not None:
                 return outcome(1, record["status"], record["reason"], allow_confirm=record["id"] in manual_steps)
             claim.update(state="finishing", step=None, pause=None)
-            _finish_or_pause(journal)
+            notices = [step["run"] for step in steps if step["by"] == "notice"]
+            _finish_or_pause(journal, notices=notices)
             return outcome(0, "done", "发布全部完成")
     except _ReleaseBusy as error:
         return outcome(1, "stopped", error.reason, allow_confirm=False)

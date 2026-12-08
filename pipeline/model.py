@@ -8,7 +8,7 @@ from risk.tiers import read_repo_config_at
 SEGMENTS = ("pre-merge", "post-merge", "before-release", "release", "after-release", "after-live")
 LEVELS = ("human", "prepare", "auto-confirm", "auto")
 CLASSES = ("plugin", "npm", "site", "sandbox")
-BY = ("ai", "human", "external")
+BY = ("ai", "human", "external", "notice")
 EVIDENCE = ("stdout", "url", "file")
 DEFAULT = Path(__file__).resolve().parent / "templates"
 _STEP_FIELDS = ("id", "at", "run", "by", "auto_when", "stop_if", "evidence")
