@@ -17,7 +17,8 @@ autopilot-hub 替各插件仓库做两件事：
 ## 现状
 
 - **hub-auto-merge** 由 `run` 在合并前验证的提交上写 `autopilot/verified`。通过写 `success` 并链接证据，失败写 `failure` 并关闭已排队的自动合并。合并档位为 `auto`、风险和准入通过、满足部署条件的新流程模块走 `automerge`，先打 `autopilot:authored`，再对验证过的提交打开 GitHub 自动合并。T4、老流程、Dependabot 和缺少自动路条件的 PR 验证通过后走 `manual`，由人合并。`mergeMode=direct` 时走原有直接合并路线。[规格](spec/hub-auto-merge.md)
-- **未归属模块的 PR** 由普通 `run` 执行仓库检查和风险分级。仓库检查通过就写 `autopilot/verified`；风险分级不过（T3、T4、`human_only`）也照样写，原因记进路线原因。这类 PR 固定走 `manual`，由你合并。
+- **未归属模块的 PR** 由普通 `run` 执行仓库检查和风险分级。仓库检查通过就写 `autopilot/verified`；风险分级不过（T3、T4、`human_only`）也照样写，原因记进路线原因。这类 PR 固定走 `manual`，由你合并。传入 `--fast-t0` 时，仅当风险分级为纯 `T0` 且无异常原因，跳过重型仓库检查和合并前脚本（仍保留降级复核）。
+- **行车记录（`report`）** 提供 `python3 -B orchestrator/cli.py report --repo R --name <名称> [--module M] [--out <路径>] [--json]`，纯本机汇总 `spec-guard` 进度与 `skillLog`、`watch-state.json` 及 `ledger.jsonl`，默认写入 `~/.autopilot/reports/<owner>__<repo>/<名称>.md`。
 - **巡检与暂停**由本机 `watch` 负责。PR 提交变化、验证状态失效或等待超时时，关闭排队中的自动合并并暂停，合并后补 `autopilot:auto-merged` 标签与跟进 issue。环境问题最多重跑两次，CI 配置错误暂停交人处理，PR 测试失败由负责会话分析。已移交巡检的仓库主干因测试失败变红时，watch 先在本机收紧仓库，再关闭该仓库排队中的自动合并、开降级 issue、尝试开收窄 PR，最后通知用户。收窄 PR 由人合并。主干 CI 通过时，watch 在 `~/.autopilot/watch-state.json` 的 `runs` 里记录目标提交和可核对的关联 PR 与验证证据，供发布模块读取。
   常规巡检令牌的 Contents 权限为只读。关闭自动合并时按仓库另申请具有 Contents 和 Pull requests 写权限的短期令牌，使用后立即撤销。关闭失败会在下一轮重试。
 - **hub-release（自动发版，进行中）** 提供 `orchestrator/cli.py release --repo R --target SHA [--version V]`、一键攒批发版 `orchestrator/cli.py release --repo R --batch` 和人批交接 `orchestrator/cli.py release --repo R --tag vX.Y.Z`。试点以 `release-limits.json` v2 的 `release_repos` 为准，缺少可用的 v2 文件时用内置的五个插件仓库和沙盒（`spec-guard-plugin`、`module-crew`、`delegate-plugin`、`agent-relay`、`kb-plugin`、`autopilot-sandbox`）。试点拒绝用旧入口 `--version` 单独发起新发版，名单外仓库与站点模板照旧。

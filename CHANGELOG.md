@@ -29,6 +29,7 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 - 删掉 `correction/cli.py` 里没人用的 `CANDIDATE_BLOCK` 正则（候选块照常写入）。`pipeline/engine.py` 写进本机账本的 `release_done` 是切片 14 Spec 定的发布完成记录，保留并在代码里注明暂无读取方。不需要升钉。
 
 ### Added
+- 自动驾驶阶段 3A 收尾：新增 `orchestrator/report.py` 与 `orchestrator/cli.py report` 生成本机需求／发版行车记录 Markdown 报告；`orchestrator/cli.py run` 新增 `--fast-t0` 参数，为未归属模块的纯 T0 文档改动跳过重型仓库检查并保留非 T0 回退与降级复核。本机编排改动，不需要升钉。
 - 自动驾驶阶段 2 瘦身改造：`risk/tiers.py` 与 `orchestrator/cli.py` 支持 `version-bump-only`（仅修改插件清单合法 SemVer `version` 字段且不含非版本号改动时判为 T2、不作废 `releasePreauth`）；`release-limits.json` v2 与 `pipeline/release_gate.py` 支持 `verified_tag_rulesets` 登记已核验的 tag 规则集 ID，在 API 省略 `bypass_actors` 时不再强制需要第二高权限读取 App；`plugin-auto.yml` 补齐 Antigravity（AGY）三宿主人工收尾步骤 `reload-agy`；`orchestrator/watch.py` 在 `agent-relay` 返回 `wake: null` / `held` 等未唤醒状态时自动触发带可执行命令提示的桌面兜底通知；`orchestrator/cli.py release` 新增 `--batch` 一键攒批发版模式。不需要强制升钉（不破坏既有调用方；远程准入如需同步识别 `version-bump-only`，可按 H1 升钉）。
 - 插件规范与本机编排支持 Antigravity（AGY）原生插件（#110）：`rules/version_consistency.py`（B1）纳入 `.antigravity-plugin/plugin.json` 版本校验；`checkup/standard.py`（D2）检查并提示可选 `.antigravity-plugin/plugin.json`；`risk/templates.json` 将 `.antigravity-plugin/**` 与 `**/.antigravity-plugin/**` 列入 T4 路径；`orchestrator/cli.py` 支持 `~/.gemini/config/plugins/` 下本机 `delegate` 与 `spec-guard` 插件发现；更新 `docs/plugin-standard.md`。**需要升钉**（改到 `rules/` 与 `risk/`）。
 - hub-release 实现一（#107）加入发布判定、发版新入口和推 tag 守卫。实现二加入每仓库发版状态与锁、watch 入队和续跑、人批交接与发版通知。本机编排改动，不需要升钉。

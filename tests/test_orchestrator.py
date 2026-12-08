@@ -2072,6 +2072,72 @@ class UnassignedRouteTest(RunRouteFixture):
                 self.assertEqual(io.merge_calls(), [])
 
 
+class FastT0Test(UnassignedRouteTest):
+    def test_fast_t0_skips_heavy_checks_for_unassigned_t0_pr_and_preserves_late_degrade_guard(self):
+        for spec_guard in (False, True):
+            with self.subTest(spec_guard=spec_guard):
+                io = self.unassigned_pr(spec_guard)
+                result = self.run_pr(io, fast_t0=True)
+                self.assertEqual((result['result'], result.get('route')), ('handed-to-user', 'manual'), result)
+                self.assertEqual(io.ran, [])
+                [(path, status)] = io.statuses
+                self.assertEqual(path, f'repos/{REPO}/statuses/{HEAD}')
+                self.assertEqual((status['context'], status['state']), (VERIFIED, 'success'))
+                self.assertIn('未归属模块', status['description'])
+                comment = next(c['body'] for c in io.comments if c['html_url'] == status['target_url'])
+                payload = json.loads(flow_block(comment, 'autopilot-evidence'))
+                self.assertEqual(payload.get('fastPath'), 'T0')
+                self.assertEqual(payload['riskTier'], 'T0')
+                self.assertEqual([(c['cmd'], c['exit']) for c in payload['checks']], [('t0-fast-path', 0)])
+                self.assertEqual(io.merge_calls(), [])
+
+        # Late degrade check still runs and blocks success on fast-t0
+        io = self.unassigned_pr(spec_guard=True)
+        api = io.api
+
+        def post_evidence_and_open_degrade(path, method='GET', body=None):
+            response = api(path, method, body)
+            if method == 'POST' and path.endswith('/comments') and 'autopilot-evidence' in body['body']:
+                io.degrade = [degrade_block(9)]
+            return response
+
+        io.api = post_evidence_and_open_degrade
+        result = self.run_pr(io, fast_t0=True)
+        self.assertEqual((result['result'], result['step']), ('stopped', 'admission'), result)
+        self.assertEqual(io.ran, [])
+        self.assertEqual([status['state'] for _, status in io.statuses], ['failure'])
+
+    def test_fast_t0_cli_dry_run_skips_checks_and_writes_nothing(self):
+        io = self.unassigned_pr(spec_guard=True)
+        code, output = self.cli_run(io, '--fast-t0', '--dry-run')
+        self.assertEqual(code, 0, output)
+        self.assertIn('route=manual', output)
+        self.assertIn('--fast-t0', output)
+        self.assertEqual(io.ran, [])
+        self.assertEqual(io.writes(), [])
+
+    def test_fast_t0_falls_back_to_full_checks_when_non_t0_file_present(self):
+        for filename in ('requirements.txt', '.github/workflows/ci.yml', 'scripts/helper.py'):
+            with self.subTest(filename=filename):
+                io = self.unassigned_pr(spec_guard=True)
+                io.files.append({'filename': filename, 'status': 'modified', 'additions': 1, 'deletions': 0,
+                                 'patch': '@@ -0,0 +1 @@\n+x\n'})
+                code, output = self.cli_run(io, '--fast-t0')
+                self.assertEqual(code, 0, output)
+                self.assertEqual(io.ran, ['make test', 'make lint'])
+                comment = next(c['body'] for c in io.comments if 'autopilot-evidence' in c['body'])
+                payload = json.loads(flow_block(comment, 'autopilot-evidence'))
+                self.assertNotIn('fastPath', payload)
+                self.assertIn('回退执行完整仓库检查', output)
+
+    def test_fast_t0_is_ignored_for_assigned_module_pr(self):
+        io = self.new_flow()
+        result = self.run_pr(io, fast_t0=True)
+        self.assertEqual(result['result'], 'automerge-on', result)
+        self.assertEqual(io.ran, ['make test'])
+        self.assertNotEqual(getattr(io, 'verify_calls', []), [])
+
+
 class VerificationFailureStatusTest(RunRouteFixture):
     def test_failure_replaces_success_and_disables_only_queued_automerge(self):
         for queued in (False, True):
