@@ -684,6 +684,21 @@ class Work:
                 added, deleted, path = entry.split("\t", 2)
                 files[path] = {"filename": path, "additions": int(added) if added != "-" else 0,
                                "deletions": int(deleted) if deleted != "-" else 0}
+        for path, item in files.items():
+            if not risk_tiers.is_version_manifest(path):
+                continue
+            if (self._git_process("cat-file", "-e", f"{base}:{path}").returncode != 0
+                    or self._git_process("cat-file", "-e", f"{target}:{path}").returncode != 0):
+                continue
+            commit_shas = self.git("log", "--format=%H", "--no-merges", f"{base}..{target}", "--", path).splitlines()
+            if not commit_shas:
+                continue
+            if all(risk_tiers.version_bump_tier(
+                    path, self.git("diff-tree", "-p", "--no-renames", sha, "--", path))
+                   for sha in commit_shas):
+                net_patch = self.git("diff", "--no-renames", base, target, "--", path)
+                if risk_tiers.version_bump_tier(path, net_patch):
+                    item["patch"] = net_patch
         config = None
         for path in REPO_CONFIGS:
             if self.git("ls-tree", "--name-only", target, "--", path).strip():
@@ -1657,7 +1672,8 @@ def batch_command(args):
 
 def release(args):
     try:
-        engine.check_arguments(args.version, args.target, args.tag, args.resume, args.confirm, args.dry_run)
+        engine.check_arguments(args.version, args.target, args.tag, args.resume, args.confirm, args.dry_run,
+                               batch=args.batch)
     except flow.Stop as error:
         print("autopilot: " + error.reason, file=sys.stderr)
         return 2
@@ -1684,7 +1700,7 @@ def release(args):
                 raise flow.Stop("release", "无法撤销旧的发布机器人令牌") from error
 
         result = engine.run(io, args.repo, args.version, target=args.target, tag=args.tag,
-                            resume=args.resume, confirm=args.confirm, dry_run=args.dry_run,
+                            resume=args.resume, confirm=args.confirm, dry_run=args.dry_run, batch=args.batch,
                             refresh_release_token=refresh_release_token)
     except (ApiError, OSError, ValueError) as error:
         print("autopilot: 发布环境或流程校验失败：%s" % error, file=sys.stderr)
@@ -2068,6 +2084,7 @@ def main(argv=None):
     target.add_argument("--target", metavar="SHA", help="从固定的完整提交 SHA 发起试点发版")
     target.add_argument("--tag", metavar="vX.Y.Z", help="交接人批发版已推送的远端版本 tag")
     target.add_argument("--resume", type=int, help="续跑的跟踪 issue 号")
+    target.add_argument("--batch", action="store_true", help="攒批发版：自动取默认分支最新提交汇总发版清单，确认一次后执行")
     rel.add_argument("--confirm", help="人工确认原话，原样记录")
     rel.add_argument("--dry-run", action="store_true", help="只读预演，不开 issue、不执行命令")
     a = p.parse_args(argv)

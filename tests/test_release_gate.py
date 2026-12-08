@@ -443,6 +443,23 @@ class RouteTest(unittest.TestCase):
                           bypass_actors=[{"actor_type": "Team", "actor_id": 24}])
         self.assertEqual(self.readiness(tag_rulesets=[self.ruleset, other_tags]), {"route": None, "reasons": []})
 
+    def test_omitted_bypass_actors_passes_only_for_verified_ruleset_ids(self):
+        omitted = dict(self.ruleset, id=28630640, bypass_actors=None)
+        self.assertEqual(
+            self.readiness(tag_rulesets=[omitted], verified_ruleset_ids={28630640}),
+            {"route": None, "reasons": []},
+        )
+        self.assert_route(
+            self.route(readiness=self.readiness(tag_rulesets=[omitted], verified_ruleset_ids={999})),
+            "human", "绕过名单",
+        )
+        unauthorized = dict(self.ruleset, id=28630640,
+                            bypass_actors=self.ruleset["bypass_actors"] + [{"actor_type": "Team", "actor_id": 21}])
+        self.assert_route(
+            self.route(readiness=self.readiness(tag_rulesets=[unauthorized], verified_ruleset_ids={28630640})),
+            "human", "Team(21)",
+        )
+
 
 class VersionTest(unittest.TestCase):
     def test_hyphenated_breaking_change_footer_bumps_major_version(self):

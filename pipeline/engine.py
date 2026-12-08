@@ -16,7 +16,7 @@ from orchestrator.state import IDLE_RELEASE_STATES, RELEASE_STATE_WAIT, StateLoc
 from orchestrator.watch import (clean_detail, enqueue_release_notice, enqueue_release_pause, release_guard,
                                 release_issue_url, record_release_block, timestamp)
 from pipeline import release_gate
-from pipeline.limits import V2_SCHEMA, effective_level, load_limits, release_repos
+from pipeline.limits import V2_SCHEMA, effective_level, load_limits, release_repos, verified_tag_rulesets
 from pipeline.model import LEVELS, SEGMENTS
 
 START = "autopilot-release"
@@ -475,12 +475,12 @@ def _open_issue(io, repo, start):
     return issue, created.get("html_url") or f"https://github.com/{repo}/issues/{issue}"
 
 
-def check_arguments(version, target, tag, resume, confirm, dry_run):
-    entries = sum(value is not None for value in (target, tag, resume))
+def check_arguments(version, target, tag, resume, confirm, dry_run, batch=False):
+    entries = sum(value is not None for value in (target, tag, resume)) + (1 if batch else 0)
     if (entries > 1 or (entries == 0 and version is None)
             or (version is not None and (tag is not None or resume is not None))):
-        raise Stop("arguments", "请提供 --version、--target、--tag、--resume 其中一项。"
-                                "--version 仅可和 --target 同用，其余参数组合互斥")
+        raise Stop("arguments", "请提供 --version、--target、--tag、--resume、--batch 其中一项。"
+                                "--version 仅可和 --target 或 --batch 同用，其余参数组合互斥")
     if ((confirm is not None and (resume is None or not isinstance(confirm, str) or not confirm.strip()))
             or (dry_run and resume is not None)
             or (resume is not None and (type(resume) is not int or resume < 1))
@@ -810,7 +810,7 @@ class _ReleaseJournal:
         return self.once(key, append)
 
 
-def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=None, dry_run=False,
+def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=None, dry_run=False, batch=False,
         refresh_release_token=None):
     """Run or resume a release, returning a printable result with its CLI exit code."""
     notes, issue, url, level = [], resume, None, None
@@ -821,12 +821,27 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
                         level_raw=level_raw, level_cap_reason=level_cap_reason, **extra)
 
     try:
-        check_arguments(version, target, tag, resume, confirm, dry_run)
+        check_arguments(version, target, tag, resume, confirm, dry_run, batch=batch)
         info = io.api(f"repos/{repo}")
         full_name = info.get("full_name") if isinstance(info, dict) else None
         if not isinstance(full_name, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", full_name):
             raise Stop("repo", "GitHub 没有返回可核对的仓库 full_name")
         canonical = release_gate.canonical_repo(full_name)
+        limits = load_limits()
+        pilot = canonical in release_repos(limits)
+        if batch and target is None:
+            if canonical == HUB_REPO:
+                raise Stop("repo", "hub 仓库不适用发版新入口")
+            if not pilot:
+                raise Stop("repo", "发版新入口只适用于试点仓库")
+            base_ref = info.get("default_branch")
+            if not isinstance(base_ref, str) or not base_ref:
+                raise Stop("repo", "GitHub 没有返回默认分支")
+            head_info = io.api(f"repos/{canonical}/commits/{quote(base_ref, safe='')}")
+            sha = head_info.get("sha") if isinstance(head_info, dict) else None
+            if not isinstance(sha, str) or not SHA.fullmatch(sha):
+                raise Stop("target", "无法读取默认分支最新提交 SHA")
+            target = sha.lower()
         state = io.release_state()
         with state.release_lock(canonical):
             current = state.get_release(canonical)
@@ -838,16 +853,14 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
                        or resume is not None and tracked_issue is not None and resume != tracked_issue
                        or version is not None and target is None):
             raise _busy(current)
-        limits = load_limits()
-        pilot = canonical in release_repos(limits)
-        if version is not None and target is None and pilot:
+        if version is not None and target is None and not batch and pilot:
             raise Stop("repo", "试点仓库请使用 --target SHA 发起发布或 --tag vX.Y.Z 交接")
         bot = io.bot_identity()
         if bot is None:
             raise Stop("identity", "hub 没配机器人身份（bot-identity.json），不能发布")
         known_resume = resume is not None and resume == tracked_issue and current.get("target") is not None
         start = _start(io.release_issue(canonical, resume), bot) if resume is not None and not known_resume else None
-        if target is not None or tag is not None or known_resume or (start and "target" in start):
+        if batch or target is not None or tag is not None or known_resume or (start and "target" in start):
             if canonical == HUB_REPO:
                 raise Stop("repo", "hub 仓库不适用发版新入口")
             if not pilot:
@@ -866,7 +879,8 @@ def run(io, repo, version=None, *, target=None, tag=None, resume=None, confirm=N
             elif target is not None:
                 target = target.lower()
             options = dict(start=start, issue=resume, target=target, tag=tag, cli_version=version,
-                           confirm=confirm, dry_run=dry_run, notes=notes, refresh_release_token=refresh_release_token)
+                           confirm=confirm, dry_run=dry_run, batch=batch, notes=notes,
+                           refresh_release_token=refresh_release_token)
             if dry_run:
                 return _run_target(io, canonical, info, bot, limits, **options)
             def preflight():
@@ -1086,7 +1100,7 @@ def _registered_entries(io, repo, target):
 
 
 def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, notes, *, cli_version=None,
-                  handoff_version=None):
+                  handoff_version=None, batch=False):
     pipeline = io.resolve_pipeline(repo, target, notes, release_target=True)
     path = f"repos/{repo}"
 
@@ -1113,12 +1127,17 @@ def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, 
     groups = release_gate.group_requirements(
         modules, scope, pr_files, target=target, history_prs=history_prs(),
         is_ancestor=work.release_is_ancestor, read_comments=pr_comments, bot=bot)
+    route_groups = groups
     if groups["status"] == "stop":
         blocked = [f"{member}（{'；'.join(groups['modules'][member]['reasons'])}）"
                    for member in groups["blocked_modules"]]
-        if handoff_version is None:
+        if batch:
+            notes.append("攒批发版忽略未完成模块阻断：" + "、".join(blocked))
+            route_groups = dict(groups, status="continue", route="confirm")
+        elif handoff_version is None:
             raise Stop("scope", f"{groups['reason']}：{'、'.join(blocked)}")
-        notes.append("模块的自动发版范围核对未通过：" + "、".join(blocked))
+        else:
+            notes.append("模块的自动发版范围核对未通过：" + "、".join(blocked))
 
     previous_tag = previous["tag"]
     if not previous_tag and previous["sha"]:
@@ -1145,7 +1164,8 @@ def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, 
             pipeline, replaced=pipeline["replaced"], removed=pipeline["removed"], entries=entries,
             has_release_tag_workflow=base_file(io, repo, ".github/workflows/release-tag.yml", target) is not None,
             release_creator=io.release_creator(repo, limits), tag_rulesets=io.release_tag_rulesets(repo),
-            hub_app_id=app_id, owner_id=owner["id"])
+            hub_app_id=app_id, owner_id=owner["id"],
+            verified_ruleset_ids=verified_tag_rulesets(repo, limits))
     involved = {module["id"] for module in groups["modules"].values() if module["scope_prs"]}
     involved.update(member for group in groups["groups"].values() for member in group["members"])
     scope_bases = work.release_scope_bases([module for module in sorted(involved)
@@ -1161,8 +1181,11 @@ def _release_plan(io, repo, target, work, previous, bot, app_id, owner, limits, 
     report = release_gate.decide_route(
         [groups["modules"][module] for module in sorted(involved)], target=target, scope_bases=scope_bases,
         is_ancestor=work.release_is_ancestor, classify_range=classify_range, readiness=readiness, version=version,
-        task1=(previous, groups) if handoff_version is None else (previous,),
+        task1=(previous, route_groups) if handoff_version is None else (previous,),
         unassigned_commits=scope["unassigned_commits"])
+    if batch and report["status"] == "continue" and report["route"] == "auto":
+        report["route"] = "confirm"
+        report["reasons"].append("攒批发版模式：需仓库所有者确认清单后执行")
     if report["status"] == "stop":
         raise Stop("route", "；".join(report["reasons"]))
     if handoff_version is not None:
@@ -1509,7 +1532,7 @@ def _finish_or_pause(journal):
         raise
 
 
-def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id):
+def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id, *, batch=False):
     target, version, route = (checklist[key] for key in ("target", "version", "route"))
     policy = load_limits()
     fresh_repo = io.api(f"repos/{repo}")
@@ -1532,7 +1555,7 @@ def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmat
         if previous["sha"] is None or order["status"] != "continue":
             raise Stop("push-tag", "推前复核无法使用当前发布基线：" + (order["reason"] or previous["reason"]))
         pipeline, _, report, modules, _ = _release_plan(
-            reader, repo, target, work, previous, bot, app_id, owner, policy, notes, cli_version=version)
+            reader, repo, target, work, previous, bot, app_id, owner, policy, notes, cli_version=version, batch=batch)
         raw = read_release_level(reader, repo, target, notes)
     if report["route"] != route:
         raise Stop("push-tag", f"推前复核发现发版路线由 {route} 变为 {report['route']}："
@@ -1570,7 +1593,7 @@ def _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmat
 
 
 def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_version, confirm, dry_run, notes,
-                refresh_release_token, claim=None):
+                refresh_release_token, batch=False, claim=None):
     target_only = tag is None and issue is None
     handoff_version = tag[1:] if tag is not None else None
     version, route, previous = handoff_version, "human" if tag is not None else None, None
@@ -1655,6 +1678,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
             raise Stop("issue", "起始块的目标或仓库与记录的发版不一致")
         if start and start["route"] == "human":
             handoff_version = start["version"]
+        batch = batch or bool(start and start.get("batch"))
         if handoff_version is not None:
             version, route = handoff_version, "human"
             if cli_version is not None and cli_version not in (version, f"v{version}"):
@@ -1706,7 +1730,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                     return outcome(1, "waiting", first["reasons"][0])
                 pipeline, version, report, modules, entries = _release_plan(
                     reader, repo, target, work, previous, bot, app_id, owner, limits, notes,
-                    cli_version=cli_version, handoff_version=handoff_version)
+                    cli_version=cli_version, handoff_version=handoff_version, batch=batch)
                 level_raw = read_release_level(reader, repo, target, notes)
             route = report["route"]
             notes.extend(report["reasons"])
@@ -1767,6 +1791,8 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                          "level_cap_reason": cap_reason, "pipeline_sha256": digest, "steps": identifiers}
                 if handoff:
                     start["tagObject"] = remote_record["tagObject"]
+                if batch:
+                    start["batch"] = True
                 claim.update(version=version, route=route, step="issue")
                 issue, url = journal.open_issue(start)
                 issue_trusted = True
@@ -1863,7 +1889,7 @@ def _run_target(io, repo, info, bot, limits, *, start, issue, target, tag, cli_v
                             rebuilt = build_tag(next(s for s in steps if s["id"] == "tag-and-release"))
                             if rebuilt["status"] != "done":
                                 raise Stop(identifier, "重建本地 tag 失败：" + rebuilt["reason"])
-                        _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id)
+                        _recheck_push(io, repo, info, bot, issue, checklist_id, checklist, confirmation_id, batch=batch)
                         return _guard_done(identifier, _push_tag(io, repo, version, target, tag_clone, tag_object,
                                                                  claim=claim))
                     except (ApiError, OSError, ValueError, StateLockedError) as error:

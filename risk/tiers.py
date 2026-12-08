@@ -31,6 +31,10 @@ TIERS = ("T0", "T1", "T2", "T3", "T4")
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.json")
 CHECKBOX = re.compile(r"\[[xX ]\]")
 SPEC_GUARD_MARK = re.compile(r"^\s*<!--\s*spec-guard:.*-->\s*$")
+VERSION_MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
+                     ".antigravity-plugin/plugin.json", ".claude-plugin/marketplace.json")
+SEMVER = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+VERSION_LINE = re.compile(r'^(\s*"version"\s*:\s*")([^"]+)("(?:,)?\s*)$')
 
 
 def load_templates(path=TEMPLATES):
@@ -123,13 +127,78 @@ def spec_guard_tier(kind, patch):
 CAPABILITY_MAP = "spec/CAPABILITY-MAP.md"
 
 
-def file_tier(layer_list, default, path, mechanical):
-    protective, ordinary = [], []
+def is_version_manifest(path):
+    path = path.replace(os.sep, "/")
+    return any(path == m or path.endswith("/" + m) for m in VERSION_MANIFESTS)
+
+
+def _valid_version_block(removed, added):
+    if not removed or len(removed) != len(added):
+        return False
+    for old_line, new_line in zip(removed, added):
+        m1, m2 = VERSION_LINE.match(old_line), VERSION_LINE.match(new_line)
+        if not (m1 and m2) or m1.group(1) != m2.group(1) or m1.group(3) != m2.group(3):
+            return False
+        if not (SEMVER.fullmatch(m1.group(2)) and SEMVER.fullmatch(m2.group(2))) or m1.group(2) == m2.group(2):
+            return False
+    return True
+
+
+def version_bump_tier(path, patch, status=None):
+    """T2 when a manifest patch only bumps valid SemVer `version` strings, else None."""
+    if not is_version_manifest(path) or status in ("added", "removed", "renamed") or not patch:
+        return None
+    in_hunk, blocks, rem_block, add_block = False, 0, [], []
+
+    def flush():
+        nonlocal blocks, rem_block, add_block
+        if not (rem_block or add_block):
+            return True
+        if not _valid_version_block(rem_block, add_block):
+            return False
+        blocks += 1
+        rem_block, add_block = [], []
+        return True
+
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            if not flush():
+                return None
+            in_hunk = True
+            continue
+        if not in_hunk or line.startswith("\\"):
+            continue
+        if line.startswith(" "):
+            if not flush():
+                return None
+        elif line.startswith("-"):
+            if add_block and not flush():
+                return None
+            rem_block.append(line[1:])
+        elif line.startswith("+"):
+            add_block.append(line[1:])
+    if not flush() or blocks == 0:
+        return None
+    return "T2", "version-bump-only：仅修改合法 SemVer 版本号"
+
+
+def file_tier(layer_list, default, path, mechanical, version_bump=None):
+    protective, repo_protective, ordinary = [], [], []
     for label, rules in layer_list:
         for t in TIERS:
             hit = any_match(rules.get(t, []), path)
             if hit:
-                (protective if rank(t) >= 3 else ordinary).append((t, f"{label} {hit} → {t}"))
+                entry = (t, f"{label} {hit} → {t}")
+                if rank(t) >= 3:
+                    protective.append(entry)
+                    if label == "本仓库":
+                        repo_protective.append(entry)
+                else:
+                    ordinary.append(entry)
+    if version_bump:
+        if repo_protective:
+            return max(repo_protective, key=lambda x: rank(x[0]))
+        return version_bump
     if protective:
         return max(protective, key=lambda x: rank(x[0]))
     if mechanical:
@@ -162,7 +231,8 @@ def classify(files, templates, config=None, verified=()):
         path = f["filename"]
         kind = next((kind for kind in ("tasks", "spec") if any_match(spec_guard[kind], path)), None)
         mechanical = spec_guard_tier(kind, f.get("patch")) if kind else None
-        t, why = file_tier(layer_list, default, path, mechanical)
+        version_bump = version_bump_tier(path, f.get("patch"), f.get("status"))
+        t, why = file_tier(layer_list, default, path, mechanical, version_bump=version_bump)
         per_file.append({"file": path, "tier": t, "rule": why})
         if path == CAPABILITY_MAP:
             human_reasons.append("能力图改动要用户批")

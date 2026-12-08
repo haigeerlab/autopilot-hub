@@ -247,6 +247,7 @@ class WatchTestCase(unittest.TestCase):
         self.fail_desktop = False
         self.fail_relay = False
         self.relay_keys = set()
+        self.relay_stdout = ""
         self.output = streams.StringIO()
         self.errors = streams.StringIO()
         stack = ExitStack()
@@ -290,6 +291,7 @@ class WatchTestCase(unittest.TestCase):
             if key not in self.relay_keys:
                 self.relay_keys.add(key)
                 self.github.effect("relay", args[5], kwargs["input"])
+            return subprocess.CompletedProcess(args, 0, stdout=self.relay_stdout, stderr="")
         else:
             self.fail(f"Unexpected subprocess: {args[0]}")
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -2046,6 +2048,29 @@ class ReleaseNoticeTest(ReleaseWatchCase):
         self.assertEqual(self.once(), 0)
         self.assertEqual(len(self.effects("desktop")), 1)
         self.assertEqual([item["key"] for item in self.state.pending_notifications()], ["pr-notice"])
+
+    def test_unwoken_relay_notice_triggers_actionable_desktop_fallback(self):
+        from orchestrator import watch
+
+        for output, expect_fallback in (
+            ('{"wake": null}', True),
+            ('{"wake": {"state": "held"}}', True),
+            ('{"wake": {"state": "queued"}}', False),
+            ("", False),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(watch.relay_unwoken(output), expect_fallback)
+
+        for idx, (output, expected) in enumerate((
+            ('{"wake": null}', 1),
+            ('{"wake": {"state": "held"}}', 2),
+            ('{"wake": {"state": "queued"}}', 2),
+        ), start=1):
+            self.relay_stdout = output
+            self.state.enqueue_notification("agy-author", f"PR #{idx} failed", f"pr-{idx}", repo=REPO, number=idx)
+            self.assertEqual(self.once(), 0)
+            self.assertEqual(len(self.effects("desktop")), expected)
+        self.assertIn(f"orchestrator/cli.py run --repo {REPO} --pr 1", self.effects("desktop")[0][1])
 
 
 if __name__ == "__main__":

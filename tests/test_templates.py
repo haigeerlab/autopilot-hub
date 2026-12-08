@@ -24,6 +24,12 @@ class TemplatesTest(unittest.TestCase):
         self.assertEqual(steps["impact"]["stop_if"], "exit != 0")
         self.assertTrue({"install-local", "verify-install", "record"} <= steps.keys())
         self.assertTrue({"push-tag", "await-release"}.isdisjoint(steps))
+        ids = [step["id"] for step in pipeline["steps"]]
+        self.assertIn("reload-agy", ids)
+        self.assertEqual(steps["reload-agy"]["at"], "after-release")
+        self.assertEqual(steps["reload-agy"]["by"], "human")
+        self.assertLess(ids.index("reload-claude"), ids.index("reload-agy"))
+        self.assertLess(ids.index("reload-agy"), ids.index("record"))
 
     def test_templates_load_resolve_and_declare_capabilities(self):
         for name, rollback in (("plugin", False), ("npm", False), ("site", True)):

@@ -283,8 +283,9 @@ def _may_match_version_ref(pattern):
     return pattern.startswith(_TAG_PREFIX) and parse_version_tag(pattern[len(_TAG_PREFIX):]) is not None
 
 
-def _tag_ruleset_reasons(rulesets, hub_app_id, owner_id):
+def _tag_ruleset_reasons(rulesets, hub_app_id, owner_id, verified_ruleset_ids=()):
     """Check REST ruleset details, including any overlapping creation restrictions."""
+    verified_ids = set(verified_ruleset_ids or ())
     reasons = []
     if not (_positive_id(hub_app_id) and _positive_id(owner_id)):
         reasons.append("缺少可核对的 hub App ID 或仓库所有者 ID")
@@ -316,6 +317,8 @@ def _tag_ruleset_reasons(rulesets, hub_app_id, owner_id):
             covered = True
 
         actors = ruleset.get("bypass_actors")
+        if actors is None and _positive_id(ruleset.get("id")) and ruleset["id"] in verified_ids:
+            continue
         if not isinstance(actors, list):
             reasons.append(f"tag 规则集「{name}」的绕过名单读不到")
             continue
@@ -336,7 +339,7 @@ def _tag_ruleset_reasons(rulesets, hub_app_id, owner_id):
 
 
 def entry_readiness(pipeline, *, replaced, removed, entries, has_release_tag_workflow,
-                    release_creator, tag_rulesets, hub_app_id, owner_id):
+                    release_creator, tag_rulesets, hub_app_id, owner_id, verified_ruleset_ids=()):
     """Use a resolved pipeline and its repository override IDs, before guard insertion.
 
     `entries` lists usable interface.yml entry names; `tag_rulesets` contains REST
@@ -362,7 +365,7 @@ def entry_readiness(pipeline, *, replaced, removed, entries, has_release_tag_wor
         if guard in positions:
             reasons.append(f"流水线占用了引擎内置步骤 {guard}")
     if tag in positions:
-        for step_id in ("install-local", "verify-install", "restart-codex", "reload-claude", "record"):
+        for step_id in ("install-local", "verify-install", "restart-codex", "reload-claude", "reload-agy", "record"):
             if step_id in positions and positions[step_id] < positions[tag]:
                 reasons.append(f"{step_id} 必须排在 {tag} 后的 await-release 之后")
     if ("install-local" in positions and "verify-install" in positions
@@ -388,7 +391,8 @@ def entry_readiness(pipeline, *, replaced, removed, entries, has_release_tag_wor
         reasons.append("缺少 .github/workflows/release-tag.yml")
     if release_creator == "local":
         reasons.append("release_creator 为 local，本地仍负责创建 Release")
-    reasons.extend(_tag_ruleset_reasons(tag_rulesets, hub_app_id, owner_id))
+    reasons.extend(_tag_ruleset_reasons(tag_rulesets, hub_app_id, owner_id,
+                                        verified_ruleset_ids=verified_ruleset_ids))
     return {"route": "human" if reasons else None, "reasons": reasons}
 
 

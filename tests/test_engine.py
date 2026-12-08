@@ -1061,6 +1061,39 @@ class LocalReleaseIOTest(unittest.TestCase):
             self.assertEqual(work.git("branch", "--show-current").strip(), "")
             self.assertEqual(work.git("symbolic-ref", "refs/remotes/origin/HEAD").strip(), "refs/remotes/base")
 
+    def test_release_risk_treats_pure_manifest_version_bump_as_T2_unless_intermediately_altered(self):
+        from orchestrator import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = cli.Work.__new__(cli.Work)
+            work.root, work.base_ref, work.git_env = str(root), "main", cli._clean_env()
+            work.git("init", "-q")
+            work.git("config", "user.name", "Test")
+            work.git("config", "user.email", "test@example.com")
+            plugin_dir = root / ".claude-plugin"
+            plugin_dir.mkdir(parents=True)
+            manifest = plugin_dir / "plugin.json"
+            manifest.write_text('{\n  "name": "demo",\n  "version": "0.1.0"\n}\n', encoding="utf-8")
+            work.git("add", ".")
+            work.git("commit", "-qm", "baseline")
+            base = work.git("rev-parse", "HEAD").strip()
+
+            manifest.write_text('{\n  "name": "demo",\n  "version": "0.2.0"\n}\n', encoding="utf-8")
+            work.git("add", ".")
+            work.git("commit", "-qm", "chore: bump version to 0.2.0")
+            bumped = work.git("rev-parse", "HEAD").strip()
+            self.assertEqual(work.release_risk(base, bumped)["tier"], "T2")
+
+            # An intermediate commit that edits a non-version field still forces T4 even if later reverted.
+            manifest.write_text('{\n  "name": "demo-altered",\n  "version": "0.2.0"\n}\n', encoding="utf-8")
+            work.git("add", ".")
+            work.git("commit", "-qm", "alter name")
+            manifest.write_text('{\n  "name": "demo",\n  "version": "0.3.0"\n}\n', encoding="utf-8")
+            work.git("add", ".")
+            work.git("commit", "-qm", "restore name and bump to 0.3.0")
+            restored = work.git("rev-parse", "HEAD").strip()
+            self.assertEqual(work.release_risk(base, restored)["tier"], "T4")
+
     def test_release_reads_actions_pages_and_tag_ruleset_details(self):
         from degrade.run import ApiError
         from orchestrator import cli
@@ -2521,7 +2554,8 @@ class RecoveryIO(TargetIO):
         super().__init__()
         self.valid_tag = True
         self.release_runs = [release_run()]
-        self.pipeline["steps"] = [s for s in self.pipeline["steps"] if s["id"] not in ("restart-codex", "reload-claude")]
+        self.pipeline["steps"] = [s for s in self.pipeline["steps"]
+                                  if s["id"] not in ("restart-codex", "reload-claude", "reload-agy")]
         self.pipeline["steps"].append(step("after-record", at="after-release", run="after-record"))
         self.commands = {s["id"]: s["run"] for s in self.pipeline["steps"]}
 
@@ -3153,6 +3187,93 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(engine.run(self.io, PILOT, resume=9)["result"], "done")
         self.assertEqual(sum(method == "PATCH" for method, _, _ in self.io.writes()), 1)
         self.assertEqual(sum(event["event"] == "release_done" for event in self.io.events), 1)
+
+
+class BatchTargetIO(TargetIO):
+    def api(self, path, method="GET", body=None):
+        if method == "GET" and path.endswith("/commits/main"):
+            return {"sha": self.commit}
+        return super().api(path, method, body)
+
+
+class BatchReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = dict(limits.load_limits(), schema=limits.V2_SCHEMA,
+                           release_repos=[PILOT.upper()], authorized_cap="auto-confirm")
+        patch = mock.patch.object(engine, "load_limits", return_value=self.policy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.io = BatchTargetIO()
+        self.io.commit = COMMIT
+        self.io.ancestors = {(self.io.previous, COMMIT)}
+
+    def test_check_arguments_accepts_batch_and_rejects_conflicting_flags(self):
+        engine.check_arguments(None, None, None, None, None, False, batch=True)
+        engine.check_arguments("1.3.0", None, None, None, None, True, batch=True)
+        for bad in (
+            dict(target=COMMIT, batch=True),
+            dict(tag="v1.3.0", batch=True),
+            dict(resume=9, batch=True),
+            dict(confirm="ok", batch=True),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(engine.Stop):
+                engine.check_arguments(
+                    bad.get("version"), bad.get("target"), bad.get("tag"),
+                    bad.get("resume"), bad.get("confirm"), False, batch=bad.get("batch", False),
+                )
+
+    def test_batch_dry_run_ignores_unfinished_module_and_requires_owner_confirmation(self):
+        self.io.modules.append({"id": "unfinished", "responsibility": "进行中模块", "status": "in_progress",
+                                "overallDesign": {"path": "tasks/shared/design.md"},
+                                "takeover": {"release": "auto-confirm", "releasePreauth": True}})
+        result = engine.run(self.io, PILOT, batch=True, dry_run=True)
+        self.assertEqual(result["result"], "dry-run", result)
+        self.assertEqual(result["route"], "confirm")
+        self.assertEqual(result["target"], COMMIT)
+        self.assertEqual(result["version"], VERSION)
+        self.assertTrue(any("unfinished" in note for note in result["notes"]))
+        approve_step = next(step for step in result["plan"] if step["id"] == "approve")
+        self.assertEqual(approve_step["status"], "waiting")
+        self.assertIn("确认发版", approve_step["reason"])
+
+    def test_batch_forces_confirm_on_auto_ready_repo_and_passes_recheck_on_resume(self):
+        self.io.valid_tag = True
+        self.io.release_runs = [
+            {"id": 91, "run_number": 1, "run_attempt": 1, "head_branch": f"v{VERSION}", "head_sha": COMMIT,
+             "status": "completed", "conclusion": "success", "created_at": "2026-11-22T01:00:05Z",
+             "html_url": f"https://github.com/{PILOT}/actions/runs/91"}
+        ]
+        self.io.command_result["output"] = f"ok\n{RELEASE_URL}\n"
+        first = engine.run(self.io, PILOT, batch=True)
+        self.assertEqual((first["result"], first["route"]), ("waiting", "confirm"), first)
+        start = engine.payload(self.io.issue["body"], engine.START)
+        self.assertTrue(start["batch"])
+        self.io.approve()
+        resumed = engine.run(self.io, PILOT, resume=9)
+        self.assertEqual(resumed["result"], "waiting", resumed)
+        self.assertEqual(len(self.io.tag_pushes), 1)
+
+    def test_batch_still_falls_back_to_human_when_entry_readiness_fails(self):
+        self.io.contents.pop(".github/workflows/release-tag.yml")
+        result = engine.run(self.io, PILOT, batch=True, dry_run=True)
+        self.assertEqual((result["result"], result["route"]), ("waiting", "human"))
+        self.assertIn("release-tag.yml", result["reason"])
+
+    def test_cli_release_batch_passes_flag_to_engine(self):
+        from orchestrator import cli
+
+        with mock.patch.object(cli.tokens, "mint", return_value="tok"), \
+                mock.patch.object(cli.tokens, "revoke"), \
+                mock.patch.object(cli, "LocalIO", return_value=self.io), \
+                mock.patch.object(cli.engine, "run", return_value={
+                    "code": 0, "result": "dry-run", "reason": "ok", "notes": [],
+                    "level_raw": "prepare", "level": "prepare", "level_cap_reason": None,
+                    "plan": [], "url": None, "issue": None,
+                }) as run_mock:
+            code = cli.main(["release", "--repo", PILOT, "--batch", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertTrue(run_mock.call_args.kwargs["batch"])
+        self.assertTrue(run_mock.call_args.kwargs["dry_run"])
 
 
 if __name__ == "__main__":

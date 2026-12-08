@@ -295,6 +295,29 @@ class AuthorizedCapTest(unittest.TestCase):
         self.assertIn(canonical_repo("HAIGEERLAB/DELEGATE-PLUGIN"), repos)
         self.assertNotIn(canonical_repo("HAIGEERLAB/KB-PLUGIN"), repos)
 
+    def test_verified_tag_rulesets_validation_and_lookup(self):
+        policy = self.load_policy(dict(
+            self.v2,
+            verified_tag_rulesets={"Haigeerlab/Delegate-Plugin": [28630640, 29011923]},
+        ))
+        self.assertIsNotNone(policy)
+        self.assertEqual(limits.verified_tag_rulesets("haigeerlab/delegate-plugin", policy),
+                         frozenset({28630640, 29011923}))
+        self.assertEqual(limits.verified_tag_rulesets("haigeerlab/other", policy), frozenset())
+        self.assertEqual(limits.verified_tag_rulesets("haigeerlab/delegate-plugin", None), frozenset())
+        self.assertEqual(limits.verified_tag_rulesets("haigeerlab/delegate-plugin", POLICY), frozenset())
+        for bad in (
+            {"verified_tag_rulesets": []},
+            {"verified_tag_rulesets": {"bad": [1]}},
+            {"verified_tag_rulesets": {"haigeerlab/delegate-plugin": []}},
+            {"verified_tag_rulesets": {"haigeerlab/delegate-plugin": [0]}},
+            {"verified_tag_rulesets": {"haigeerlab/delegate-plugin": [-1]}},
+            {"verified_tag_rulesets": {"haigeerlab/delegate-plugin": [True]}},
+            {"verified_tag_rulesets": {"haigeerlab/delegate-plugin": ["28630640"]}},
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.load_policy(dict(self.v2, **bad)))
+
 
 if __name__ == "__main__":
     unittest.main()

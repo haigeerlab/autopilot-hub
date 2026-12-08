@@ -435,5 +435,77 @@ class PathsCliTest(unittest.TestCase):
         self.assertEqual(out["default"], "T2")
 
 
+class VersionBumpOnlyTest(unittest.TestCase):
+    cfg = {"extends": "plugin"}
+
+    def test_single_manifest_version_bump_is_T2_and_eligible(self):
+        patch = '@@ -2,3 +2,3 @@\n   "name": "delegate",\n-  "version": "0.14.0",\n+  "version": "0.15.0",\n   "description": "ok"\n'
+        for path in (
+            ".claude-plugin/plugin.json",
+            ".codex-plugin/plugin.json",
+            ".antigravity-plugin/plugin.json",
+            ".claude-plugin/marketplace.json",
+            "plugins/delegate/.claude-plugin/plugin.json",
+        ):
+            with self.subTest(path=path):
+                res = tier_of([f(path, additions=1, deletions=1, patch=patch)], self.cfg)
+                self.assertEqual(res["tier"], "T2")
+                self.assertFalse(res["stop"])
+                self.assertTrue(res["auto_merge_eligible"])
+
+    def test_multi_manifest_and_changelog_release_prep_stays_T2(self):
+        plugin_patch = '@@ -2,3 +2,3 @@\n   "name": "delegate",\n-  "version": "0.14.0"\n+  "version": "0.15.0"\n'
+        market_patch = '@@ -6,3 +6,3 @@\n       "name": "delegate",\n-      "version": "0.14.0",\n+      "version": "0.15.0",\n       "source": "./plugins/delegate"\n'
+        changelog_patch = '@@ -1 +1,3 @@\n+## 0.15.0\n+- feat: agy backend\n'
+        res = tier_of([
+            f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=plugin_patch),
+            f(".claude-plugin/marketplace.json", additions=1, deletions=1, patch=market_patch),
+            f("CHANGELOG.md", additions=2, deletions=0, patch=changelog_patch),
+        ], self.cfg)
+        self.assertEqual(res["tier"], "T2")
+        self.assertFalse(res["stop"])
+        self.assertTrue(res["auto_merge_eligible"])
+
+    def test_non_version_change_or_extra_lines_stay_T4(self):
+        for patch in (
+            '@@ -2,3 +2,3 @@\n-  "name": "delegate",\n+  "name": "delegate-new",\n   "version": "0.15.0"\n',
+            '@@ -2,2 +2,3 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0",\n+  "extra": true\n',
+            '@@ -2,2 +2,2 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0"  \n',
+        ):
+            with self.subTest(patch=patch):
+                res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=patch)], self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
+                self.assertFalse(res["auto_merge_eligible"])
+
+    def test_invalid_or_unchanged_semver_stays_T4(self):
+        for patch in (
+            '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0-beta.1",\n',
+            '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "latest",\n',
+            '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.14.0",\n',
+            '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "01.15.0",\n',
+        ):
+            with self.subTest(patch=patch):
+                res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=patch)], self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
+
+    def test_added_removed_renamed_or_missing_patch_stays_T4(self):
+        patch = '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0",\n'
+        for status, p in (("added", patch), ("removed", patch), ("renamed", patch), ("modified", None)):
+            with self.subTest(status=status, patch=p):
+                res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=p, status=status)],
+                              self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
+
+    def test_repo_custom_T4_overrides_version_bump_only(self):
+        patch = '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0",\n'
+        cfg = {"extends": "plugin", "T4": [".claude-plugin/**"]}
+        res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=patch)], cfg)
+        self.assertEqual(res["tier"], "T4")
+        self.assertTrue(res["stop"])
+
+
 if __name__ == "__main__":
     unittest.main()

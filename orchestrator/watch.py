@@ -955,9 +955,20 @@ class Watch:
         if target != "user":
             relay = str(Path.home() / ".agent-relay" / "bin" / "agent-relay")
             repo = item.get("repo")
-            self.effect(key + ":relay", "watch-notify-session", repo,
-                        lambda: local_notice([relay, "send", "--from", "autopilot-watch", "--to", target,
-                                              "--idempotency-key", digest(key)], body), target=target)
+            output_box = []
+
+            def send_relay():
+                output_box.append(local_notice(
+                    [relay, "send", "--from", "autopilot-watch", "--to", target,
+                     "--idempotency-key", digest(key)], body))
+
+            self.effect(key + ":relay", "watch-notify-session", repo, send_relay, target=target)
+            fallback_key = key + ":desktop-fallback"
+            if (output_box and relay_unwoken(output_box[0])) or fallback_key in self.state.pending_intents():
+                fallback = actionable_fallback_body(item)
+                script = 'on run argv\n display notification (item 1 of argv) with title "Autopilot"\n end run'
+                self.effect(fallback_key, "watch-notify-desktop-fallback", repo,
+                            lambda: local_notice(["osascript", "-e", script, fallback]), target=target)
         else:
             repo, number = item.get("repo"), item.get("number")
             if repo is None:
@@ -1230,10 +1241,36 @@ class Watch:
         self.state.write_heartbeat()
 
 
+def relay_unwoken(output):
+    if not isinstance(output, str) or not output.strip():
+        return False
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or "wake" not in data:
+        return False
+    wake = data["wake"]
+    if wake is None:
+        return True
+    return isinstance(wake, dict) and wake.get("state") in ("held", "failed", "expired", "skipped", "disabled")
+
+
+def actionable_fallback_body(item):
+    target, body, repo, number = item["target"], item["body"], item.get("repo"), item.get("number")
+    hint = ""
+    if repo and number and not item.get("release"):
+        hint = f" 修复后可运行：python3 -B orchestrator/cli.py run --repo {repo} --pr {number}"
+    elif repo and number and item.get("release"):
+        hint = f" 可查发版 issue #{number} 或运行：python3 -B orchestrator/cli.py release --repo {repo} --resume {number}"
+    return f"会话 {target} 未自动唤醒：{body}{hint}"
+
+
 def local_notice(args, body=None):
     result = subprocess.run(args, input=body, text=True, capture_output=True, timeout=30)
     if result.returncode:
         raise OSError(f"{Path(args[0]).name} 发送失败（退出码 {result.returncode}）")
+    return result.stdout
 
 
 def watch_worker_alive(pid, pid_alive):
