@@ -17,10 +17,11 @@
     "haigeerlab/autopilot-sandbox"
   ],
   "authorized_cap": "auto-confirm",
-  "release_creator": {"haigeerlab/spec-guard-plugin": "local"},
+  "release_creator": {},
   "verified_tag_rulesets": {
     "haigeerlab/delegate-plugin": [29017022],
     "haigeerlab/kb-plugin": [29033954],
-    "haigeerlab/agent-relay": [29035022]
+    "haigeerlab/agent-relay": [29035022],
+    "haigeerlab/spec-guard-plugin": [29068765]
   }
 }
