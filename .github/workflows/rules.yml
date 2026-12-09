@@ -86,6 +86,7 @@ jobs:
           sparse-checkout: |
             **/.claude-plugin/*.json
             **/.codex-plugin/*.json
+            **/.antigravity-plugin/*.json
             .github/workflows/*.yml
             .github/workflows/*.yaml
 
