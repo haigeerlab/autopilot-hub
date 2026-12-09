@@ -112,10 +112,10 @@
     },
     "haigeerlab/spec-guard-plugin": {
       "since": "2026-11-23",
-      "approval": "spec-guard-plugin#482（合并提交 56dded8，只接管 Plan），用户原话「设为只接管 Plan」（ecosystem-lead #22319 转）",
-      "hub_pin": null,
+      "approval": "spec-guard-plugin#482（合并提交 56dded8，只接管 Plan），用户原话「设为只接管 Plan」（ecosystem-lead #22319 转）；2026-12-09 spec-guard-plugin#537（合并提交 edcd462a）经用户批准升级至 638fe07e 并开启 autopilot 档位（主干 Ruleset 29068763、tag Ruleset 29068765）",
+      "hub_pin": "638fe07eecd5a7683b2bf6480595fdf214ea7b6d",
       "takeover": {
-        "project": "plan",
+        "project": "autopilot",
         "modules": {}
       },
       "checkup": {
@@ -129,7 +129,7 @@
         "C8": "ok",
         "C9": "ok",
         "C10": "ok",
-        "C11": "missing",
+        "C11": "ok",
         "C12": "missing",
         "C13": "missing",
         "C14": "missing"
