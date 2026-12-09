@@ -5,10 +5,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from checkup import yamlsub
 
-VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)$")
+VERSION_RE = re.compile(
+    r"^v?(\d+\.\d+\.\d+(?:-(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?)$"
+)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 CORE_ENTRIES = ("release_prepare", "release_publish", "install_local", "verify_install", "release_record")
 RELOAD_NOTICE = (
     "请按需重启/重载桌面宿主以生效：ChatGPT/Codex（⌘Q 重开）、"
@@ -29,6 +33,24 @@ def normalize_version(version):
         raise SoloReleaseError(f"版本号格式不合法（期望 X.Y.Z 或 vX.Y.Z）：{version!r}")
     clean = match.group(1)
     return clean, f"v{clean}"
+
+
+def _resolve_target_sha(root):
+    """Resolve current HEAD 40-char commit SHA for `AUTOPILOT_RELEASE_TARGET`."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SoloReleaseError(f"无法读取 Git HEAD：{error}") from error
+    sha = (proc.stdout or "").strip().lower()
+    if proc.returncode != 0 or not SHA_RE.fullmatch(sha):
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise SoloReleaseError(f"无法解析目标仓库提交 SHA（需为干净 Git 仓库）：{detail}")
+    return sha
 
 
 def load_steps(repo_dir, *, skip_check=False):
@@ -58,40 +80,70 @@ def load_steps(repo_dir, *, skip_check=False):
 
 
 def _default_runner(cmd, cwd, env):
-    return subprocess.run(
-        ["/bin/sh", "-c", cmd],
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        return subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return SimpleNamespace(returncode=1, stdout="", stderr=str(error))
 
 
-def _default_wait_release(root, tag, timeout_sec):
-    """Poll `gh release view <tag>` when origin is configured; skip cleanly if no origin remote."""
-    origin = subprocess.run(
-        ["git", "-C", str(root), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-    )
-    if origin.returncode != 0 or not origin.stdout.strip():
-        return True, "no-origin-skipped"
-    deadline = time.monotonic() + max(0, timeout_sec)
-    while True:
-        view = subprocess.run(
-            ["gh", "release", "view", tag],
-            cwd=str(root),
+def _default_push_tag(root, tag):
+    """Push `refs/tags/<tag>` to `origin` when configured; skip cleanly if no origin remote."""
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
         )
-        if view.returncode == 0:
-            return True, "release-visible"
-        if time.monotonic() >= deadline:
-            return False, (view.stderr or view.stdout or f"等待 {tag} Release 超时").strip()
-        time.sleep(min(5.0, max(0.2, deadline - time.monotonic())))
+        if origin.returncode != 0 or not origin.stdout.strip():
+            return True, "no-origin-skipped"
+        proc = subprocess.run(
+            ["git", "-C", str(root), "push", "origin", f"refs/tags/{tag}"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or f"推送 tag {tag} 失败").strip()
+    return True, "tag-pushed"
+
+
+def _default_wait_release(root, tag, timeout_sec):
+    """Poll `gh release view <tag>` when origin is configured; skip cleanly if no origin remote."""
+    try:
+        origin = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        if origin.returncode != 0 or not origin.stdout.strip():
+            return True, "no-origin-skipped"
+        deadline = time.monotonic() + max(0, timeout_sec)
+        while True:
+            view = subprocess.run(
+                ["gh", "release", "view", tag],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+            )
+            if view.returncode == 0:
+                return True, "release-visible"
+            if time.monotonic() >= deadline:
+                return False, (view.stderr or view.stdout or f"等待 {tag} Release 超时").strip()
+            time.sleep(min(5.0, max(0.2, deadline - time.monotonic())))
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
 
 
 def _default_notifier(title, message):
@@ -119,6 +171,7 @@ def run_solo(
     skip_check=False,
     wait_release_sec=600,
     runner=None,
+    push_tag=None,
     wait_release=None,
     notifier=None,
 ):
@@ -128,21 +181,28 @@ def run_solo(
         raise SoloReleaseError(f"仓库目录不存在：{root}")
     clean, tag = normalize_version(version)
     steps = load_steps(root, skip_check=skip_check)
+    target = _resolve_target_sha(root)
     if not execute:
         return {
             "ok": True,
             "mode": "dry-run",
             "version": clean,
             "tag": tag,
+            "target": target,
             "repo_dir": str(root),
             "steps": steps,
             "notice": RELOAD_NOTICE,
         }
 
     run_fn = runner or _default_runner
+    push_fn = push_tag or _default_push_tag
     wait_fn = wait_release or _default_wait_release
     notify_fn = notifier or _default_notifier
-    env = dict(os.environ, AUTOPILOT_RELEASE_VERSION=clean)
+    env = dict(
+        os.environ,
+        AUTOPILOT_RELEASE_VERSION=clean,
+        AUTOPILOT_RELEASE_TARGET=target,
+    )
     completed = []
 
     for step in steps:
@@ -154,6 +214,7 @@ def run_solo(
                 "mode": "execute",
                 "version": clean,
                 "tag": tag,
+                "target": target,
                 "repo_dir": str(root),
                 "completed_steps": completed,
                 "failed_step": step["id"],
@@ -161,20 +222,37 @@ def run_solo(
                 "detail": detail[:400],
             }
         completed.append(step["id"])
-        if step["id"] == "release_publish" and wait_release_sec > 0:
-            ready, wait_detail = wait_fn(root, tag, wait_release_sec)
-            if not ready:
+        if step["id"] == "release_publish":
+            pushed, push_detail = push_fn(root, tag)
+            if not pushed:
                 return {
                     "ok": False,
                     "mode": "execute",
                     "version": clean,
                     "tag": tag,
+                    "target": target,
                     "repo_dir": str(root),
                     "completed_steps": completed,
-                    "failed_step": "wait_release",
+                    "failed_step": "push_tag",
                     "returncode": 1,
-                    "detail": str(wait_detail)[:400],
+                    "detail": str(push_detail)[:400],
                 }
+            completed.append("push_tag")
+            if wait_release_sec > 0:
+                ready, wait_detail = wait_fn(root, tag, wait_release_sec)
+                if not ready:
+                    return {
+                        "ok": False,
+                        "mode": "execute",
+                        "version": clean,
+                        "tag": tag,
+                        "target": target,
+                        "repo_dir": str(root),
+                        "completed_steps": completed,
+                        "failed_step": "wait_release",
+                        "returncode": 1,
+                        "detail": str(wait_detail)[:400],
+                    }
 
     notify_fn(f"发版 {tag} 完成", RELOAD_NOTICE)
     return {
@@ -182,6 +260,7 @@ def run_solo(
         "mode": "execute",
         "version": clean,
         "tag": tag,
+        "target": target,
         "repo_dir": str(root),
         "completed_steps": completed,
         "notice": RELOAD_NOTICE,
