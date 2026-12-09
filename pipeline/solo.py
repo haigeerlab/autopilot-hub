@@ -1,6 +1,7 @@
 """Deterministic single-user one-shot release runner (`solo-release`)."""
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -49,7 +50,7 @@ def _resolve_target_sha(root):
     sha = (proc.stdout or "").strip().lower()
     if proc.returncode != 0 or not SHA_RE.fullmatch(sha):
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise SoloReleaseError(f"无法解析目标仓库提交 SHA（需为干净 Git 仓库）：{detail}")
+        raise SoloReleaseError(f"无法解析目标仓库提交 SHA（需为含提交的 Git 仓库）：{detail}")
     return sha
 
 
@@ -79,7 +80,24 @@ def load_steps(repo_dir, *, skip_check=False):
     return steps
 
 
+def _restore_default_signals():
+    """Restore default SIGHUP disposition so non-interactive runner signal tests work cleanly."""
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+
+def _has_origin_remote(root):
+    origin = subprocess.run(
+        ["git", "-C", str(root), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return origin.returncode == 0 and bool(origin.stdout.strip())
+
+
 def _default_runner(cmd, cwd, env):
+    kwargs = {"preexec_fn": _restore_default_signals} if os.name == "posix" else {}
     try:
         return subprocess.run(
             ["/bin/sh", "-c", cmd],
@@ -88,6 +106,7 @@ def _default_runner(cmd, cwd, env):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            **kwargs,
         )
     except (OSError, subprocess.SubprocessError) as error:
         return SimpleNamespace(returncode=1, stdout="", stderr=str(error))
@@ -96,13 +115,7 @@ def _default_runner(cmd, cwd, env):
 def _default_push_tag(root, tag):
     """Push `refs/tags/<tag>` to `origin` when configured; skip cleanly if no origin remote."""
     try:
-        origin = subprocess.run(
-            ["git", "-C", str(root), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-        if origin.returncode != 0 or not origin.stdout.strip():
+        if not _has_origin_remote(root):
             return True, "no-origin-skipped"
         proc = subprocess.run(
             ["git", "-C", str(root), "push", "origin", f"refs/tags/{tag}"],
@@ -120,13 +133,7 @@ def _default_push_tag(root, tag):
 def _default_wait_release(root, tag, timeout_sec):
     """Poll `gh release view <tag>` when origin is configured; skip cleanly if no origin remote."""
     try:
-        origin = subprocess.run(
-            ["git", "-C", str(root), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-        if origin.returncode != 0 or not origin.stdout.strip():
+        if not _has_origin_remote(root):
             return True, "no-origin-skipped"
         deadline = time.monotonic() + max(0, timeout_sec)
         while True:

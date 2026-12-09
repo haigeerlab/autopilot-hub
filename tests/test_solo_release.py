@@ -2,14 +2,25 @@
 import contextlib
 import io
 import json
+import os
+import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 from orchestrator import cli
-from pipeline.solo import RELOAD_NOTICE, SoloReleaseError, load_steps, normalize_version, run_solo
+from pipeline.solo import (
+    RELOAD_NOTICE,
+    SoloReleaseError,
+    _default_push_tag,
+    _default_runner,
+    load_steps,
+    normalize_version,
+    run_solo,
+)
 
 
 INTERFACE_YAML = """schema: 1
@@ -201,6 +212,43 @@ class SoloReleaseTest(unittest.TestCase):
             self.assertEqual(payload["mode"], "dry-run")
             self.assertEqual(payload["tag"], "v1.2.3")
             self.assertRegex(payload["target"], r"^[0-9a-f]{40}$")
+
+    def test_default_push_tag_handles_missing_origin_bare_remote_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = make_repo(tmp_path / "work")
+            self.assertEqual(_default_push_tag(root, "v1.0.0"), (True, "no-origin-skipped"))
+
+            bare = tmp_path / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "-C", str(root), "remote", "add", "origin", str(bare)], check=True)
+            subprocess.run(["git", "-C", str(root), "tag", "-a", "v1.0.0", "-m", "v1.0.0"], check=True)
+            self.assertEqual(_default_push_tag(root, "v1.0.0"), (True, "tag-pushed"))
+
+            pushed = subprocess.check_output(
+                ["git", "-C", str(bare), "tag", "-l", "v1.0.0"], text=True
+            ).strip()
+            self.assertEqual(pushed, "v1.0.0")
+
+            subprocess.run(["git", "-C", str(root), "remote", "set-url", "origin", str(tmp_path / "missing.git")], check=True)
+            ok, detail = _default_push_tag(root, "v1.0.0")
+            self.assertFalse(ok)
+            self.assertTrue(detail)
+
+    def test_default_runner_restores_default_sighup_for_child(self):
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            previous = signal.getsignal(signal.SIGHUP)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            try:
+                cmd = f'{sys.executable} -c "import signal; print(signal.getsignal(signal.SIGHUP) == signal.SIG_DFL)"'
+                proc = _default_runner(cmd, root, dict(os.environ))
+            finally:
+                signal.signal(signal.SIGHUP, previous)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "True")
 
 
 if __name__ == "__main__":
