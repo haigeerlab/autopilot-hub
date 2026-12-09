@@ -584,7 +584,11 @@ def g2(root):
         text = _read(root, rel)
         if text is None:
             return _finding("规范G2", "unknown", rel + " 缺失或读不了（缺文件由规范G1报告）")
-        matches = re.findall(r"<!-- shared:begin -->(.*?)<!-- shared:end -->", text, re.DOTALL)
+        masked = re.sub(r"`[^`\n]*`", lambda m: " " * len(m.group(0)), text)
+        matches = [
+            text[m.start(1):m.end(1)]
+            for m in re.finditer(r"<!-- shared:begin -->(.*?)<!-- shared:end -->", masked, re.DOTALL)
+        ]
         if not matches:
             problems.append(rel + " 没有完整共享段标记")
         else:

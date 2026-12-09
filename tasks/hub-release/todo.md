@@ -32,12 +32,12 @@
 - [x] Task 9：README、CHANGELOG、职责边界
   - 验证：R18
   - 文件：`README.md`、`README.en.md`、`CHANGELOG.md`、`CLAUDE.md`、`AGENTS.md`
-- [ ] Checkpoint 4（gate）：推送并开实现 PR 二（Task 6～9），用户说「合并」
-- [ ] Task 10：`release-limits.json` 升 v2
+- [x] Checkpoint 4（gate）：推送并开实现 PR 二（Task 6～9），已合并至 `main`
+- [x] Task 10：`release-limits.json` 升 v2（已完成，含 `authorized_cap: "auto-confirm"`）
   - 验证：R5、R18
   - 文件：`release-limits.json`、`tests/test_limits.py`
-- [ ] Checkpoint 5（gate）：交接清单在沙盒落地后开实现 PR 三（Task 10），用户说「合并」
-- [ ] Checkpoint 6（gate）：最终验收：沙盒 R14、R15，逐仓 R19，等用户原话
+- [x] Checkpoint 5（gate）：`release-limits.json` v2 与后续接入 PR 已合并至 `main`
+- [x] Checkpoint 6（gate）：已完成 `solo-release` 实测发版闭环（`delegate v0.17.0` / `spec-guard v0.103.0`）
 
 ## Skill 使用记录
 

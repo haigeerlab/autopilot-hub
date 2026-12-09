@@ -1,9 +1,9 @@
-> **已退役（切片 7，2026-11-22 起）**：读取接入结论、算信任上限的部分已删除，准入改报“能否自动合并”，见 [slice-7.md](slice-7.md)。以下为历史记录，不再改动。
+> **已退役（切片 7，2026-11-22 起）**：读取接入结论、算信任上限的部分已删除，准入改报“能否自动合并”，见 [slice-7.md](../../spec/slice-7.md)。以下为历史记录，不再改动。
 
 # Spec：切片 1，准入脚本读取接入结论（只报告）
 
 > 2026-11-19。用户原话：「批准最小切片」（针对 autopr-design 的建议："以 agent-relay 为试点，准入脚本只做一件事：读取接入结论，把信任上限设为 L2，用只报告模式运行，不拦截、不合并；顺带建好中心仓库，并确定 agent 身份"）。
-> 上游：[README.md](README.md)（设计 r4/r5，整体未批准）；repo-readiness 的 Spec `haigeerlab/repo-readiness` 仓库的 `docs/spec/SPEC.md`（用户 11-19 已批准），重点是 §3.3 接入结论、§6 防火墙、§11 接口清单。
+> 上游：[README.md](../../../README.md)（设计 r4/r5，整体未批准）；repo-readiness 的 Spec `haigeerlab/repo-readiness` 仓库的 `docs/spec/SPEC.md`（用户 11-19 已批准），重点是 §3.3 接入结论、§6 防火墙、§11 接口清单。
 > 本切片**不依赖**设计稿整体获批，也不受需求拷问后续结论的影响：改名、AI 介入等级等都不改变这里的行为。
 
 ## 1. 目标
@@ -53,7 +53,7 @@
 
 ## 6. 安全
 
-- 触发用 `pull_request`，**不用 `pull_request_target`**。本切片只需要读 base 分支上的文件和 API，不需要更高权限，正好避开 Scorecard 的 Dangerous-Workflow 高危模式（[standard-references.md](standard-references.md) 第 4 节第 7 条）。
+- 触发用 `pull_request`，**不用 `pull_request_target`**。本切片只需要读 base 分支上的文件和 API，不需要更高权限，正好避开 Scorecard 的 Dangerous-Workflow 高危模式（`standard-references.md` 第 4 节第 7 条）。
 - 不 checkout、不执行 PR 分支上的任何代码。
 - 权限只开 `contents: read`、`checks: write`、`pull-requests: write`、`issues: write`。（实现时修订：标签不存在时要先创建，这需要 `issues: write`。）
 - 所有 action 按 40 位 SHA 固定，不用 `@v7` 这类标签。

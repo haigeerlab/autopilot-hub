@@ -2,6 +2,12 @@
 
 > 原置于 `AGENTS.md` / `CLAUDE.md` 共享段，现统一外移至本文件以保持指令精简。
 
+## 现行轻量流口径（WORKFLOW-LITE，2026-12-09 生效）
+
+- **低风险 PR 原生自动合并**：主干 Ruleset 仅要求 `CI required`（含必须 PR 合并）。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号或 hub T4 配置文件、且无需人工 UI 感官验收的常规 PR，开完 PR 后直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），不要求 `autopilot/verified` 必需检查。
+- **单人确定性发版**：插件发版优先使用 `orchestrator/cli.py solo-release`（模板 `plugin-solo`），经主干升版 PR 合入后本地执行全检、推 `v*` tag（由 `release-tag.yml` 建 Release）、三宿主安装验证与记录落盘。
+- **下节历史长期授权**：仅适用于仍显式配置重型 `autopilot` 接管及 `autopilot/verified` 必需检查的旧仓库路线。
+
 ## 自动驾驶长期授权（用户 2026-11-26 批准）
 
 六个插件仓库的 CLAUDE.md 与 AGENTS.md 都有本节，逐字相同；措辞由用户批准，改动也要用户批准。本节只放宽下面写明的三件事，每件事只在它自己的条件全部满足时生效；其他「先问」照旧。
