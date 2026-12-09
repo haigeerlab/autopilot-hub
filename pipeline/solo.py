@@ -1,0 +1,188 @@
+"""Deterministic single-user one-shot release runner (`solo-release`)."""
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from checkup import yamlsub
+
+VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)$")
+CORE_ENTRIES = ("release_prepare", "release_publish", "install_local", "verify_install", "release_record")
+RELOAD_NOTICE = (
+    "请按需重启/重载桌面宿主以生效：ChatGPT/Codex（⌘Q 重开）、"
+    "Claude Code（/reload-plugins）、Antigravity（AGY 重开会话）"
+)
+
+
+class SoloReleaseError(ValueError):
+    """Raised when solo-release inputs or repository interface entries are invalid."""
+
+
+def normalize_version(version):
+    """Validate semantic version `X.Y.Z` (with optional `v` prefix) and return `(clean, tag)`."""
+    if not isinstance(version, str):
+        raise SoloReleaseError("版本号必须为字符串")
+    match = VERSION_RE.fullmatch(version.strip())
+    if not match:
+        raise SoloReleaseError(f"版本号格式不合法（期望 X.Y.Z 或 vX.Y.Z）：{version!r}")
+    clean = match.group(1)
+    return clean, f"v{clean}"
+
+
+def load_steps(repo_dir, *, skip_check=False):
+    """Load required release step commands from `.github/autopr/interface.yml`."""
+    iface_path = Path(repo_dir) / ".github" / "autopr" / "interface.yml"
+    if not iface_path.is_file():
+        raise SoloReleaseError(f"缺少发版契约文件：{iface_path}")
+    try:
+        config = yamlsub.load(str(iface_path))
+    except (OSError, ValueError) as error:
+        raise SoloReleaseError(f"无法解析 {iface_path}：{error}") from error
+    entries = config.get("entries") if isinstance(config, dict) else None
+    if not isinstance(entries, dict):
+        raise SoloReleaseError("interface.yml 缺少 entries 段")
+    names = CORE_ENTRIES if skip_check else ("check",) + CORE_ENTRIES
+    steps, missing = [], []
+    for name in names:
+        item = entries.get(name)
+        cmd = item.get("run") if isinstance(item, dict) else None
+        if not isinstance(cmd, str) or not cmd.strip():
+            missing.append(name)
+        else:
+            steps.append({"id": name, "command": cmd.strip()})
+    if missing:
+        raise SoloReleaseError("interface.yml 缺少必需入口：" + "、".join(missing))
+    return steps
+
+
+def _default_runner(cmd, cwd, env):
+    return subprocess.run(
+        ["/bin/sh", "-c", cmd],
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _default_wait_release(root, tag, timeout_sec):
+    """Poll `gh release view <tag>` when origin is configured; skip cleanly if no origin remote."""
+    origin = subprocess.run(
+        ["git", "-C", str(root), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    if origin.returncode != 0 or not origin.stdout.strip():
+        return True, "no-origin-skipped"
+    deadline = time.monotonic() + max(0, timeout_sec)
+    while True:
+        view = subprocess.run(
+            ["gh", "release", "view", tag],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+        if view.returncode == 0:
+            return True, "release-visible"
+        if time.monotonic() >= deadline:
+            return False, (view.stderr or view.stdout or f"等待 {tag} Release 超时").strip()
+        time.sleep(min(5.0, max(0.2, deadline - time.monotonic())))
+
+
+def _default_notifier(title, message):
+    if sys.platform != "darwin":
+        return
+    try:
+        escaped_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+        escaped_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{escaped_msg}" with title "{escaped_title}"'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def run_solo(
+    repo_dir,
+    version,
+    *,
+    execute=False,
+    skip_check=False,
+    wait_release_sec=600,
+    runner=None,
+    wait_release=None,
+    notifier=None,
+):
+    """Preview (`execute=False`) or execute the deterministic single-user release chain."""
+    root = Path(repo_dir).resolve()
+    if not root.is_dir():
+        raise SoloReleaseError(f"仓库目录不存在：{root}")
+    clean, tag = normalize_version(version)
+    steps = load_steps(root, skip_check=skip_check)
+    if not execute:
+        return {
+            "ok": True,
+            "mode": "dry-run",
+            "version": clean,
+            "tag": tag,
+            "repo_dir": str(root),
+            "steps": steps,
+            "notice": RELOAD_NOTICE,
+        }
+
+    run_fn = runner or _default_runner
+    wait_fn = wait_release or _default_wait_release
+    notify_fn = notifier or _default_notifier
+    env = dict(os.environ, AUTOPILOT_RELEASE_VERSION=clean)
+    completed = []
+
+    for step in steps:
+        proc = run_fn(step["command"], root, env)
+        if proc.returncode != 0:
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            return {
+                "ok": False,
+                "mode": "execute",
+                "version": clean,
+                "tag": tag,
+                "repo_dir": str(root),
+                "completed_steps": completed,
+                "failed_step": step["id"],
+                "returncode": proc.returncode,
+                "detail": detail[:400],
+            }
+        completed.append(step["id"])
+        if step["id"] == "release_publish" and wait_release_sec > 0:
+            ready, wait_detail = wait_fn(root, tag, wait_release_sec)
+            if not ready:
+                return {
+                    "ok": False,
+                    "mode": "execute",
+                    "version": clean,
+                    "tag": tag,
+                    "repo_dir": str(root),
+                    "completed_steps": completed,
+                    "failed_step": "wait_release",
+                    "returncode": 1,
+                    "detail": str(wait_detail)[:400],
+                }
+
+    notify_fn(f"发版 {tag} 完成", RELOAD_NOTICE)
+    return {
+        "ok": True,
+        "mode": "execute",
+        "version": clean,
+        "tag": tag,
+        "repo_dir": str(root),
+        "completed_steps": completed,
+        "notice": RELOAD_NOTICE,
+    }

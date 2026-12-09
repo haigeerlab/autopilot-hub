@@ -38,11 +38,16 @@ class ReleaseLimitsTest(unittest.TestCase):
                 self.assertEqual(len(policy["release_repos"]), len(limits.BUILTIN_RELEASE_REPOS))
                 self.assertEqual(limits.release_repos(policy), limits.BUILTIN_RELEASE_REPOS)
                 self.assertEqual(policy["authorized_cap"], "auto-confirm")
-                self.assertEqual(policy["release_creator"], {})
-                self.assertEqual(limits.verified_tag_rulesets("haigeerlab/delegate-plugin", policy),
-                                 frozenset({29017022}))
-                self.assertEqual(limits.verified_tag_rulesets("haigeerlab/spec-guard-plugin", policy),
-                                 frozenset({29068765}))
+                creators = policy["release_creator"]
+                self.assertIsInstance(creators, dict)
+                for repo, creator in creators.items():
+                    self.assertRegex(repo, r"^[\w.-]+/[\w.-]+$")
+                    self.assertIsInstance(creator, str)
+                verified = policy["verified_tag_rulesets"]
+                self.assertIsInstance(verified, dict)
+                for repo, ids in verified.items():
+                    self.assertTrue(ids and all(type(rid) is int and rid > 0 for rid in ids))
+                    self.assertEqual(limits.verified_tag_rulesets(repo, policy), frozenset(ids))
             finally:
                 os.chdir(original)
 

@@ -42,7 +42,7 @@ from checkup import yamlsub
 from degrade.run import ApiError, NotFound, parse_pages
 from orchestrator import batch, flow, report, token as tokens, watch
 from orchestrator.state import StateCorruptError, StateLockedError, WatchState
-from pipeline import engine, model as pipeline_model, release_gate
+from pipeline import engine, model as pipeline_model, release_gate, solo
 from risk import tiers as risk_tiers
 from risk.tiers import REPO_CONFIGS
 
@@ -2014,6 +2014,39 @@ def clear_direct_merge_pause(state, repo, number):
         print(f"autopilot: PR 已合并，更新本机暂停记录失败：{error}", file=sys.stderr)
 
 
+def solo_release_command(args):
+    checkout = args.checkout or LocalIO.checkout_of(args.repo)
+    if not checkout:
+        print(f"autopilot: 找不到 {args.repo} 的本地检出（请传 --checkout 或写入 ~/.autopilot/config.json checkouts）",
+              file=sys.stderr)
+        return 2
+    try:
+        result = solo.run_solo(
+            checkout,
+            args.version,
+            execute=args.execute,
+            skip_check=args.skip_check,
+            wait_release_sec=args.wait_sec,
+        )
+    except solo.SoloReleaseError as error:
+        print(f"autopilot: solo-release 参数或契约无效：{error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result["mode"] == "dry-run":
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) dry-run：")
+        for step in result["steps"]:
+            print(f"  会执行 {step['id']}: {step['command']}")
+        print(f"  完成后提醒：{result['notice']}")
+    elif result["ok"]:
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) 完成：{', '.join(result['completed_steps'])}")
+        print(f"  {result['notice']}")
+    else:
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) 在 {result['failed_step']} 失败"
+              f"（退出码 {result['returncode']}）：{result['detail']}", file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
 def report_command(args):
     try:
         slug = report.safe_slug(args.name)
@@ -2155,6 +2188,14 @@ def main(argv=None):
     rep.add_argument("--checkout", help="本地仓库检出路径（默认读取 config.json checkouts）")
     rep.add_argument("--out", help="自定义输出 Markdown 路径")
     rep.add_argument("--json", action="store_true", help="标准输出打印 JSON 摘要")
+    solo_p = sub.add_parser("solo-release", help="单人一键确定性发版（跳过追踪 issue 与轮询）")
+    solo_p.add_argument("--repo", required=True, help="owner/name")
+    solo_p.add_argument("--version", required=True, help="语义版本号 X.Y.Z 或 vX.Y.Z")
+    solo_p.add_argument("--checkout", help="本地仓库检出路径（默认读取 config.json checkouts）")
+    solo_p.add_argument("--execute", action="store_true", help="实际执行发版链（默认只做 dry-run 预演）")
+    solo_p.add_argument("--skip-check", action="store_true", help="跳过 interface.yml 的 check 阶段（仅当主干已校验）")
+    solo_p.add_argument("--wait-sec", type=int, default=600, help="发布 tag 后等待 GitHub Release 的最长秒数")
+    solo_p.add_argument("--json", action="store_true", help="标准输出打印 JSON 结果")
     a = p.parse_args(argv)
     if a.cmd == "watch":
         if a.resume is not None:
@@ -2172,6 +2213,8 @@ def main(argv=None):
         return authorize_command(a)
     if a.cmd == "release":
         return release(a)
+    if a.cmd == "solo-release":
+        return solo_release_command(a)
     if a.cmd == "report":
         return report_command(a)
     if a.cmd == "report-failure":
