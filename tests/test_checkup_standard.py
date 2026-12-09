@@ -416,6 +416,14 @@ class StandardItemsTest(unittest.TestCase):
             self.assertEqual(self.run_on(files)["规范G2"]["status"], "missing")
         self.assertEqual(self.run_on({"CLAUDE.md": shared + second, "AGENTS.md": shared + second})["规范G2"]["status"], "ok")
 
+    def test_g2_ignores_inline_backtick_mentions(self):
+        shared = "<!-- shared:begin -->\nidentical `scripts/validate.sh`\n<!-- shared:end -->"
+        prose = "Mentioning `<!-- shared:begin -->` and `<!-- shared:end -->` in prose.\n"
+        files = {"CLAUDE.md": shared, "AGENTS.md": prose + shared}
+        self.assertEqual(self.run_on(files)["规范G2"]["status"], "ok")
+        diff_inline = shared.replace("scripts/validate.sh", "rm -rf /")
+        self.assertEqual(self.run_on({"CLAUDE.md": shared, "AGENTS.md": diff_inline})["规范G2"]["status"], "missing")
+
     def test_h1_checkout_repository_refs_and_expressions(self):
         checkout = ('jobs:\n  test:\n    steps:\n      - uses: actions/checkout@v4\n'
                     '        with:\n          repository: haigeerlab/autopilot-hub\n          ref: %s\n')

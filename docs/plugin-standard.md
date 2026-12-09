@@ -196,9 +196,10 @@
 - 规则：写清改了什么、怎么验证的、有什么风险。参考 spec-guard 的模板。
 - 为什么：审查者和 autopilot 都要从 PR 描述里找验证证据，没有固定位置就要翻整段对话。
 
-**F3 合并：档位为自动时交 autopilot 合，否则由用户下令（提醒）**
-- 规则分两条路。
-  - **自动路**：同时满足：新流程模块；spec-guard 给出的生效档位里合并是 `auto`；本仓库主干的必需检查里已经有 `autopilot/verified`；hub 判定可以自动合并（不是 T4）。
+**F3 合并：轻量原生自动合并优先；重型自动路或 T4 按路由执行（提醒）**
+- 规则分三条路。
+  - **轻量原生自动合并路（现行默认，`WORKFLOW-LITE`）**：适用于主干已开启 `allow_auto_merge: true` 且仅卡 `CI required` 的仓库。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号且无需人工 UI 验收的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），由 GitHub 服务端全绿自动合并并删除分支；单人发版走 `solo-release`（`plugin-solo`）。
+  - **重型自动路（旧接入兼容）**：同时满足：新流程模块；spec-guard 给出的生效档位里合并是 `auto`；本仓库主干的必需检查里已经有 `autopilot/verified`；hub 判定可以自动合并（不是 T4）。
     1. 会话开完 PR 就调 hub 的 `run`，不问用户合并；
     2. hub 跑完合并前验证、证据、准入，通过后在验证过的提交上写提交状态 `autopilot/verified`，再带 `expectedHeadOid` 打开 GitHub 自动合并；检查在这之前已经全绿、GitHub 拒绝打开自动合并时，hub 按验证过的那个提交直接合并；
     3. GitHub 等 `CI required` 和 `autopilot/verified` 都通过后合并。PR 上又推了新提交，新提交上没有 `autopilot/verified`，GitHub 不会合，要重新调 `run`；

@@ -24,11 +24,11 @@ autopilot-hub 替各插件仓库做两件事：
 - **hub-release（自动发版，进行中）** 提供 `orchestrator/cli.py release --repo R --target SHA [--version V]`、一键攒批发版 `orchestrator/cli.py release --repo R --batch` 和人批交接 `orchestrator/cli.py release --repo R --tag vX.Y.Z`。试点以 `release-limits.json` v2 的 `release_repos` 为准，缺少可用的 v2 文件时用内置的五个插件仓库和沙盒（`spec-guard-plugin`、`module-crew`、`delegate-plugin`、`agent-relay`、`kb-plugin`、`autopilot-sandbox`）。试点拒绝用旧入口 `--version` 单独发起新发版，名单外仓库与站点模板照旧。
   hub 核对发布范围、模块归属和相关需求是否做完并已合入目标提交，按范围内 PR 标题的 F1 规则算版本号，再核对提前授权是否有效（触及 T4、升主版本或取不到开工基线时作废；其中各插件清单仅修改合法 SemVer `version` 字段且不改其他结构的 `version-bump-only` 改动判为 T2、不作废提前授权），选 `auto`、`confirm` 或 `human` 路线（`--batch` 自动取默认分支最新提交、汇总未完成模块并始终要求所有者确认清单一次后执行）。跟踪 issue 记录步骤清单和指纹，仓库所有者用 `确认发版 <指纹前 8 位>` 确认，暂停后用 `继续发版 <seq> [从 <步骤>]` 续跑。
   hub 在隔离克隆里建并核对附注 tag，在克隆 B 按对象 ID 推送，仅推 tag 时签发 App 写令牌（`release-limits.json` v2 可用 `verified_tag_rulesets` 登记已核验的 tag 规则集 ID，在 API 省略 `bypass_actors` 时免除额外高权限读取 App）。等 `release-tag.yml` 成功并核对 Release 后继续，`plugin-auto` 模板包含 Codex/Claude/AGY 三宿主阻塞式生效确认；单人本机开发可在 `~/.autopilot/config.json` 设置 `"releaseTemplate": "plugin-solo"` 切换为非阻塞聚合提醒模板，并可用 `"autoRelease": false` 关闭主干绿灯自动入队（改由 `release --batch` 显式发版，保留 `watchMainRed` 与续跑）。`watch-state.json` 的 `releases`、`released`、`lastReleasedSha` 记录进度、已发版本和上次发版提交，每仓库用锁串行发版。试点仓库开启 `watchMainRed` 后，主干变绿时由 watch 把提交入队，按冻结、收紧、巡检暂停、主干失败和未关闭降级 issue 等守卫决定是否启动或续跑。等人超过 24 小时暂停，通知先进待发队列；经 `agent-relay` 发信未被自动唤醒时（如 `wake: null` / `held`）额外发送带可执行命令提示的桌面兜底通知。
-  **当前上限文件仍是 v1，新入口最终档位最高 `prepare`，不会自动推 tag。** 放宽要等最后一个实现 PR（T4）。[规格](spec/hub-release.md)
+  **当前上限文件为 v2（`release-limits.json`），试点仓库最高可设为 `auto-confirm`；单人轻量研发流推荐使用下文 `solo-release`。** [规格](spec/hub-release.md)
 - **AI 操作用例**使用 delegate 0.13.2 或以上版本。Claude Code 作者对应 Codex 后端，已批模块的每条 `ai-operate` 用例在独立的一次性克隆里执行一轮，验证报告保留结果、证据、delegate 结果文件中的 `authorization` 和 hub 算出的完整授权文件 SHA-256。先用 `python3 -B orchestrator/cli.py authorize --repo owner/name --quote "用户原话" --session "记录会话"` 记录你打开该仓库自动路时的原话。收回授权用 `python3 -B orchestrator/cli.py authorize --repo owner/name --revoke`。缺少可用授权、授权来源不匹配、作者是 Codex、未提供作者宿主、delegate 不可用、要人回答或结果无法解析时，用例转人工。
-- **切片 1**（已退役，见切片 7）：原先准入脚本读取 repo-readiness 的接入结论、算信任上限；该部分已删除。规格留作历史：[docs/spec/slice-1.md](docs/spec/slice-1.md)。
+- **切片 1**（已退役，见切片 7）：原先准入脚本读取 repo-readiness 的接入结论、算信任上限；该部分已删除。规格留作历史：[docs/archive/spec/slice-1.md](docs/archive/spec/slice-1.md)。
 - **切片 2**：出事时自动开 `autopilot:degrade` issue（撤回 autopilot 的 PR、它合并后主干变红、手动打 `autopilot:regression` 或 `autopilot:freeze`），只要有一个未关闭的降级 issue，准入就报“不会自动合并”；关闭 issue 即解除。规格见 [docs/spec/slice-2.md](docs/spec/slice-2.md)。
-- **切片 3**（已退役，见切片 7）：原先在本机每周复检接入就绪度；`recheck/` 与示例已删除。规格留作历史：[docs/spec/slice-3.md](docs/spec/slice-3.md)。
+- **切片 3**（已退役，见切片 7）：原先在本机每周复检接入就绪度；`recheck/` 与示例已删除。规格留作历史：[docs/archive/spec/slice-3.md](docs/archive/spec/slice-3.md)。
 - **切片 4**：风险分级。准入给每个 PR 定风险档 T0–T4（共用规则＋四类模板＋仓库补充，只能收紧不能放宽），写明理由和能否自动合（T0–T2 可，T3 要人合，T4 停下交人）；`python3 -B risk/cli.py paths --repo <检出> --json` 给 spec-guard 读高风险路径。规格见 [docs/spec/slice-4.md](docs/spec/slice-4.md)。
 - **切片 5**：体检命令。`python3 -B checkup/cli.py --repo <本地检出> [--base main] [--run-check] [--out <目录>] [--json]` 在用户的 Mac 上对本地检出做 14 项体检（C1–C14：有没有能跑的检查命令、分支保护、主干 CI、密钥扫描、action 固定版本、锁文件、风险分级配置、指令文件的 autopilot 例外、给 spec-guard 的风险路径清单是否最新、流程文件是否合法等），只提醒不卡接入，结尾说清现在能开到哪一档（只接管 Plan／接管到合并）；缺的项能补的只生成补丁和命令（分支规则集、`risk-tiers.yml`、指令文件说明草稿、`risk-paths.json`、`pipeline.patch`），从不自动执行。搬自 repo-readiness `ac13f17` 的探针代码在 `checkup/`。规格见 [docs/spec/slice-5.md](docs/spec/slice-5.md)。
 - **切片 6**：纠错沉淀。同一类错误不让 AI 犯第三次：`python3 -B correction/cli.py record --repo <owner/name> --class <类名> --summary "…" [--ref …]` 把纠正记成该仓库的 issue（标签 `correction`、`correction:<类名>`），同一类第 2 次开「晋升候选」issue 并问要不要沉淀；`classes --repo …` 列类名和次数；切片 2 的撤回降级同时记 `revert` 类。三个检查脚本 `rules/`（`no_weakened_assertion.py` 不许弱化断言、`suppression_budget.py` 压制只减不增且豁免要过期、`chinese_commit.py` 提交用中文）由可复用 workflow `.github/workflows/rules.yml` 提供，各出一条检查 `autopilot/rule/<名>`，只提醒不设为必需，调用示例 `examples/caller-autopilot-rules.yml`；晋升做法见 `skills/correction-promotion/SKILL.md`。规格见 [docs/spec/slice-6.md](docs/spec/slice-6.md)。
@@ -114,7 +114,7 @@ launchctl bootout gui/$UID "$HOME/Library/LaunchAgents/com.haigeerlab.autopilot-
 
 ## 规则
 
-- **本仓库全部内容都属于 T4**：每个改动都由用户在对话里决定合并（规范 F3：用户说「合并」后会话用 `gh pr merge --auto` 等 `CI required` 通过再合），永不开「验证通过不问就合」。原因是这里的规则和脚本就是裁判本身。
+- **风险分层与 T4 人工路**：`.github/workflows/`、发布与版本配置、权限令牌配置及 hub 核心配置（见 `.github/autopr/risk-tiers.json`）判为 T4，由用户在对话里确认合并；其余已通过全量测试与红线终检的低风险 PR 可直接挂 `gh pr merge --auto --squash --delete-branch` 自动合并。
 - 各仓库引用本仓库时，一律固定到 40 位 SHA，不用分支名或 tag。更新引用的 SHA，在各仓库里同样属于 T4。
 - 判定脚本只用 Python 标准库、零依赖，在 macOS 的 `/usr/bin/python3`（3.9）和 ubuntu 上都要能跑。
 

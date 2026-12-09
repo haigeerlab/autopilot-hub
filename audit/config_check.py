@@ -13,7 +13,9 @@ from checkup import yamlsub
 ORDER = {"design": ("human", "reviewer"), "merge": ("human", "auto"),
          "release": ("human", "prepare", "auto-confirm", "auto")}
 PRESETS = {"none": {}, "design": {"design": "reviewer"}, "merge": {"design": "reviewer", "merge": "auto"},
+           "autopilot": {"design": "reviewer", "merge": "auto", "release": "auto-confirm"},
            "plan": {}}
+PRESET_KEY = "preset"
 CALLERS = (".github/workflows/autopilot-admission.yml", ".github/workflows/autopilot-degrade.yml")
 USES = re.compile(r"uses:\s*haigeerlab/autopilot-hub/\S+@([0-9a-f]{40})")
 HUB_REF = re.compile(r"hub_ref:\s*([0-9a-f]{40})")
@@ -32,10 +34,20 @@ def items_of(value):
     """
     if isinstance(value, str):
         chosen = PRESETS.get(value)
-    elif isinstance(value, dict) and all(
-            (k in ORDER and v in ORDER[k]) or (k in ("spec", "plan") and v in ("human", "codex"))
-            for k, v in value.items()):
-        chosen = value
+    elif isinstance(value, dict):
+        chosen = {}
+        if PRESET_KEY in value:
+            preset = value[PRESET_KEY]
+            if not isinstance(preset, str) or preset not in PRESETS:
+                return None
+            chosen.update(PRESETS[preset])
+        for k, v in value.items():
+            if k == PRESET_KEY:
+                continue
+            if (k in ORDER and v in ORDER[k]) or (k in ("spec", "plan") and v in ("human", "codex")):
+                chosen[k] = v
+            else:
+                return None
     else:
         chosen = None
     if chosen is None:

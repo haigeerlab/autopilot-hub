@@ -77,6 +77,9 @@ class TakeoverItemsTest(unittest.TestCase):
         self.assertEqual(c.items_of("none"), human)
         self.assertEqual(c.items_of("design"), dict(human, design="reviewer"))
         self.assertEqual(c.items_of("merge"), dict(human, design="reviewer", merge="auto"))
+        self.assertEqual(c.items_of("autopilot"), dict(human, design="reviewer", merge="auto", release="auto-confirm"))
+        self.assertEqual(c.items_of({"preset": "autopilot", "release": "prepare"}),
+                         dict(human, design="reviewer", merge="auto", release="prepare"))
         self.assertEqual(c.items_of("plan"), human)
         self.assertEqual(c.items_of({"design": "reviewer", "merge": "auto"}), c.items_of("merge"))
         self.assertEqual(c.items_of({"spec": "codex", "plan": "codex", "merge": "auto"}), dict(human, merge="auto"))
@@ -84,9 +87,24 @@ class TakeoverItemsTest(unittest.TestCase):
         for release in ("human", "prepare", "auto-confirm", "auto"):
             self.assertEqual(c.items_of({"release": release}), dict(human, release=release))
         for value in ("bogus", {"merge": "yes"}, {"plan": "yes"}, {"spec": "yes"},
-                      {"design": "codex"}, {"requirement": "auto"}):
+                      {"design": "codex"}, {"requirement": "auto"}, {"preset": "unknown"}):
             with self.subTest(value=value):
                 self.assertIsNone(c.items_of(value))
+
+    def test_load_real_repo_baselines(self):
+        loaded = b.load(os.path.join(ROOT, "audit", "baselines.json"))
+        self.assertEqual(
+            set(loaded),
+            {
+                "haigeerlab/agent-relay",
+                "haigeerlab/autopilot-sandbox",
+                "haigeerlab/delegate-plugin",
+                "haigeerlab/kb-plugin",
+                "haigeerlab/spec-guard-plugin",
+            },
+        )
+        for repo, entry in loaded.items():
+            self.assertIsNotNone(c.items_of(entry["takeover"]["project"]), repo)
 
     def test_wider_lists_each_item(self):
         self.assertEqual(c.wider(c.items_of("plan"), c.items_of("plan")), [])
