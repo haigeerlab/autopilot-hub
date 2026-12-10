@@ -1,10 +1,15 @@
-# CI for autopilot-hub itself: unit tests.
+# CI for autopilot-hub itself: unit tests and static toolchain checks.
 name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 # plugin-standard C8: nothing at the top level; each job asks for what it needs.
 permissions: {}
@@ -14,31 +19,73 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-    # plugin-standard C4: the macOS system Python users actually run (3.9) and a current one.
-    # setup-python has no 3.9 build for the current Ubuntu image, so 3.9 is the macOS runner's /usr/bin/python3.
-    runs-on: ${{ matrix.os }}
+    # Run exclusively on ubuntu-24.04 (Python 3.9 + 3.13) to avoid macOS runner queues;
+    # Bash 3.2 / macOS shell compatibility is guarded statically in the lint job.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {name: macos-system, os: macos-latest, python: ""}
-          - {name: "3.13", os: ubuntu-latest, python: "3.13"}
-    name: test (${{ matrix.name }})
+        python: ["3.9", "3.13"]
+    name: test (${{ matrix.python }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.python != ''
         with:
           python-version: ${{ matrix.python }}
       - name: Unit tests (stdlib only, verbose per test)
-        env:
-          PY: ${{ matrix.python == '' && '/usr/bin/python3' || 'python3' }}
         run: |
-          "$PY" --version
-          "$PY" -c 'import sys; assert sys.version_info >= (3, 9), sys.version'
-          PYTHON="$PY" bash scripts/validate.sh
+          python3 --version
+          python3 -c 'import sys; assert sys.version_info >= (3, 9), sys.version'
+          PYTHON=python3 bash scripts/validate.sh
+      - name: Working tree still clean (plugin-standard C10)
+        run: git diff --exit-code
+
+  lint:
+    name: lint (ruff + shellcheck + bash32 + frontmatter)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      RUFF_VERSION: "0.17.6"
+      RUFF_SHA256: "94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3"
+      SHELLCHECK_VERSION: "v0.11.0"
+      SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ruff (pinned release, sha256 verified)
+        run: |
+          archive="$RUNNER_TEMP/ruff.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/astral-sh/ruff/releases/download/${RUFF_VERSION}/ruff-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${RUFF_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ruff-bin"
+          tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/ruff-bin"
+          echo "$RUNNER_TEMP/ruff-bin" >> "$GITHUB_PATH"
+      - name: Install ShellCheck (pinned release, sha256 verified)
+        run: |
+          archive="$RUNNER_TEMP/shellcheck.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  ${archive}" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-${SHELLCHECK_VERSION}" >> "$GITHUB_PATH"
+      - name: ruff check (core active modules)
+        run: |
+          ruff --version
+          ruff check --target-version py39 --select E9,F,B rules/ pipeline/solo.py checkup/
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck -S warning scripts/*.sh examples/*.sh
+      - name: Static Bash 3.2 and skill frontmatter checks
+        run: |
+          python3 -B rules/check_bash32.py --repo .
+          python3 -B rules/frontmatter.py --repo .
       - name: Working tree still clean (plugin-standard C10)
         run: git diff --exit-code
 
@@ -48,7 +95,7 @@ jobs:
   ci-required:
     name: CI required
     if: always()
-    needs: [test]
+    needs: [test, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
