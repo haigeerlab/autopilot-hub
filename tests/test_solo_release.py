@@ -15,6 +15,7 @@ from orchestrator import cli
 from pipeline.solo import (
     RELOAD_NOTICE,
     SoloReleaseError,
+    _default_notifier,
     _default_push_tag,
     _default_runner,
     load_steps,
@@ -249,6 +250,22 @@ class SoloReleaseTest(unittest.TestCase):
                 signal.signal(signal.SIGHUP, previous)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), "True")
+
+    def test_default_notifier_passes_title_and_message_via_argv(self):
+        from unittest.mock import patch
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return SimpleNamespace(returncode=0)
+
+        with patch("pipeline.solo.sys.platform", "darwin"), patch("pipeline.solo.subprocess.run", side_effect=fake_run):
+            _default_notifier('Title "A"\nB', 'Msg "C"\nD\\E')
+        self.assertEqual(len(calls), 1)
+        argv = calls[0][0]
+        self.assertEqual(argv[0:2], ["osascript", "-e"])
+        self.assertIn("on run argv", argv[2])
+        self.assertEqual(argv[3:], ['Title "A"\nB', 'Msg "C"\nD\\E'])
 
 
 if __name__ == "__main__":

@@ -88,13 +88,35 @@ class AiOperateTest(unittest.TestCase):
                     failCategory=category, baselineCommit=None, evidence=[evidence], executor='delegate:codex', exit=0)])
 
 
-PLUGIN = Path.home()/'.claude/plugins/cache/spec-guard-marketplace/spec-guard/0.96.0'
+def _find_spec_guard_plugin():
+    candidates = []
+    cache_dir = Path.home() / '.claude/plugins/cache/spec-guard-marketplace/spec-guard'
+    try:
+        if cache_dir.is_dir():
+            for entry in cache_dir.iterdir():
+                if entry.is_dir() and (entry / 'hooks/verification.py').is_file():
+                    parts = tuple(int(p) for p in entry.name.lstrip('vV').split('.') if p.isdigit())
+                    candidates.append((parts, entry.name, entry))
+    except OSError:
+        pass
+    if candidates:
+        return max(candidates, key=lambda item: (item[0], item[1]))[2]
+    agy_dir = Path.home() / '.gemini/config/plugins/spec-guard'
+    try:
+        if (agy_dir / 'hooks/verification.py').is_file():
+            return agy_dir
+    except OSError:
+        pass
+    return None
 
 
-@unittest.skipUnless((PLUGIN/'hooks/verification.py').is_file(), '本机没有 spec-guard 0.96.0 插件缓存（CI 不安装插件）')
+PLUGIN = _find_spec_guard_plugin()
+
+
+@unittest.skipUnless(PLUGIN is not None and (PLUGIN/'hooks/verification.py').is_file(), '本机没有可用的 spec-guard 插件缓存（CI 不安装插件）')
 class RealContractTest(unittest.TestCase):
     """Reports built by verify/core.py, with evidence laid out like ~/.autopilot/evidence (outside the project,
-    paths relative to the report), must stand under spec-guard 0.96.0's own `verification.py check`."""
+    paths relative to the report), must stand under installed spec-guard's own `verification.py check`."""
 
     def setUp(self):
         # Reuse the official fixture to match the plugin's complete document grammar.
