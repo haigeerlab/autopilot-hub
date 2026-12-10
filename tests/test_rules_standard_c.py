@@ -36,8 +36,21 @@ class FrontmatterTest(unittest.TestCase):
     def test_good_files_pass(self):
         self.assertEqual(self.run_on({
             "plugins/kb/skills/ask/SKILL.md": SKILL,
+            "plugins/kb/codex-skills/ask/SKILL.md": SKILL,
             "plugins/kb/agents/helper.md": "---\nname: helper\ndescription: >\n  帮手\n---\n",
             "plugins/kb/commands/save.md": "---\ndescription: 保存\nargument-hint: \"[text]\"\n---\n"}), [])
+
+    def test_skill_name_must_match_parent_dir_and_length_limits(self):
+        errors = self.run_on({"plugins/kb/skills/ask/SKILL.md": "---\nname: other\ndescription: 查\n---\n"})
+        self.assertTrue(any("目录名" in e for e in errors), errors)
+        long_name = "a" * 65
+        errors = self.run_on({f"skills/{long_name}/SKILL.md": f"---\nname: {long_name}\ndescription: ok\n---\n"})
+        self.assertTrue(any("64" in e for e in errors), errors)
+        long_desc = "x" * 1025
+        errors = self.run_on({"skills/ask/SKILL.md": f"---\nname: ask\ndescription: {long_desc}\n---\n"})
+        self.assertTrue(any("1024" in e for e in errors), errors)
+        codex_errors = self.run_on({"codex-skills/ask/SKILL.md": "---\nname: wrong\ndescription: x\n---\n"})
+        self.assertTrue(any("目录名" in e for e in codex_errors), codex_errors)
 
     def test_unclosed_flow_is_a_yaml_error(self):
         errors = self.run_on({"plugins/kb/skills/ask/SKILL.md": "---\nname: [ask\ndescription: x\n---\n"})

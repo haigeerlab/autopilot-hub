@@ -20,8 +20,10 @@ from checkup import yamlsub
 
 RULE = "frontmatter"
 SPEC = "docs/plugin-standard.md（C7）"
+SKILL_NAME_MAX = 64
+DESCRIPTION_MAX = 1024
 SKIP_DIRS = {".git", ".claude", ".hub", "node_modules", ".venv", "venv", "__pycache__"}  # .hub: the CI checkout of this repo
-KINDS = (("skill", re.compile(r"(?:^|/)skills/[^/]+/SKILL\.md$"), ("name", "description")),
+KINDS = (("skill", re.compile(r"(?:^|/)(?:codex-)?skills/[^/]+/SKILL\.md$"), ("name", "description")),
          ("agent", re.compile(r"(?:^|/)agents/[^/]+\.md$"), ("name", "description")),
          ("command", re.compile(r"(?:^|/)commands/[^/]+\.md$"), ("description",)))
 FRONT = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
@@ -70,6 +72,17 @@ def check(root):
         missing = [k for k in required if not (isinstance(data.get(k), str) and data[k].strip())]
         if missing:
             errors.append(f"{rel}：{kind} 的元信息缺少或为空：{'、'.join(missing)}")
+            continue
+        if kind == "skill":
+            skill_name = data["name"].strip()
+            parent_dir = os.path.basename(os.path.dirname(rel))
+            if skill_name != parent_dir:
+                errors.append(f"{rel}：skill 的 name（{skill_name!r}）必须与所在目录名（{parent_dir!r}）一致")
+            if len(skill_name) > SKILL_NAME_MAX:
+                errors.append(f"{rel}：skill 的 name 长度 {len(skill_name)} 超过上限 {SKILL_NAME_MAX}")
+            desc = data["description"].strip()
+            if len(desc) > DESCRIPTION_MAX:
+                errors.append(f"{rel}：skill 的 description 长度 {len(desc)} 超过上限 {DESCRIPTION_MAX}")
     return errors
 
 
