@@ -157,10 +157,9 @@ def _default_notifier(title, message):
     if sys.platform != "darwin":
         return
     try:
-        escaped_msg = message.replace("\\", "\\\\").replace('"', '\\"')
-        escaped_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
         subprocess.run(
-            ["osascript", "-e", f'display notification "{escaped_msg}" with title "{escaped_title}"'],
+            ["osascript", "-e", script, str(title), str(message)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,

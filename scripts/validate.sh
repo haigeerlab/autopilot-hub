@@ -9,6 +9,7 @@ PYTHON=${PYTHON:-python3}
 exec "$PYTHON" -B - "$@" <<'PY'
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -161,14 +162,28 @@ failed = False
 timings = []
 test_env = dict(os.environ)
 test_env["PYTHONPATH"] = os.pathsep.join((str(Path("tests").resolve()), os.environ.get("PYTHONPATH", "")))
-for test in selected:
-    print("运行 " + test, flush=True)
+
+
+def run_one(test):
     start = time.monotonic()
     result = subprocess.run(
         [sys.executable, "-B", "-m", "unittest", "-v", test[6:-3].replace("/", ".")],
-        stdin=subprocess.DEVNULL, env=test_env)
-    timings.append((time.monotonic() - start, test))
-    failed = failed or result.returncode != 0
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=test_env)
+    return test, time.monotonic() - start, result.returncode, result.stdout, result.stderr
+
+
+workers = min(4, len(selected) or 1, os.cpu_count() or 2)
+with ThreadPoolExecutor(max_workers=workers) as pool:
+    results = list(pool.map(run_one, selected))
+
+for test, elapsed, rc, out, err in results:
+    print("运行 " + test, flush=True)
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    timings.append((elapsed, test))
+    failed = failed or rc != 0
 if timings:
     print("用时最长的 5 个测试文件：", flush=True)
     for seconds, test in sorted(timings, reverse=True)[:5]:

@@ -46,7 +46,7 @@ autopilot-hub 替各插件仓库做两件事：
 - **module-crew 合并第一段**：`orchestrator/cli.py batch --repo <owner/name> [--dry-run]` 每次推进一个本地合并模块，由 autopilot 推 batch 分支、开 PR、补验收并按现有准入合并；规格见 [docs/spec/module-crew-batch.md](docs/spec/module-crew-batch.md)。
 - **单人一键发版（`solo-release`）**：新增 `python3 -B orchestrator/cli.py solo-release --repo R --version V [--checkout <路径>] [--execute] [--skip-check] [--json]`（实现于 `pipeline/solo.py`），跳过追踪 issue 与轮询，直接按仓内 `.github/autopr/interface.yml` 顺序确定性执行校验、发版准备、发布 tag、等待 Release、本机三宿主安装与验证、落盘并发送重启提醒（默认 `--dry-run` 预演，`tests/test_limits.py` 同步解除具体仓库快照断言）。
 - **Antigravity（AGY）原生插件支持**：规范检查 B1（`rules/version_consistency.py`）在存在 `.antigravity-plugin/plugin.json` 时一并核对版本号一致性；规范体检 D2（`checkup/standard.py`）将 `.antigravity-plugin/plugin.json` 作为适配 AGY 时的可选扩展清单检查并建议用 `agy plugin validate --json` 校验；风险模板（`risk/templates.json`）将 `.antigravity-plugin/**` 与 `**/.antigravity-plugin/**` 列为 T4 路径；本机编排（`orchestrator/cli.py`）在发现本机 `delegate` 与 `spec-guard` 插件时支持从 `~/.gemini/config/plugins/` 回退查找。
-- 其余部分都还在设计阶段，设计稿在 plugin-ecosystem 总账的 `research/2026-11-18-自动PR系统设计/`。
+- 其余部分都还在设计阶段，设计稿在 plugin-ecosystem 总账的 `archive/research/2026-11-18-自动PR系统设计/`。
 
 ## 安装与操作 watch
 

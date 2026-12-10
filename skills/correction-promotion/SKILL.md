@@ -1,6 +1,6 @@
 ---
 name: correction-promotion
-description: 同一类错误在本仓库被纠正两次及以上时，把它晋升为架构约束、类型、检查器或测试，让下一个 agent 写不出这个错，并单独开一个 PR。autopilot 编排会话在 correction:<类名> 计数到 2（出现「晋升候选」issue）时调用；用户说"这个错别再犯了""沉淀一下"时也可以用。
+description: 同一类错误在本仓库被纠正两次及以上时，把它晋升为架构约束、类型、检查器或测试，让下一个 agent 写不出这个错，并单独开一个 PR。autopilot 编排会话在 correction:<类名> 计数到 2（出现「晋升候选」issue）时调用；用户说"这个错别再犯了""沉淀成规则"时也可以用。
 disable-model-invocation: true
 ---
 
