@@ -112,24 +112,156 @@ def _find_spec_guard_plugin():
 
 PLUGIN = _find_spec_guard_plugin()
 
+_SG_REQ = """# a
 
-@unittest.skipUnless(PLUGIN is not None and (PLUGIN/'hooks/verification.py').is_file(), '本机没有可用的 spec-guard 插件缓存（CI 不安装插件）')
+<!-- spec-guard: review approved -->
+<!-- spec-guard: flow v2 tier=normal -->
+
+## 目标
+
+不涉及
+
+## 给谁用
+
+不涉及
+
+## 使用场景
+
+不涉及
+
+## 业务规则和异常情形
+
+不涉及
+
+## 不做什么
+
+不涉及
+
+## 成功标准
+
+- **S1** 能做到 S1
+
+## 待定问题
+
+不涉及
+
+## 外部审查意见
+
+<!-- spec-guard: requirement-review reviewer=none sha256=000000000000 reason=测试夹具 -->
+
+## 并行边界
+
+- 独占：`src/a/`
+"""
+
+_SG_REGRESSION = """# Regression
+
+## Cases
+
+### R1: save
+- Steps: open, save
+- Expected: saved
+- Method: ai-operate
+- Evidence: screenshot
+
+### R2: confirm by hand
+- Steps: look
+- Expected: same
+- Method: manual
+- Evidence: user quote
+
+### R3: old export
+- Steps: export
+- Expected: same as before
+- Method: command
+- Command: `make export`
+- Evidence: log
+
+## Success criteria coverage
+
+| Criterion | Cases |
+|---|---|
+| S1 | R1 |
+
+## Affected existing features
+
+不涉及
+"""
+
+
+def _git(root, *args):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null')
+    return subprocess.run(['git', '-C', str(root), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                          capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+
+def _run_sg(root, *args, session=None):
+    env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID')}
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    if session:
+        env['CLAUDE_CODE_SESSION_ID'] = session
+    return subprocess.run([sys.executable, '-B', str(PLUGIN / 'hooks/verification.py'), *args, '--project', str(root)],
+                          capture_output=True, text=True, env=env)
+
+
+def _patch_id(root, base, head):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null')
+    diff = subprocess.run(['git', '-C', str(root), 'diff', base, head], capture_output=True, check=True, env=env).stdout
+    out = subprocess.run(['git', '-C', str(root), 'patch-id', '--stable'], input=diff, capture_output=True, check=True,
+                         env=env).stdout
+    return out.decode().split()[0]
+
+
+class _FixtureRepo:
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        _git(self.root, 'init', '-q', '-b', 'main')
+        self.write('spec/CAPABILITY-MAP.md',
+                   '# Capability Map: t\n\n| Module id | Responsibility | Depends on |\n|---|---|---|\n'
+                   '| a | x | — |\n\nBuild order: a\n')
+        self.write('spec/a.md', _SG_REQ)
+        self.write('tasks/a/regression.md', _SG_REGRESSION)
+        self.write('src/x.py', 'x = 1\n')
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-qm', 'base')
+        self.base = _git(self.root, 'rev-parse', 'HEAD')
+        _git(self.root, 'switch', '-q', '-c', 'feature')
+        self.write('src/x.py', 'x = 2\n')
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-qm', 'change')
+        self.head = _git(self.root, 'rev-parse', 'HEAD')
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+
+    def close(self):
+        self.tmp.cleanup()
+
+
+@unittest.skipUnless(
+    PLUGIN is not None and (PLUGIN / 'hooks/verification.py').is_file() and (PLUGIN / 'hooks/regression_view.py').is_file(),
+    '本机没有可用的 spec-guard 插件缓存（CI 不安装插件）',
+)
 class RealContractTest(unittest.TestCase):
     """Reports built by verify/core.py, with evidence laid out like ~/.autopilot/evidence (outside the project,
     paths relative to the report), must stand under installed spec-guard's own `verification.py check`."""
 
     def setUp(self):
-        # Reuse the official fixture to match the plugin's complete document grammar.
-        sys.path.insert(0, str(PLUGIN/'hooks'))
-        from test_verification import Repo, run, patch_id
-        self.run_sg, self.repo = run, Repo()
+        # Use a self-contained fixture repo; installed plugin caches omit test_verification.py since v0.104.0.
+        self.run_sg, self.repo = _run_sg, _FixtureRepo()
         self.addCleanup(self.repo.close)
-        self.assertEqual(run(self.repo.root, 'author', '--module', 'a', session='author-test').returncode, 0)
-        done = subprocess.run([sys.executable, '-B', str(PLUGIN/'hooks/regression_view.py'), '--json', '--project',
-                               str(self.repo.root), '--module', 'a'], capture_output=True, text=True)
+        self.assertEqual(_run_sg(self.repo.root, 'author', '--module', 'a', session='author-test').returncode, 0)
+        done = subprocess.run(
+            [sys.executable, '-B', str(PLUGIN / 'hooks/regression_view.py'), '--json', '--project',
+             str(self.repo.root), '--module', 'a'],
+            capture_output=True, text=True, env=dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null'),
+        )
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.doc = json.loads(done.stdout)
-        self.patch = patch_id(self.repo.root, self.repo.base, self.repo.head)
+        self.patch = _patch_id(self.repo.root, self.repo.base, self.repo.head)
         self.folder = Path(tempfile.mkdtemp(prefix='autopilot-evidence-'))
         self.addCleanup(lambda: __import__('shutil').rmtree(self.folder, ignore_errors=True))
         self.report_path = self.folder/(self.patch + '.verification.json')
