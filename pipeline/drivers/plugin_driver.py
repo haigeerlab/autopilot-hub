@@ -4,7 +4,7 @@ Spec: `spec/plugin-release-driver.md`. Stdlib only; Python 3.9+ compatible.
 Replaces duplicated per-repo `scripts/autopilot_release.py` scripts with a single
 governance-driven engine enforcing clean worktree preflight, strict-min permission
 boundaries, Core-exclusive `tag`/`publish_wait`/`record` stages, local+remote
-annotated tag dereferencing, and per-host resume state.
+annotated tag dereferencing, single explicit CLI host paths, and per-host resume state.
 """
 from __future__ import annotations
 
@@ -25,10 +25,13 @@ VERSION_RE = re.compile(
     r"^v?(\d+\.\d+\.\d+(?:-(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?)$"
 )
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+MARKETPLACE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+URL_TOKEN_RE = re.compile(r"(https?|ssh|file)://[^\s'\"`<>]+", re.IGNORECASE)
 ALLOWED_HOOK_KEYS = frozenset({"impact", "pre_prepare", "post_install_verify"})
 FORBIDDEN_HOOK_KEYS = frozenset({"tag", "publish_wait", "record"})
 SUPPORTED_HOSTS = ("claude", "codex", "agy")
-HOST_VERIFY_VERSION = 2
+HOST_VERIFY_VERSION = 3
 RELOAD_NOTICE = (
     "请按需重启/重载桌面宿主以生效：ChatGPT/Codex（⌘Q 重开）、"
     "Claude Code（/reload-plugins）、Antigravity（AGY 重开会话）"
@@ -62,6 +65,29 @@ def _parse_iso(ts: Any) -> datetime.datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return dt.astimezone(datetime.timezone.utc)
+
+
+def _sanitize_url(raw: str) -> str:
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "file":
+            return f"file://{parsed.path}"
+        host = parsed.hostname or ""
+        if parsed.port is not None:
+            host = f"{host}:{parsed.port}"
+        if scheme and host:
+            return f"{scheme}://{host}{parsed.path}"
+    except ValueError:
+        pass
+    return "<redacted-url>"
+
+
+def _sanitize_diagnostic(text: Any) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    return URL_TOKEN_RE.sub(lambda m: _sanitize_url(m.group(0)), s)
 
 
 def _resolve_target_sha(root: Path) -> str:
@@ -232,151 +258,181 @@ def _default_wait_release(
     return False, last_detail or f"release {tag} not ready within {wait_sec}s"
 
 
-PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+def _validate_marketplace_name(name: Any, *, source: str = "marketplace") -> str:
+    if not isinstance(name, str):
+        raise ReleaseDriverError(f"{source} 的 marketplace 名称必须为字符串")
+    val = name.strip()
+    if not val or val in (".", "..") or not MARKETPLACE_NAME_RE.fullmatch(val):
+        raise ReleaseDriverError(f"{source} 的 marketplace 名称非法（仅允许单路径段字母数字及 . _ -）")
+    return val
 
 
-def refresh_codex_marketplace(
-    cfg: dict[str, Any],
-    *,
-    runner: Callable[[Any, Path, dict[str, str]], Any] | None = None,
-) -> dict[str, Any]:
-    """Refresh a Codex marketplace entry atomically for `local` directory or `git` sources."""
-    source_type = str(cfg.get("source_type") or "git").strip().lower()
-    raw_path = str(cfg.get("path") or "").strip()
-    if not raw_path:
-        raise ReleaseDriverError("Codex marketplace 缺少 path")
-    mkt_path = Path(raw_path).expanduser().resolve()
-    if not mkt_path.is_dir():
-        raise ReleaseDriverError(f"Codex marketplace 路径不是有效目录：{mkt_path}")
-
-    if source_type == "local":
-        plugin_name = str(cfg.get("plugin_name") or "").strip()
-        if not PLUGIN_NAME_RE.fullmatch(plugin_name):
-            raise ReleaseDriverError(f"非法的插件名称（禁止路径穿越）：{plugin_name!r}")
-        raw_src = str(cfg.get("plugin_src") or "").strip()
-        if not raw_src:
-            raise ReleaseDriverError("local Codex marketplace 缺少 plugin_src")
-        plugin_src = Path(raw_src).expanduser().resolve()
-        if not plugin_src.is_dir():
-            raise ReleaseDriverError(f"local Codex marketplace plugin_src 不是目录：{plugin_src}")
-
-        plugins_root = (mkt_path / "plugins").resolve()
-        dest = (plugins_root / plugin_name).resolve()
-        try:
-            dest.relative_to(plugins_root)
-        except ValueError as exc:
-            raise ReleaseDriverError(f"目标路径越出 marketplace plugins 目录：{dest}") from exc
-        if plugin_src == dest or plugin_src in dest.parents or dest in plugin_src.parents:
-            raise ReleaseDriverError(f"禁止源目录与目标目录重叠：{plugin_src} vs {dest}")
-
-        plugins_root.mkdir(parents=True, exist_ok=True)
-        staging = plugins_root / f".staging-{plugin_name}-{os.getpid()}"
-        backup = plugins_root / f".backup-{plugin_name}-{os.getpid()}"
-        for d in (staging, backup):
-            if d.exists():
-                shutil.rmtree(d)
-        try:
-            shutil.copytree(plugin_src, staging)
-            if dest.exists():
-                os.replace(dest, backup)
-            os.replace(staging, dest)
-        except Exception as exc:
-            if backup.exists() and not dest.exists():
-                try:
-                    os.replace(backup, dest)
-                except OSError:
-                    pass
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
-            raise ReleaseDriverError(f"local Codex marketplace 原子更新失败：{exc}") from exc
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-        return {"ok": True, "method": "local", "target": str(dest)}
-
-    if not (mkt_path / ".git").exists():
-        raise ReleaseDriverError(f"git Codex marketplace 缺少 .git 目录：{mkt_path}")
-    run_fn = runner or _default_runner
-    proc = run_fn(["git", "-C", str(mkt_path), "pull", "--ff-only"], mkt_path, dict(os.environ))
-    if proc.returncode != 0:
-        detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
-        raise ReleaseDriverError(f"git Codex marketplace 刷新失败：{detail}")
-    return {"ok": True, "method": "git", "target": str(mkt_path)}
+def _read_marketplace_name(root: Path, release_cfg: dict[str, Any]) -> str:
+    rel = str(release_cfg.get("marketplace") or "").strip()
+    if not rel:
+        raise ReleaseDriverError("release.marketplace 未配置，无法确定插件市场名称")
+    resolved_root = root.resolve()
+    cand = (resolved_root / rel).resolve()
+    try:
+        cand.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ReleaseDriverError(f"release.marketplace 越出仓库根目录：{cand}") from exc
+    if not cand.is_file():
+        raise ReleaseDriverError(f"release.marketplace 文件不存在：{cand}")
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseDriverError(f"无法解析 release.marketplace ({cand})：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ReleaseDriverError(f"release.marketplace 必须是 JSON 对象：{cand}")
+    return _validate_marketplace_name(data.get("name"), source="release.marketplace")
 
 
-def _validate_codex_marketplace_preflight(mkt_cfg: Any, expected_version: str) -> None:
-    if not isinstance(mkt_cfg, dict) or not str(mkt_cfg.get("path") or "").strip():
-        raise ReleaseDriverError("默认 Codex 安装路径缺少有效 marketplace 配置（请传 --codex-marketplace 或设置 AUTOPILOT_CODEX_MARKETPLACE）")
-    mkt_path = Path(str(mkt_cfg["path"])).expanduser().resolve()
-    if not mkt_path.is_dir():
-        raise ReleaseDriverError(f"Codex marketplace 路径不存在或不是目录：{mkt_path}")
-    src_type = str(mkt_cfg.get("source_type") or "git").strip().lower()
-    if src_type == "local":
-        plugin_name = str(mkt_cfg.get("plugin_name") or "").strip()
-        if not PLUGIN_NAME_RE.fullmatch(plugin_name):
-            raise ReleaseDriverError(f"Codex marketplace 插件名非法：{plugin_name!r}")
-        src = Path(str(mkt_cfg.get("plugin_src") or "")).expanduser().resolve()
-        if not src.is_dir():
-            raise ReleaseDriverError(f"Codex 本地插件源目录不存在：{src}")
-        c_manifest = src / ".codex-plugin" / "plugin.json"
-        if not c_manifest.is_file():
-            raise ReleaseDriverError(f"Codex 本地插件源缺少 .codex-plugin/plugin.json：{c_manifest}")
-    elif src_type == "git":
-        if not (mkt_path / ".git").exists():
-            raise ReleaseDriverError(f"git Codex marketplace 缺少 .git 目录：{mkt_path}")
-    else:
-        raise ReleaseDriverError(f"未知的 Codex marketplace source_type：{src_type!r}")
-
-
-def _resolve_codex_marketplace(
+def _resolve_codex_marketplace_name(
     explicit: Any,
     root: Path,
     release_cfg: dict[str, Any],
-) -> dict[str, Any] | None:
-    raw = explicit
-    if not raw:
-        env_raw = os.environ.get("AUTOPILOT_CODEX_MARKETPLACE", "").strip()
-        if env_raw:
-            try:
-                raw = json.loads(env_raw) if env_raw.startswith("{") else env_raw
-            except json.JSONDecodeError:
-                raw = env_raw
-    if not raw:
-        cfg_file = Path.home() / ".autopilot" / "config.json"
-        if cfg_file.is_file():
-            try:
-                cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
-                if isinstance(cfg_data, dict):
-                    raw = cfg_data.get("codex_marketplace")
-            except (OSError, json.JSONDecodeError):
-                raw = None
-    if isinstance(raw, (str, Path)):
-        p = Path(str(raw)).expanduser()
-        source_type = "git" if (p / ".git").exists() else "local"
-        plugin_name = str(release_cfg.get("pluginName") or root.name)
-        plugin_src = str(root / str(release_cfg.get("pluginDir") or f"plugins/{plugin_name}"))
-        return {
-            "source_type": source_type,
-            "path": str(p),
-            "plugin_name": plugin_name,
-            "plugin_src": plugin_src,
-        }
-    if isinstance(raw, dict):
-        out = dict(raw)
-        if not out.get("plugin_name"):
-            out["plugin_name"] = str(release_cfg.get("pluginName") or root.name)
-        if not out.get("plugin_src"):
-            out["plugin_src"] = str(root / str(release_cfg.get("pluginDir") or f"plugins/{out['plugin_name']}"))
-        return out
-    return None
+) -> str:
+    if explicit is not None:
+        return _validate_marketplace_name(explicit, source="--codex-marketplace")
+    env_raw = os.environ.get("AUTOPILOT_CODEX_MARKETPLACE")
+    if env_raw is not None and env_raw.strip():
+        return _validate_marketplace_name(env_raw, source="AUTOPILOT_CODEX_MARKETPLACE")
+    cfg_val = release_cfg.get("codex_marketplace")
+    if cfg_val is not None:
+        return _validate_marketplace_name(cfg_val, source="release.codex_marketplace")
+    return _read_marketplace_name(root, release_cfg)
+
+
+def _query_claude_marketplace_exists(
+    cli_bin: str,
+    mkt_name: str,
+    root: Path,
+    env: dict[str, str],
+    run_fn: Callable[[Any, Path, dict[str, str]], Any],
+) -> None:
+    proc = run_fn([cli_bin, "plugin", "marketplace", "list", "--json"], root, env)
+    if proc.returncode != 0:
+        detail = _sanitize_diagnostic(getattr(proc, "stderr", "") or getattr(proc, "stdout", ""))
+        raise ReleaseDriverError(f"claude plugin marketplace list 失败（exit={proc.returncode}）：{detail[:200]}")
+    try:
+        entries = json.loads(getattr(proc, "stdout", "[]") or "[]")
+    except json.JSONDecodeError as exc:
+        raise ReleaseDriverError(f"claude plugin marketplace list 输出不可解析：{exc}") from exc
+    if not isinstance(entries, list) or not any(
+        isinstance(e, dict) and e.get("name") == mkt_name for e in entries
+    ):
+        raise ReleaseDriverError(f"Claude CLI 本机未注册 marketplace：{mkt_name}")
+
+
+def _query_codex_marketplace_source_type(
+    cli_bin: str,
+    mkt_name: str,
+    root: Path,
+    env: dict[str, str],
+    run_fn: Callable[[Any, Path, dict[str, str]], Any],
+) -> str:
+    proc = run_fn([cli_bin, "plugin", "marketplace", "list", "--json"], root, env)
+    if proc.returncode != 0:
+        detail = _sanitize_diagnostic(getattr(proc, "stderr", "") or getattr(proc, "stdout", ""))
+        raise ReleaseDriverError(f"codex plugin marketplace list 失败（exit={proc.returncode}）：{detail[:200]}")
+    try:
+        data = json.loads(getattr(proc, "stdout", "{}") or "{}")
+    except json.JSONDecodeError as exc:
+        raise ReleaseDriverError(f"codex plugin marketplace list 输出不可解析：{exc}") from exc
+    entries = data.get("marketplaces") if isinstance(data, dict) else None
+    entry = next(
+        (e for e in (entries if isinstance(entries, list) else []) if isinstance(e, dict) and e.get("name") == mkt_name),
+        None,
+    )
+    if entry is None:
+        raise ReleaseDriverError(f"Codex CLI 本机未注册 marketplace：{mkt_name}")
+    src_obj = entry.get("marketplaceSource")
+    src_type = str(src_obj.get("sourceType") or "").strip().lower() if isinstance(src_obj, dict) else ""
+    if src_type not in ("local", "git"):
+        raise ReleaseDriverError(f"Codex CLI marketplace（{mkt_name}）sourceType 无效或不受支持：{src_type!r}")
+    return src_type
+
+
+def _validate_agy_source_manifest(
+    root: Path,
+    release_cfg: dict[str, Any],
+    expected_version: str,
+) -> tuple[str, Path]:
+    plugin_name = str(release_cfg.get("pluginName") or root.name).strip()
+    if not PLUGIN_NAME_RE.fullmatch(plugin_name):
+        raise ReleaseDriverError(f"非法的插件名：{plugin_name!r}")
+    resolved_root = root.resolve()
+    plugin_dir_cfg = str(release_cfg.get("pluginDir") or "").strip()
+    plugin_dir = (resolved_root / plugin_dir_cfg).resolve() if plugin_dir_cfg else (resolved_root / "plugins" / plugin_name).resolve()
+    try:
+        plugin_dir.relative_to(resolved_root)
+    except ValueError as exc:
+        raise ReleaseDriverError(f"AGY 插件目录越出仓库根目录：{plugin_dir}") from exc
+    manifest_path = plugin_dir / ".antigravity-plugin" / "plugin.json"
+    if not manifest_path.is_file():
+        raise ReleaseDriverError(f"AGY 插件清单缺失：{manifest_path}")
+    try:
+        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseDriverError(f"AGY 源清单不可解析：{exc}") from exc
+    if not isinstance(mdata, dict):
+        raise ReleaseDriverError(f"AGY 源清单必须是 JSON 对象：{manifest_path}")
+    if mdata.get("name") != plugin_name:
+        raise ReleaseDriverError(
+            f"AGY 源清单插件名 {mdata.get('name')!r} 与 pluginName ({plugin_name!r}) 不一致"
+        )
+    if str(mdata.get("version") or "") != expected_version:
+        raise ReleaseDriverError(
+            f"AGY 源清单版本 {mdata.get('version')!r} != {expected_version}"
+        )
+    return plugin_name, plugin_dir
+
+
+def _validate_hosts_preflight(
+    root: Path,
+    release_cfg: dict[str, Any],
+    expected_version: str,
+    codex_mkt_name: str,
+    *,
+    need_claude: bool,
+    need_codex: bool,
+    need_agy: bool,
+    check_agy_manifest: bool = True,
+    which_fn: Callable[[str], str | None] | None = None,
+    run_fn: Callable[[Any, Path, dict[str, str]], Any] | None = None,
+) -> None:
+    which = which_fn or shutil.which
+    exec_fn = run_fn or _default_runner
+    env = dict(os.environ)
+    if need_claude:
+        claude_bin = which("claude")
+        if not claude_bin:
+            raise ReleaseDriverError("未找到 claude CLI，无法执行 Claude 插件安装或核验")
+        claude_mkt = _read_marketplace_name(root, release_cfg)
+        _query_claude_marketplace_exists(claude_bin, claude_mkt, root, env, exec_fn)
+    if need_codex:
+        codex_bin = which("codex")
+        if not codex_bin:
+            raise ReleaseDriverError("未找到 codex CLI，无法执行 Codex 插件安装或核验")
+        _query_codex_marketplace_source_type(codex_bin, codex_mkt_name, root, env, exec_fn)
+    if need_agy:
+        if not which("agy"):
+            raise ReleaseDriverError("未找到 agy CLI，无法执行 AGY 插件安装或核验")
+        if check_agy_manifest:
+            _validate_agy_source_manifest(root, release_cfg, expected_version)
 
 
 def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
-    """Verify/install plugin in the target host CLI fail-closed; never fabricates success."""
-    root = Path(kwargs["repo_dir"])
+    """Single explicit CLI install + verify per host; fail-fast on any mismatch."""
+    root = Path(kwargs["repo_dir"]).resolve()
     version = str(kwargs["version"])
     release_cfg = kwargs.get("release_cfg") or {}
-    plugin_name = str(release_cfg.get("pluginName") or root.name)
-    plugin_dir = root / str(release_cfg.get("pluginDir") or f"plugins/{plugin_name}")
+    plugin_name = str(release_cfg.get("pluginName") or root.name).strip()
+    if not PLUGIN_NAME_RE.fullmatch(plugin_name):
+        return {"installed": False, "verified": False, "detail": f"非法的插件名：{plugin_name!r}"}
+    plugin_dir_cfg = str(release_cfg.get("pluginDir") or "").strip()
+    plugin_dir = (root / plugin_dir_cfg).resolve() if plugin_dir_cfg else (root / "plugins" / plugin_name).resolve()
     which = kwargs.get("which_fn") or shutil.which
     run_fn = kwargs.get("run_fn") or _default_runner
     env = dict(os.environ)
@@ -385,86 +441,116 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
         cli_bin = which("claude")
         if not cli_bin:
             return {"installed": False, "verified": False, "detail": "未找到 claude CLI，无法自动安装或验证 Claude 插件"}
-        proc = run_fn([cli_bin, "plugin", "update", plugin_name], root, env)
-        if proc.returncode != 0:
-            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
-            return {"installed": False, "verified": False, "detail": f"claude plugin update 失败：{detail}"}
-        vproc = run_fn([cli_bin, "plugin", "list", "--json"], root, env)
-        if vproc.returncode != 0:
-            return {"installed": True, "verified": False, "detail": "claude plugin list --json 验证失败"}
         try:
-            items = json.loads(getattr(vproc, "stdout", "[]") or "[]")
+            mkt_name = _read_marketplace_name(root, release_cfg)
+            _query_claude_marketplace_exists(cli_bin, mkt_name, root, env, run_fn)
+        except ReleaseDriverError as exc:
+            return {"installed": False, "verified": False, "method": "claude-cli", "detail": str(exc)}
+        uproc = run_fn([cli_bin, "plugin", "marketplace", "update", mkt_name], root, env)
+        if uproc.returncode != 0:
+            detail = _sanitize_diagnostic(getattr(uproc, "stderr", "") or getattr(uproc, "stdout", ""))
+            return {"installed": False, "verified": False, "method": "claude-cli", "detail": f"claude plugin marketplace update 失败（exit={uproc.returncode}）：{detail[:200]}"}
+        pproc = run_fn([cli_bin, "plugin", "update", f"{plugin_name}@{mkt_name}"], root, env)
+        if pproc.returncode != 0:
+            detail = _sanitize_diagnostic(getattr(pproc, "stderr", "") or getattr(pproc, "stdout", ""))
+            return {"installed": False, "verified": False, "method": "claude-cli", "detail": f"claude plugin update 失败（exit={pproc.returncode}）：{detail[:200]}"}
+        lproc = run_fn([cli_bin, "plugin", "list", "--json"], root, env)
+        if lproc.returncode != 0:
+            detail = _sanitize_diagnostic(getattr(lproc, "stderr", "") or getattr(lproc, "stdout", ""))
+            return {"installed": True, "verified": False, "method": "claude-cli", "detail": f"claude plugin list 失败（exit={lproc.returncode}）：{detail[:200]}"}
+        try:
+            entries = json.loads(getattr(lproc, "stdout", "[]") or "[]")
         except json.JSONDecodeError:
-            return {"installed": True, "verified": False, "detail": "claude plugin list --json 输出不可解析"}
-        matched = any(
-            isinstance(it, dict) and str(it.get("name") or "").split("@")[0] == plugin_name and it.get("version") == version
-            for it in (items if isinstance(items, list) else [])
+            return {"installed": True, "verified": False, "method": "claude-cli", "detail": "claude plugin list --json 输出不可解析"}
+        expected_id = f"{plugin_name}@{mkt_name}"
+        entry = next(
+            (e for e in (entries if isinstance(entries, list) else []) if isinstance(e, dict) and e.get("id") == expected_id),
+            None,
         )
+        matched = bool(entry and str(entry.get("version") or "") == version and entry.get("enabled") is True)
         return {
-            "installed": True,
+            "installed": bool(entry),
             "verified": matched,
             "method": "claude-cli",
-            "detail": f"version={version} verified={matched}",
+            "detail": (
+                f"installed_version={entry.get('version')} enabled={entry.get('enabled')}"
+                if entry else f"未在 claude plugin list 中找到 {expected_id}"
+            ),
         }
 
     if host == "codex":
-        mkt_cfg = kwargs.get("codex_marketplace") or release_cfg.get("codex_marketplace")
-        if isinstance(mkt_cfg, dict) and mkt_cfg.get("path"):
-            refresh_res = refresh_codex_marketplace(mkt_cfg, runner=run_fn)
-            target_dir = Path(refresh_res["target"])
-            if refresh_res["method"] == "git":
-                target_dir = target_dir / "plugins" / str(mkt_cfg.get("plugin_name") or plugin_name)
-            target_manifest = target_dir / ".codex-plugin" / "plugin.json"
-            if not target_manifest.is_file():
-                return {"installed": False, "verified": False, "detail": f"Codex 插件清单缺失：{target_manifest}"}
-            data = json.loads(target_manifest.read_text(encoding="utf-8"))
-            if data.get("version") != version:
-                return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 市场版本 {data.get('version')} != {version}"}
-            codex_installed_dir = Path(kwargs.get("codex_plugins_dir") or (Path.home() / ".codex" / "plugins"))
-            matched_manifests: list[Path] = []
-            flat_manifest = codex_installed_dir / plugin_name / ".codex-plugin" / "plugin.json"
-            if flat_manifest.is_file():
-                matched_manifests.append(flat_manifest)
-            elif codex_installed_dir.is_dir():
-                for cand in sorted(codex_installed_dir.rglob("plugin.json")):
-                    if cand.parent.name != ".codex-plugin":
-                        continue
-                    try:
-                        cdata = json.loads(cand.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        continue
-                    if isinstance(cdata, dict) and cdata.get("name") == plugin_name:
-                        matched_manifests.append(cand)
-            if not matched_manifests:
-                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装目录缺少 {plugin_name} 清单：{codex_installed_dir}"}
-            versions_found = []
-            for mf in matched_manifests:
-                idata = json.loads(mf.read_text(encoding="utf-8"))
-                versions_found.append(str(idata.get("version") or ""))
-            if version not in versions_found:
-                return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {versions_found} 不含 {version}"}
-            return {"installed": True, "verified": True, "method": refresh_res["method"], "detail": f"version={version}"}
-        return {"installed": False, "verified": False, "detail": "未配置 Codex marketplace 刷新目标"}
+        cli_bin = which("codex")
+        if not cli_bin:
+            return {"installed": False, "verified": False, "detail": "未找到 codex CLI，无法自动安装或验证 Codex 插件"}
+        try:
+            mkt_name = _resolve_codex_marketplace_name(kwargs.get("codex_marketplace"), root, release_cfg)
+            src_type = _query_codex_marketplace_source_type(cli_bin, mkt_name, root, env, run_fn)
+        except ReleaseDriverError as exc:
+            return {"installed": False, "verified": False, "method": "codex-cli", "detail": str(exc)}
+        if src_type == "git":
+            uproc = run_fn([cli_bin, "plugin", "marketplace", "upgrade", mkt_name], root, env)
+            if uproc.returncode != 0:
+                detail = _sanitize_diagnostic(getattr(uproc, "stderr", "") or getattr(uproc, "stdout", ""))
+                return {"installed": False, "verified": False, "method": "codex-cli", "detail": f"codex plugin marketplace upgrade 失败（exit={uproc.returncode}）：{detail[:200]}"}
+        aproc = run_fn([cli_bin, "plugin", "add", f"{plugin_name}@{mkt_name}", "--json"], root, env)
+        if aproc.returncode != 0:
+            detail = _sanitize_diagnostic(getattr(aproc, "stderr", "") or getattr(aproc, "stdout", ""))
+            return {"installed": False, "verified": False, "method": "codex-cli", "detail": f"codex plugin add 失败（exit={aproc.returncode}）：{detail[:200]}"}
+        lproc = run_fn([cli_bin, "plugin", "list", "--marketplace", mkt_name, "--json"], root, env)
+        if lproc.returncode != 0:
+            detail = _sanitize_diagnostic(getattr(lproc, "stderr", "") or getattr(lproc, "stdout", ""))
+            return {"installed": True, "verified": False, "method": "codex-cli", "detail": f"codex plugin list 失败（exit={lproc.returncode}）：{detail[:200]}"}
+        try:
+            ldata = json.loads(getattr(lproc, "stdout", "{}") or "{}")
+        except json.JSONDecodeError:
+            return {"installed": True, "verified": False, "method": "codex-cli", "detail": "codex plugin list --json 输出不可解析"}
+        installed_items = ldata.get("installed") if isinstance(ldata, dict) else None
+        expected_id = f"{plugin_name}@{mkt_name}"
+        entry = next(
+            (
+                it for it in (installed_items if isinstance(installed_items, list) else [])
+                if isinstance(it, dict) and it.get("pluginId") == expected_id
+            ),
+            None,
+        )
+        matched = bool(
+            entry
+            and entry.get("marketplaceName") == mkt_name
+            and entry.get("name") == plugin_name
+            and str(entry.get("version") or "") == version
+            and entry.get("installed") is True
+            and entry.get("enabled") is True
+        )
+        return {
+            "installed": bool(entry and entry.get("installed") is True),
+            "verified": matched,
+            "method": "codex-cli",
+            "detail": (
+                f"installed_version={entry.get('version')} enabled={entry.get('enabled')}"
+                if entry else f"未在 codex plugin list 中找到 {expected_id}"
+            ),
+        }
 
     if host == "agy":
         cli_bin = which("agy")
         if not cli_bin:
             return {"installed": False, "verified": False, "detail": "未找到 agy CLI，无法自动安装或验证 AGY 插件"}
-        manifest_path = plugin_dir / ".antigravity-plugin" / "plugin.json"
-        if not manifest_path.is_file():
-            return {"installed": False, "verified": False, "detail": f"AGY 插件清单缺失：{manifest_path}"}
-        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if mdata.get("version") != version:
-            return {"installed": False, "verified": False, "detail": f"AGY 源清单版本 {mdata.get('version')} != {version}"}
+        try:
+            plugin_name, plugin_dir = _validate_agy_source_manifest(root, release_cfg, version)
+        except ReleaseDriverError as exc:
+            return {"installed": False, "verified": False, "detail": str(exc)}
         vproc = run_fn([cli_bin, "plugin", "validate", "--json", str(plugin_dir)], root, env)
         if vproc.returncode != 0:
-            return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200]}
+            detail = _sanitize_diagnostic(getattr(vproc, "stderr", "") or getattr(vproc, "stdout", ""))
+            return {"installed": False, "verified": False, "method": "agy-cli", "detail": detail[:200]}
         iproc = run_fn([cli_bin, "plugin", "install", str(plugin_dir)], root, env)
         if iproc.returncode != 0:
-            return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(iproc, "stderr", "") or getattr(iproc, "stdout", "") or "").strip()[:200]}
+            detail = _sanitize_diagnostic(getattr(iproc, "stderr", "") or getattr(iproc, "stdout", ""))
+            return {"installed": False, "verified": False, "method": "agy-cli", "detail": detail[:200]}
         lproc = run_fn([cli_bin, "plugin", "list", "--json"], root, env)
         if lproc.returncode != 0:
-            return {"installed": True, "verified": False, "method": "agy-cli", "detail": (getattr(lproc, "stderr", "") or getattr(lproc, "stdout", "") or "").strip()[:200]}
+            detail = _sanitize_diagnostic(getattr(lproc, "stderr", "") or getattr(lproc, "stdout", ""))
+            return {"installed": True, "verified": False, "method": "agy-cli", "detail": detail[:200]}
         try:
             items = json.loads(getattr(lproc, "stdout", "[]") or "[]")
         except json.JSONDecodeError:
@@ -473,18 +559,15 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
             (it for it in (items if isinstance(items, list) else []) if isinstance(it, dict) and it.get("name") == plugin_name),
             None,
         )
-        if not entry or entry.get("version") != version:
-            return {
-                "installed": bool(entry),
-                "verified": False,
-                "method": "agy-cli",
-                "detail": f"agy plugin list version={entry.get('version') if entry else None} != {version}",
-            }
+        matched = bool(entry and str(entry.get("version") or "") == version and entry.get("enabled") is True)
         return {
-            "installed": True,
-            "verified": True,
+            "installed": bool(entry),
+            "verified": matched,
             "method": "agy-cli",
-            "detail": f"installed_version={entry.get('version')} path={entry.get('path', '')}",
+            "detail": (
+                f"installed_version={entry.get('version')} enabled={entry.get('enabled')} path={entry.get('path', '')}"
+                if entry else f"未在 agy plugin list 中找到 {plugin_name}"
+            ),
         }
 
     return {"installed": False, "verified": False, "detail": f"未知宿主：{host}"}
@@ -547,7 +630,7 @@ def _verify_confirm_file(
         origin_slug = _extract_remote_slug(origin_url)
         if origin_slug and origin_slug.casefold() != repo_slug.casefold():
             raise ReleaseDriverError(
-                f"授权凭证仓库 {repo_slug} 与本地 git origin 远端 ({origin_slug}) 不匹配"
+                f"授权凭证仓库 {repo_slug} 与本地 git origin 远端 ({_sanitize_diagnostic(origin_slug)}) 不匹配"
             )
     return data
 
@@ -663,20 +746,19 @@ def run_plugin_release(
     # Preflight 1: dirty worktree blocks BEFORE any hook runs
     _ensure_clean_worktree(root, worktree_checker)
 
-    # Preflight 2: strict-min permission boundaries
+    # Preflight 2: strict-min permission boundaries & confirm-file
     if release_mode == "human":
         raise ReleaseDriverError("有效 takeover.release=human 仅允许人工发版，禁止自动执行")
-    resolved_codex_mkt = _resolve_codex_marketplace(codex_marketplace, root, release_cfg)
     if release_mode == "auto-confirm":
         _verify_confirm_file(confirm_file, root, slug, clean, target)
-        if host_installer is None:
-            _validate_codex_marketplace_preflight(resolved_codex_mkt, clean)
 
     state_path = _state_file_path(state_dir, slug, clean)
+    is_new_state = True
     if resume and state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("target") != target or state.get("version") != clean:
             raise ReleaseDriverError("resume 状态文件中的目标 SHA/版本与当前不一致，拒绝续跑")
+        is_new_state = False
     else:
         state = {
             "repo": slug,
@@ -687,6 +769,41 @@ def run_plugin_release(
             "hosts": {},
             "recorded": False,
         }
+
+    expected_verifier = "default" if host_installer is None else "custom"
+    codex_mkt_name: str | None = None
+    if release_mode != "prepare" and host_installer is None:
+        codex_mkt_name = _resolve_codex_marketplace_name(codex_marketplace, root, release_cfg)
+
+    def _host_done(host_name: str) -> bool:
+        prev = state["hosts"].get(host_name) or {}
+        if not (
+            resume
+            and prev.get("installed")
+            and prev.get("verified")
+            and prev.get("verify_version") == HOST_VERIFY_VERSION
+            and prev.get("verifier") == expected_verifier
+        ):
+            return False
+        if host_name == "codex" and expected_verifier == "default":
+            return prev.get("marketplace_name") == codex_mkt_name
+        return True
+
+    if release_mode != "prepare" and host_installer is None:
+        assert codex_mkt_name is not None
+        _validate_hosts_preflight(
+            root,
+            release_cfg,
+            clean,
+            codex_mkt_name,
+            need_claude=not _host_done("claude"),
+            need_codex=not _host_done("codex"),
+            need_agy=not _host_done("agy"),
+            check_agy_manifest=not bool(hooks.get("pre_prepare")),
+            run_fn=runner,
+        )
+
+    if is_new_state:
         _save_state(state_path, state)
 
     run_fn = runner or _default_runner
@@ -710,7 +827,7 @@ def run_plugin_release(
             return None
         proc = run_fn(cmd, root, env)
         if proc.returncode != 0:
-            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            detail = _sanitize_diagnostic(getattr(proc, "stderr", "") or getattr(proc, "stdout", ""))
             _save_state(state_path, state)
             return {
                 "ok": False,
@@ -761,6 +878,9 @@ def run_plugin_release(
             "state_file": str(state_path),
         }
 
+    if hooks.get("pre_prepare") and release_mode != "prepare" and host_installer is None and not _host_done("agy"):
+        _validate_agy_source_manifest(root, release_cfg, clean)
+
     # Core-exclusive stage: tag (reconcile local and remote separately before marking published)
     if not (resume and state["stages"].get("tag")):
         local_commit = resolve_local_fn(root, tag)
@@ -796,7 +916,7 @@ def run_plugin_release(
                     "completed_steps": completed,
                     "failed_step": "tag",
                     "returncode": 1,
-                    "detail": str(push_detail)[:400],
+                    "detail": _sanitize_diagnostic(push_detail)[:400],
                     "state_file": str(state_path),
                 }
         state["stages"]["tag"] = True
@@ -819,7 +939,7 @@ def run_plugin_release(
                 "completed_steps": completed,
                 "failed_step": "publish_wait",
                 "returncode": 1,
-                "detail": str(wait_detail)[:400],
+                "detail": _sanitize_diagnostic(wait_detail)[:400],
                 "state_file": str(state_path),
             }
         state["stages"]["publish_wait"] = True
@@ -828,22 +948,33 @@ def run_plugin_release(
 
     # Core-exclusive per-host install + verify with resume
     for host in SUPPORTED_HOSTS:
-        prev = state["hosts"].get(host) or {}
-        if resume and prev.get("installed") and prev.get("verified") and prev.get("verify_version") == HOST_VERIFY_VERSION:
+        if _host_done(host):
             completed.append(f"install:{host}")
             continue
-        res = install_fn(
-            host,
-            repo_dir=root,
-            repo=slug,
-            version=clean,
-            tag=tag,
-            release_cfg=release_cfg,
-            codex_marketplace=resolved_codex_mkt,
-        )
+        state["hosts"][host] = {"installed": False, "verified": False}
+        state["stages"].pop("post_install_verify", None)
+        state["stages"].pop("record", None)
+        state["recorded"] = False
+        _save_state(state_path, state)
+        install_kwargs: dict[str, Any] = {
+            "repo_dir": root,
+            "repo": slug,
+            "version": clean,
+            "tag": tag,
+            "release_cfg": release_cfg,
+            "codex_marketplace": codex_mkt_name if codex_mkt_name is not None else codex_marketplace,
+        }
+        if host_installer is None:
+            install_kwargs["run_fn"] = run_fn
+        res = install_fn(host, **install_kwargs)
         entry_state = dict(res)
+        if "detail" in entry_state:
+            entry_state["detail"] = _sanitize_diagnostic(entry_state.get("detail"))[:400]
         if entry_state.get("installed") and entry_state.get("verified"):
             entry_state["verify_version"] = HOST_VERIFY_VERSION
+            entry_state["verifier"] = expected_verifier
+            if host == "codex" and expected_verifier == "default" and codex_mkt_name is not None:
+                entry_state["marketplace_name"] = codex_mkt_name
         state["hosts"][host] = entry_state
         _save_state(state_path, state)
         if not (res.get("installed") and res.get("verified")):
@@ -858,7 +989,7 @@ def run_plugin_release(
                 "completed_steps": completed,
                 "failed_step": f"install:{host}",
                 "returncode": 1,
-                "detail": str(res.get("detail") or f"{host} 安装或验证失败")[:400],
+                "detail": _sanitize_diagnostic(res.get("detail") or f"{host} 安装或验证失败")[:400],
                 "state_file": str(state_path),
             }
         completed.append(f"install:{host}")
