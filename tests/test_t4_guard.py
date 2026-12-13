@@ -268,6 +268,9 @@ class T4GuardTest(unittest.TestCase):
 
     def test_publish_check_run_targets_head_sha(self):
         import json as _json
+        import os
+        from unittest import mock
+
         captured = []
 
         def fake_runner(cmd, raw):
@@ -275,15 +278,36 @@ class T4GuardTest(unittest.TestCase):
 
         head = "9" * 40
         res_ok = {"ok": True, "t4": True, "reason": "t4-approved", "message": "ok", "snapshot": {"head_sha": head}}
-        publish_check_run("haigeerlab/demo", head, res_ok, runner=fake_runner)
+        with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://github.com"}, clear=False):
+            publish_check_run("haigeerlab/demo", head, res_ok, runner=fake_runner)
         self.assertEqual(captured[0][0], ["gh", "api", "repos/haigeerlab/demo/check-runs", "-X", "POST", "--input", "-"])
         self.assertEqual(captured[0][1]["name"], "autopilot/t4-guard")
         self.assertEqual(captured[0][1]["head_sha"], head)
         self.assertEqual(captured[0][1]["conclusion"], "success")
 
-        res_fail = {"ok": False, "t4": True, "reason": "t4-approval-required", "message": "blocked"}
-        publish_check_run("haigeerlab/demo", head, res_fail, runner=fake_runner)
-        self.assertEqual(captured[1][1]["conclusion"], "failure")
+        res_wait = {
+            "ok": False,
+            "t4": True,
+            "reason": "t4-approval-required",
+            "message": "waiting human",
+            "snapshot": {"pr_number": 42},
+        }
+        with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://github.com"}, clear=False):
+            publish_check_run("haigeerlab/demo", head, res_wait, runner=fake_runner)
+        self.assertEqual(captured[1][1]["conclusion"], "action_required")
+        self.assertEqual(captured[1][1]["details_url"], "https://github.com/haigeerlab/demo/pull/42")
+
+        with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://git.example.test/"}, clear=False):
+            publish_check_run("haigeerlab/demo", head, res_wait, runner=fake_runner)
+        self.assertEqual(captured[2][1]["details_url"], "https://git.example.test/haigeerlab/demo/pull/42")
+
+        res_bad = {"ok": False, "t4": True, "reason": "t4-auto-merge-queued", "message": "blocked"}
+        publish_check_run("haigeerlab/demo", head, res_bad, runner=fake_runner)
+        self.assertEqual(captured[3][1]["conclusion"], "failure")
+
+        res_invalid = {"ok": False, "t4": True, "reason": "base-config-invalid", "message": "bad config"}
+        publish_check_run("haigeerlab/demo", head, res_invalid, runner=fake_runner)
+        self.assertEqual(captured[4][1]["conclusion"], "failure")
 
     def test_rename_protects_previous_filename_and_base_sha_mismatch_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -338,7 +362,7 @@ class T4GuardTest(unittest.TestCase):
             self.assertTrue(r1["ok"])
             publish_check_run("haigeerlab/demo", head, r1, runner=rec_runner)
 
-            # Approval comment deleted -> PATCH existing check run ID in place with failure
+            # Approval comment deleted -> PATCH existing check run ID in place with action_required
             snap2 = make_snapshot(base, head_sha=head, comments=[])
             r2 = evaluate_t4_guard(snap2)
             self.assertFalse(r2["ok"])
@@ -355,7 +379,141 @@ class T4GuardTest(unittest.TestCase):
             self.assertEqual(published[0]["conclusion"], "success")
             self.assertIn("check-runs/777", patched_cmds[0][0][2])
             self.assertEqual(patched_cmds[0][0][4], "PATCH")
-            self.assertEqual(patched_cmds[0][1]["conclusion"], "failure")
+            self.assertEqual(patched_cmds[0][1]["conclusion"], "action_required")
+
+    def test_main_exit_codes_for_action_required_fork_violation_and_snapshot(self):
+        import json as _json
+        import os
+        import subprocess
+        from unittest import mock
+        from rules import t4_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = make_base_checkout(tmp)
+            head = "8" * 40
+
+            # 1) Offline --snapshot t4-approval-required -> exit 1
+            snap_path = Path(tmp) / "snap.json"
+            snap_path.write_text(_json.dumps(make_snapshot(base, head_sha=head)), encoding="utf-8")
+            self.assertEqual(t4_guard.main(["--snapshot", str(snap_path)]), 1)
+
+            # 2) Pre-publish live recheck drift on t4-approval-required -> failure reason, not action_required
+            wait_snap = make_snapshot(base, head_sha=head)
+            drifted_snap = make_snapshot(base, head_sha=head, auto_merge={"enabled_by": {"login": "maintainer"}})
+            drift_res = evaluate_t4_guard(wait_snap, recheck_fn=lambda: drifted_snap)
+            self.assertFalse(drift_res["ok"])
+            self.assertEqual(drift_res["reason"], "snapshot-drifted-before-publish")
+            self.assertEqual(t4_guard._check_run_conclusion(drift_res), "failure")
+
+            # 3) Permission API failure on approval candidate fails closed (permission-check-failed -> failure),
+            #    while an unrelated ordinary commenter with API error stays t4-approval-required
+            cand_perm_err = make_snapshot(
+                base,
+                head_sha=head,
+                reviews=[{"id": 1, "user": "maintainer", "state": "APPROVED", "commit_id": head, "submitted_at": "2026-12-13T10:00:00Z"}],
+            )
+            cand_perm_err["permission_errors"] = {"maintainer": "HTTP 502 Bad Gateway"}
+            perm_res = evaluate_t4_guard(cand_perm_err)
+            self.assertFalse(perm_res["ok"])
+            self.assertEqual(perm_res["reason"], "permission-check-failed")
+            self.assertEqual(t4_guard._check_run_conclusion(perm_res), "failure")
+
+            unrelated_err = make_snapshot(
+                base,
+                head_sha=head,
+                comments=[{"id": 2, "user": "outsider", "body": "lgtm", "created_at": "2026-12-13T10:00:00Z", "updated_at": "2026-12-13T10:00:00Z"}],
+            )
+            unrelated_err["permission_errors"] = {"outsider": "HTTP 403 Forbidden"}
+            self.assertEqual(evaluate_t4_guard(unrelated_err)["reason"], "t4-approval-required")
+
+            # Also verify _fetch_github_snapshot only maps HTTP 404 to non-collaborator,
+            # recording arbitrary "Not Found" text without HTTP 404 / HTTP 500 into permission_errors.
+            def fake_api_perm(endpoint, **_kw):
+                if endpoint.endswith("/pulls/42"):
+                    return {
+                        "base": {"ref": "main", "sha": "1" * 40},
+                        "head": {"sha": head, "repo": {"fork": False}},
+                        "user": {"login": "dev-bot"},
+                        "changed_files": 1,
+                        "auto_merge": None,
+                    }
+                if "/pulls/42/files" in endpoint:
+                    return [{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0}]
+                if "/pulls/42/reviews" in endpoint:
+                    return [
+                        {"id": 1, "user": {"login": "non-collab"}, "state": "APPROVED", "commit_id": head, "submitted_at": "2026-12-13T10:00:00Z"},
+                        {"id": 2, "user": {"login": "flaky-user"}, "state": "APPROVED", "commit_id": head, "submitted_at": "2026-12-13T10:00:00Z"},
+                    ]
+                if "/issues/42/comments" in endpoint or "/issues/42/timeline" in endpoint:
+                    return []
+                if "collaborators/non-collab/permission" in endpoint:
+                    raise RuntimeError("gh api failed (1): gh: Not Found (HTTP 404)")
+                if "collaborators/flaky-user/permission" in endpoint:
+                    raise RuntimeError("gh api failed (1): upstream Not Found proxy (HTTP 500)")
+                return {}
+
+            with mock.patch("rules.t4_guard._gh_api_json", side_effect=fake_api_perm):
+                fetched = t4_guard._fetch_github_snapshot("haigeerlab/demo", 42, str(base))
+            self.assertEqual(fetched["permissions"].get("non-collab"), "")
+            self.assertNotIn("non-collab", fetched["permission_errors"])
+            self.assertIn("flaky-user", fetched["permission_errors"])
+            self.assertEqual(evaluate_t4_guard(fetched)["reason"], "permission-check-failed")
+
+            env_patch = {
+                "REPO": "haigeerlab/demo",
+                "PR_NUMBER": "42",
+                "BASE_CHECKOUT": str(base),
+                "EVENT_NAME": "pull_request",
+                "GITHUB_SERVER_URL": "https://github.com",
+            }
+            live_wait = make_snapshot(base, head_sha=head)
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                with mock.patch("rules.t4_guard._find_existing_check_run_id", return_value=None):
+                    # 4) Same-repo --github-live --publish-check exercises real publish_check_run -> exit 0 & action_required
+                    with mock.patch("rules.t4_guard._fetch_github_snapshot", return_value=live_wait):
+                        sent = []
+
+                        def fake_subproc_ok(cmd, input="", **_kw):
+                            sent.append((cmd, _json.loads(input)))
+                            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+                        with mock.patch("rules.t4_guard.subprocess.run", side_effect=fake_subproc_ok):
+                            rc_wait = t4_guard.main(["--github-live", "--publish-check"])
+                    self.assertEqual(rc_wait, 0)
+                    self.assertEqual(sent[0][1]["conclusion"], "action_required")
+
+                    # 5) Fork PR 403 readonly token through real publish_check_run -> skipped_fork_readonly & exit 1
+                    live_fork = dict(live_wait, head_repo_fork=True)
+                    with mock.patch("rules.t4_guard._fetch_github_snapshot", return_value=live_fork):
+                        with mock.patch(
+                            "rules.t4_guard.subprocess.run",
+                            return_value=subprocess.CompletedProcess(["gh"], 1, "", "gh: Resource not accessible by integration (HTTP 403)"),
+                        ):
+                            rc_fork = t4_guard.main(["--github-live", "--publish-check"])
+                    self.assertEqual(rc_fork, 1)
+
+                    # 6) Same-repo 403 check publish error is NOT skipped -> raises RuntimeError
+                    with mock.patch("rules.t4_guard._fetch_github_snapshot", return_value=live_wait):
+                        with mock.patch(
+                            "rules.t4_guard.subprocess.run",
+                            return_value=subprocess.CompletedProcess(["gh"], 1, "", "gh: Resource not accessible by integration (HTTP 403)"),
+                        ):
+                            with self.assertRaises(RuntimeError):
+                                t4_guard.main(["--github-live", "--publish-check"])
+
+                    # 7) Hard violation (t4-auto-merge-queued -> failure) through real publish_check_run -> exit 1
+                    live_auto = make_snapshot(base, head_sha=head, auto_merge={"enabled_by": {"login": "maintainer"}})
+                    with mock.patch("rules.t4_guard._fetch_github_snapshot", return_value=live_auto):
+                        sent_auto = []
+
+                        def fake_subproc_auto(cmd, input="", **_kw):
+                            sent_auto.append(_json.loads(input))
+                            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+                        with mock.patch("rules.t4_guard.subprocess.run", side_effect=fake_subproc_auto):
+                            rc_auto = t4_guard.main(["--github-live", "--publish-check"])
+                    self.assertEqual(rc_auto, 1)
+                    self.assertEqual(sent_auto[0]["conclusion"], "failure")
 
 
 if __name__ == "__main__":
