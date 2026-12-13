@@ -287,6 +287,28 @@ def run_solo(
             }
         completed.append(step["id"])
         if step["id"] == "release_publish":
+            expected_sha = confirmed_target or target
+            tag_chk = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tag_chk.returncode == 0:
+                deref = (tag_chk.stdout or "").strip()
+                if SHA_RE.fullmatch(deref) and deref != expected_sha:
+                    return {
+                        "ok": False,
+                        "mode": "execute",
+                        "version": clean,
+                        "tag": tag,
+                        "target": target,
+                        "repo_dir": str(root),
+                        "completed_steps": completed,
+                        "failed_step": "push_tag",
+                        "returncode": 1,
+                        "detail": f"tag {tag} 解引用提交 {deref} 与已确认提交 {expected_sha} 不一致，拒绝推送",
+                    }
             pushed, push_detail = push_fn(root, tag)
             if not pushed:
                 return {

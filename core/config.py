@@ -21,7 +21,7 @@ LEGACY_INTERFACE_FILE = ".github/autopr/interface.yml"
 
 VALID_PROFILES = ("lite", "managed")
 VALID_FORGES = ("github", "gitlab")
-VALID_TEMPLATES = ("plugin", "frontend", "service", "content", "contract")
+VALID_TEMPLATES = ("plugin", "frontend", "service", "content", "contract", "generic")
 VALID_T4_MODES = ("anti-mistake", "strict-separation")
 VALID_RELEASE_MODES = ("solo", "none")
 VALID_RELEASE_DRIVERS = ("plugin", "custom")
@@ -437,7 +437,9 @@ def load_governance(root: str | Path) -> dict[str, Any] | None:
 
 def risk_config_from_governance(gov: dict[str, Any]) -> dict[str, Any]:
     """Convert validated governance dict to the structure `risk/tiers.py` consumes."""
-    out: dict[str, Any] = {"extends": gov["template"]}
+    out: dict[str, Any] = {}
+    if gov["template"] != "generic":
+        out["extends"] = gov["template"]
     for tier in RISK_KEYS:
         if tier in gov["risk"]:
             out[tier] = list(gov["risk"][tier])

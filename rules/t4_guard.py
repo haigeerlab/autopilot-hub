@@ -420,6 +420,7 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
         "base_ref": (pr.get("base") or {}).get("ref", ""),
         "base_sha": (pr.get("base") or {}).get("sha", ""),
         "head_sha": (pr.get("head") or {}).get("sha", ""),
+        "head_repo_fork": bool(((pr.get("head") or {}).get("repo") or {}).get("fork")),
         "pr_author": (pr.get("user") or {}).get("login", ""),
         "changed_files_count": pr.get("changed_files"),
         "files_truncated": False,
@@ -437,19 +438,34 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+def _find_existing_check_run_id(repo: str, head_sha: str, name: str = "autopilot/t4-guard") -> int | None:
+    try:
+        data = _gh_api_json(f"repos/{repo}/commits/{head_sha}/check-runs?check_name={name}&per_page=20")
+    except Exception:
+        return None
+    runs = (data or {}).get("check_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        return None
+    for cr in runs:
+        if isinstance(cr, dict) and cr.get("name") == name and cr.get("id"):
+            return int(cr["id"])
+    return None
+
+
 def publish_check_run(
     repo: str,
     head_sha: str,
     result: dict[str, Any],
     *,
     runner: Callable[[list[str], str], Any] | None = None,
+    lookup_fn: Callable[[str, str], int | None] | None = None,
     allow_fork_readonly: bool = False,
 ) -> dict[str, Any]:
-    """Publish `autopilot/t4-guard` check run directly onto PR head_sha."""
+    """Publish or update existing `autopilot/t4-guard` check run on PR head_sha."""
     if not SHA40_RE.match(head_sha or ""):
         raise ValueError(f"invalid head_sha for check run: {head_sha!r}")
     ok = bool(result.get("ok"))
-    payload = {
+    payload: dict[str, Any] = {
         "name": "autopilot/t4-guard",
         "head_sha": head_sha,
         "status": "completed",
@@ -459,7 +475,15 @@ def publish_check_run(
             "summary": str(result.get("message") or ""),
         },
     }
-    cmd = ["gh", "api", f"repos/{repo}/check-runs", "-X", "POST", "--input", "-"]
+    existing_id = lookup_fn(repo, head_sha) if lookup_fn is not None else (_find_existing_check_run_id(repo, head_sha) if runner is None else None)
+    if existing_id:
+        endpoint = f"repos/{repo}/check-runs/{existing_id}"
+        method = "PATCH"
+        payload.pop("head_sha", None)
+    else:
+        endpoint = f"repos/{repo}/check-runs"
+        method = "POST"
+    cmd = ["gh", "api", endpoint, "-X", method, "--input", "-"]
     raw_payload = json.dumps(payload, ensure_ascii=False)
     if runner is not None:
         runner(cmd, raw_payload)
@@ -469,7 +493,7 @@ def publish_check_run(
         err = proc.stderr.strip()
         if allow_fork_readonly and ("Resource not accessible by integration" in err or "403" in err):
             return {"skipped_fork_readonly": True, **payload}
-        raise RuntimeError(f"gh api check-runs failed ({proc.returncode}): {err}")
+        raise RuntimeError(f"gh api {method} check-runs failed ({proc.returncode}): {err}")
     return payload
 
 
@@ -500,12 +524,15 @@ def main(argv: list[str] | None = None) -> int:
         if a.publish_check:
             head_sha = str((res.get("snapshot") or {}).get("head_sha") or "")
             if SHA40_RE.match(head_sha):
-                publish_check_run(
+                is_fork = bool(snap.get("head_repo_fork"))
+                pub = publish_check_run(
                     repo,
                     head_sha,
                     res,
-                    allow_fork_readonly=event_name in ("pull_request", "pull_request_review"),
+                    allow_fork_readonly=(is_fork and event_name in ("pull_request", "pull_request_review")),
                 )
+                if pub.get("skipped_fork_readonly"):
+                    print("[fork PR readonly token: check-runs POST skipped; job exit status enforces t4-guard]")
 
     status_icon = "✅" if res["ok"] else "❌"
     summary = f"{status_icon} t4-guard [{res['reason']}]: {res['message']}"

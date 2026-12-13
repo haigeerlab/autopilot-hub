@@ -231,34 +231,99 @@ def _default_wait_release(
     return False, last_detail or f"release {tag} not ready within {wait_sec}s"
 
 
+PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
 def refresh_codex_marketplace(
     cfg: dict[str, Any],
     *,
     runner: Callable[[Any, Path, dict[str, str]], Any] | None = None,
 ) -> dict[str, Any]:
-    """Refresh a Codex marketplace entry cleanly for both `local` directory and `git` sources."""
+    """Refresh a Codex marketplace entry atomically for `local` directory or `git` sources."""
     source_type = str(cfg.get("source_type") or "git").strip().lower()
-    mkt_path = Path(str(cfg.get("path") or "")).expanduser()
-    if not str(cfg.get("path") or "").strip():
+    raw_path = str(cfg.get("path") or "").strip()
+    if not raw_path:
         raise ReleaseDriverError("Codex marketplace 缺少 path")
+    mkt_path = Path(raw_path).expanduser().resolve()
+    if not mkt_path.is_dir():
+        raise ReleaseDriverError(f"Codex marketplace 路径不是有效目录：{mkt_path}")
+
     if source_type == "local":
         plugin_name = str(cfg.get("plugin_name") or "").strip()
-        plugin_src = Path(str(cfg.get("plugin_src") or "")).expanduser()
-        if not plugin_name or not plugin_src.is_dir():
-            raise ReleaseDriverError("local Codex marketplace 需要有效的 plugin_name 与 plugin_src 目录")
-        dest = mkt_path / "plugins" / plugin_name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.copytree(plugin_src, dest)
+        if not PLUGIN_NAME_RE.fullmatch(plugin_name):
+            raise ReleaseDriverError(f"非法的插件名称（禁止路径穿越）：{plugin_name!r}")
+        raw_src = str(cfg.get("plugin_src") or "").strip()
+        if not raw_src:
+            raise ReleaseDriverError("local Codex marketplace 缺少 plugin_src")
+        plugin_src = Path(raw_src).expanduser().resolve()
+        if not plugin_src.is_dir():
+            raise ReleaseDriverError(f"local Codex marketplace plugin_src 不是目录：{plugin_src}")
+
+        plugins_root = (mkt_path / "plugins").resolve()
+        dest = (plugins_root / plugin_name).resolve()
+        try:
+            dest.relative_to(plugins_root)
+        except ValueError as exc:
+            raise ReleaseDriverError(f"目标路径越出 marketplace plugins 目录：{dest}") from exc
+        if plugin_src == dest or plugin_src in dest.parents or dest in plugin_src.parents:
+            raise ReleaseDriverError(f"禁止源目录与目标目录重叠：{plugin_src} vs {dest}")
+
+        plugins_root.mkdir(parents=True, exist_ok=True)
+        staging = plugins_root / f".staging-{plugin_name}-{os.getpid()}"
+        backup = plugins_root / f".backup-{plugin_name}-{os.getpid()}"
+        for d in (staging, backup):
+            if d.exists():
+                shutil.rmtree(d)
+        try:
+            shutil.copytree(plugin_src, staging)
+            if dest.exists():
+                os.replace(dest, backup)
+            os.replace(staging, dest)
+        except Exception as exc:
+            if backup.exists() and not dest.exists():
+                try:
+                    os.replace(backup, dest)
+                except OSError:
+                    pass
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise ReleaseDriverError(f"local Codex marketplace 原子更新失败：{exc}") from exc
+        if backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
         return {"ok": True, "method": "local", "target": str(dest)}
 
+    if not (mkt_path / ".git").exists():
+        raise ReleaseDriverError(f"git Codex marketplace 缺少 .git 目录：{mkt_path}")
     run_fn = runner or _default_runner
     proc = run_fn(["git", "-C", str(mkt_path), "pull", "--ff-only"], mkt_path, dict(os.environ))
     if proc.returncode != 0:
         detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
         raise ReleaseDriverError(f"git Codex marketplace 刷新失败：{detail}")
     return {"ok": True, "method": "git", "target": str(mkt_path)}
+
+
+def _validate_codex_marketplace_preflight(mkt_cfg: Any, expected_version: str) -> None:
+    if not isinstance(mkt_cfg, dict) or not str(mkt_cfg.get("path") or "").strip():
+        raise ReleaseDriverError("默认 Codex 安装路径缺少有效 marketplace 配置（请传 --codex-marketplace 或设置 AUTOPILOT_CODEX_MARKETPLACE）")
+    mkt_path = Path(str(mkt_cfg["path"])).expanduser().resolve()
+    if not mkt_path.is_dir():
+        raise ReleaseDriverError(f"Codex marketplace 路径不存在或不是目录：{mkt_path}")
+    src_type = str(mkt_cfg.get("source_type") or "git").strip().lower()
+    if src_type == "local":
+        plugin_name = str(mkt_cfg.get("plugin_name") or "").strip()
+        if not PLUGIN_NAME_RE.fullmatch(plugin_name):
+            raise ReleaseDriverError(f"Codex marketplace 插件名非法：{plugin_name!r}")
+        src = Path(str(mkt_cfg.get("plugin_src") or "")).expanduser().resolve()
+        if not src.is_dir():
+            raise ReleaseDriverError(f"Codex 本地插件源目录不存在：{src}")
+        c_manifest = src / ".codex-plugin" / "plugin.json"
+        if not c_manifest.is_file():
+            raise ReleaseDriverError(f"Codex 本地插件源缺少 .codex-plugin/plugin.json：{c_manifest}")
+    elif src_type == "git":
+        if not (mkt_path / ".git").exists():
+            raise ReleaseDriverError(f"git Codex marketplace 缺少 .git 目录：{mkt_path}")
+    else:
+        raise ReleaseDriverError(f"未知的 Codex marketplace source_type：{src_type!r}")
 
 
 def _resolve_codex_marketplace(
@@ -352,8 +417,15 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
             if not target_manifest.is_file():
                 return {"installed": False, "verified": False, "detail": f"Codex 插件清单缺失：{target_manifest}"}
             data = json.loads(target_manifest.read_text(encoding="utf-8"))
-            ok = data.get("version") == version
-            return {"installed": True, "verified": ok, "method": refresh_res["method"], "detail": f"version={data.get('version')}"}
+            if data.get("version") != version:
+                return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 市场版本 {data.get('version')} != {version}"}
+            codex_installed_dir = Path(kwargs.get("codex_plugins_dir") or (Path.home() / ".codex" / "plugins"))
+            installed_manifest = codex_installed_dir / plugin_name / ".codex-plugin" / "plugin.json"
+            if installed_manifest.is_file():
+                idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
+                if idata.get("version") != version:
+                    return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {idata.get('version')} != {version}"}
+            return {"installed": True, "verified": True, "method": refresh_res["method"], "detail": f"version={version}"}
         return {"installed": False, "verified": False, "detail": "未配置 Codex marketplace 刷新目标"}
 
     if host == "agy":
@@ -365,14 +437,24 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
             return {"installed": False, "verified": False, "detail": f"AGY 插件清单缺失：{manifest_path}"}
         mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
         if mdata.get("version") != version:
-            return {"installed": False, "verified": False, "detail": f"AGY 清单版本 {mdata.get('version')} != {version}"}
+            return {"installed": False, "verified": False, "detail": f"AGY 源清单版本 {mdata.get('version')} != {version}"}
+        iproc = run_fn([cli_bin, "plugin", "install", str(plugin_dir)], root, env)
+        if iproc.returncode != 0:
+            return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(iproc, "stderr", "") or getattr(iproc, "stdout", "") or "").strip()[:200]}
         vproc = run_fn([cli_bin, "plugin", "validate", "--json", str(plugin_dir)], root, env)
-        ok = vproc.returncode == 0
+        if vproc.returncode != 0:
+            return {"installed": True, "verified": False, "method": "agy-cli", "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200]}
+        agy_plugins_dir = Path(kwargs.get("agy_plugins_dir") or (Path.home() / ".gemini" / "config" / "plugins"))
+        installed_manifest = agy_plugins_dir / plugin_name / ".antigravity-plugin" / "plugin.json"
+        if not installed_manifest.is_file():
+            return {"installed": False, "verified": False, "method": "agy-cli", "detail": f"AGY 已安装目录缺少清单：{installed_manifest}"}
+        idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
+        matched = idata.get("version") == version
         return {
-            "installed": ok,
-            "verified": ok,
+            "installed": matched,
+            "verified": matched,
             "method": "agy-cli",
-            "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200],
+            "detail": f"installed_version={idata.get('version')} expected={version}",
         }
 
     return {"installed": False, "verified": False, "detail": f"未知宿主：{host}"}
@@ -558,8 +640,7 @@ def run_plugin_release(
     if release_mode == "auto-confirm":
         _verify_confirm_file(confirm_file, root, slug, clean, target)
         if host_installer is None:
-            if not resolved_codex_mkt or not Path(str(resolved_codex_mkt.get("path") or "")).exists():
-                raise ReleaseDriverError("默认 Codex 安装路径缺少有效 marketplace 配置（请传 --codex-marketplace 或设置 AUTOPILOT_CODEX_MARKETPLACE）")
+            _validate_codex_marketplace_preflight(resolved_codex_mkt, clean)
 
     state_path = _state_file_path(state_dir, slug, clean)
     if resume and state_path.is_file():

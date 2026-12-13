@@ -338,16 +338,24 @@ class T4GuardTest(unittest.TestCase):
             self.assertTrue(r1["ok"])
             publish_check_run("haigeerlab/demo", head, r1, runner=rec_runner)
 
-            # Approval comment deleted -> re-evaluation publishes failure with same check name & head_sha
+            # Approval comment deleted -> PATCH existing check run ID in place with failure
             snap2 = make_snapshot(base, head_sha=head, comments=[])
             r2 = evaluate_t4_guard(snap2)
             self.assertFalse(r2["ok"])
-            publish_check_run("haigeerlab/demo", head, r2, runner=rec_runner)
+            patched_cmds = []
+            publish_check_run(
+                "haigeerlab/demo",
+                head,
+                r2,
+                lookup_fn=lambda _r, _h: 777,
+                runner=lambda cmd, raw: patched_cmds.append((cmd, _json.loads(raw))),
+            )
 
-            self.assertEqual(published[0]["name"], published[1]["name"])
-            self.assertEqual(published[0]["head_sha"], published[1]["head_sha"])
+            self.assertEqual(published[0]["name"], patched_cmds[0][1]["name"])
             self.assertEqual(published[0]["conclusion"], "success")
-            self.assertEqual(published[1]["conclusion"], "failure")
+            self.assertIn("check-runs/777", patched_cmds[0][0][2])
+            self.assertEqual(patched_cmds[0][0][4], "PATCH")
+            self.assertEqual(patched_cmds[0][1]["conclusion"], "failure")
 
 
 if __name__ == "__main__":

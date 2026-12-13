@@ -31,6 +31,9 @@ class LifecycleError(ValueError):
     """Raised when lifecycle operation parameters or repository state are invalid."""
 
 
+PRE_V2_BASELINE_SHA = "b34560f8d398cd946f2fc3f0cd7526d336f59a01"
+
+
 def default_hub_sha() -> str | None:
     target = HUB_ROOT / "standard-target.json"
     if not target.is_file():
@@ -40,13 +43,15 @@ def default_hub_sha() -> str | None:
     except (OSError, json.JSONDecodeError):
         return None
     sha = str((data or {}).get("hub_target") or "").strip()
-    return sha if SHA40_RE.fullmatch(sha) else None
+    if not SHA40_RE.fullmatch(sha) or sha == PRE_V2_BASELINE_SHA:
+        return None
+    return sha
 
 
 def _validate_sha(hub_sha: str | None) -> str:
     sha = (hub_sha or default_hub_sha() or "").strip()
     if not SHA40_RE.fullmatch(sha):
-        raise LifecycleError(f"hub_sha 必须为 40 位小写十六进制 SHA：{hub_sha!r}")
+        raise LifecycleError("请显式传入 40 位 --hub-sha（当前 standard-target.json 尚未升级到含 t4-guard 的发布基线）")
     return sha
 
 

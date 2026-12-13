@@ -151,6 +151,35 @@ class GitHubForgeAdapter:
                 if expected_wf not in called_targets:
                     checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未调用预期的 {expected_wf}（实际为 {sorted(called_targets)}）"})
                     continue
+                if rel == ".github/workflows/t4-guard.yml":
+                    on_blk = doc.get("on") if isinstance(doc, dict) else None
+                    if not isinstance(on_blk, dict):
+                        checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少有效 on: 触发器配置"})
+                        continue
+                    req_events = {
+                        "pull_request": {"synchronize", "auto_merge_enabled"},
+                        "pull_request_review": {"submitted", "dismissed"},
+                        "issue_comment": {"created", "edited", "deleted"},
+                    }
+                    missing_ev: list[str] = []
+                    for ev_name, req_types in req_events.items():
+                        ev_cfg = on_blk.get(ev_name)
+                        if not isinstance(ev_cfg, dict):
+                            missing_ev.append(ev_name)
+                        else:
+                            ev_types = set(ev_cfg.get("types") or []) if isinstance(ev_cfg.get("types"), list) else set()
+                            if not req_types.issubset(ev_types):
+                                missing_ev.append(f"{ev_name}({','.join(sorted(req_types - ev_types))})")
+                    if missing_ev:
+                        checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少关键 T4 触发器：{', '.join(missing_ev)}"})
+                        continue
+                    disabled_jobs = [
+                        jid for jid, _ in hub_jobs
+                        if jobs[jid].get("if") is False or str(jobs[jid].get("if") or "").strip().lower() == "false"
+                    ]
+                    if disabled_jobs:
+                        checks.append({"id": cid, "status": "fail", "detail": f"{rel} 中调用 job 被条件禁用：{', '.join(disabled_jobs)}"})
+                        continue
             unique_refs = {ref for _, ref in hub_jobs}
             if len(unique_refs) > 1:
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel} 各 job SHA 不一致：{sorted(unique_refs)}"})

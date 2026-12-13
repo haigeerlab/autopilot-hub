@@ -214,7 +214,7 @@ class AutopilotConfigV2Test(unittest.TestCase):
 
     def test_legacy_repo_samples_equivalence_across_four_active_repos(self):
         tpl = r.load_templates()
-        # 1. Legacy omitting `extends` (like autopr risk-tiers without category) cannot silently adopt `plugin` category rules
+        # 1. Legacy omitting `extends` cannot migrate silently to `plugin`, BUT migrates 100% faithfully via `template: generic`
         with tempfile.TemporaryDirectory() as tmp:
             self._write(tmp, ".github/autopr/risk-tiers.json", '{"version": 1, "T4": ["orchestrator/token.py", "risk/templates.json"]}')
             self._write(
@@ -226,6 +226,19 @@ class AutopilotConfigV2Test(unittest.TestCase):
             )
             with self.assertRaises(ConfigError):
                 load_governance(tmp)
+
+            self._write(
+                tmp,
+                ".github/autopilot.yml",
+                "version: 1\nenabled: true\nmigration_mode: true\nprofile: lite\nforge: github\ntemplate: generic\n"
+                "takeover:\n  design: reviewer\n  merge: auto\n  release: human\n"
+                "risk:\n  T4:\n    - 'orchestrator/token.py'\n    - 'risk/templates.json'\n",
+            )
+            gov_gen = load_governance(tmp)
+            self.assertEqual(gov_gen["template"], "generic")
+            old_raw = r.read_repo_config(os.path.join(tmp, ".github/autopr/risk-tiers.json"))
+            new_raw = risk_config_from_governance(gov_gen)
+            self.assertEqual(r.risk_paths(tpl, old_raw), r.risk_paths(tpl, new_raw))
 
         # 2. Structural fidelity samples matching all active haigeerlab repos
         samples = {

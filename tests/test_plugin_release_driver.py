@@ -343,9 +343,12 @@ release:
             self.assertEqual(r_local["method"], "local")
             self.assertTrue((local_mkt / "plugins" / "demo" / "a.txt").exists())
 
+            git_mkt = Path(tmp) / "git_mkt"
+            git_mkt.mkdir()
+            subprocess.run(["git", "-C", str(git_mkt), "init", "-q"], check=True)
             git_cmds = []
             r_git = refresh_codex_marketplace(
-                {"source_type": "git", "path": str(tmp)},
+                {"source_type": "git", "path": str(git_mkt)},
                 runner=lambda cmd, cwd, env: git_cmds.append(cmd) or SimpleNamespace(returncode=0, stdout="ok", stderr=""),
             )
             self.assertEqual(r_git["method"], "git")
@@ -452,6 +455,70 @@ release:
             self.assertTrue(ready)
             self.assertEqual(attempts["n"], 3)
             self.assertEqual(detail, "ready")
+
+            # Source manifest valid (1.0.1), but installed AGY dir still has 1.0.0 -> fails verified=False
+            p_src = root / "plugins" / "demo" / ".antigravity-plugin"
+            p_src.mkdir(parents=True)
+            (p_src / "plugin.json").write_text('{"name": "demo", "version": "1.0.1"}', encoding="utf-8")
+            agy_inst = root / "agy_cache" / "demo" / ".antigravity-plugin"
+            agy_inst.mkdir(parents=True)
+            (agy_inst / "plugin.json").write_text('{"name": "demo", "version": "1.0.0"}', encoding="utf-8")
+            r_agy_stale = _default_host_installer(
+                "agy",
+                repo_dir=root,
+                version="1.0.1",
+                release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
+                which_fn=lambda name: f"/usr/bin/{name}",
+                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="{}", stderr=""),
+                agy_plugins_dir=root / "agy_cache",
+            )
+            self.assertFalse(r_agy_stale["installed"])
+            self.assertFalse(r_agy_stale["verified"])
+
+            # Local Codex marketplace blocks path traversal and src/dest overlap
+            bad_mkt = root / "mkt"
+            bad_mkt.mkdir()
+            src_local = root / "plugins" / "demo"
+            with self.assertRaises(ReleaseDriverError):
+                refresh_codex_marketplace({"source_type": "local", "path": str(bad_mkt), "plugin_name": "../escape", "plugin_src": str(src_local)})
+            with self.assertRaises(ReleaseDriverError):
+                refresh_codex_marketplace({"source_type": "local", "path": str(bad_mkt), "plugin_name": "demo", "plugin_src": str(bad_mkt / "plugins" / "demo")})
+
+            # Legacy custom path refuses to push tag pointing to unconfirmed commit
+            legacy_repo, leg_sha = init_plugin_repo(
+                tmp + "/leg_mismatch",
+                yml_text=YML_AUTO_CONFIRM.replace("enabled: true\n", "enabled: true\nmigration_mode: true\n").replace("mode: solo\n  driver: plugin\n", "mode: solo\n  driver: custom\n"),
+            )
+            (legacy_repo / ".github" / "autopr").mkdir(parents=True, exist_ok=True)
+            (legacy_repo / ".github" / "autopr" / "interface.yml").write_text(
+                "version: 1\nentries:\n  check:\n    run: 'echo check-ok'\n  release_prepare:\n    run: 'echo p'\n"
+                "  release_publish:\n    run: 'echo pub'\n  install_local:\n    run: 'echo in'\n"
+                "  verify_install:\n    run: 'echo v'\n  release_record:\n    run: 'echo r'\n",
+                encoding="utf-8",
+            )
+            _git(legacy_repo, "add", "-A")
+            _git(legacy_repo, "commit", "-m", "add legacy iface")
+            new_sha = _git(legacy_repo, "rev-parse", "HEAD")
+            (legacy_repo / "other.txt").write_text("older", encoding="utf-8")
+            _git(legacy_repo, "tag", "-a", "v1.0.1", "-m", "wrong target", leg_sha)
+            cf_leg = root / "cf_leg.json"
+            cf_leg.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": new_sha, "confirmed_by": "m", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+            leg_pushed = []
+            res_leg = run_solo(
+                legacy_repo,
+                "1.0.1",
+                repo_slug="haigeerlab/demo",
+                execute=True,
+                confirm_file=cf_leg,
+                runner=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                push_tag=lambda r, t: leg_pushed.append(t) or (True, "ok"),
+            )
+            self.assertFalse(res_leg["ok"])
+            self.assertEqual(res_leg["failed_step"], "push_tag")
+            self.assertEqual(leg_pushed, [])
 
 
 if __name__ == "__main__":
