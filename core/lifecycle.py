@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from adapters.forge import get_forge_adapter
-from adapters.forge.github import HUB_REF_RE, HUB_USES_RE
+from adapters.forge.github import _assert_no_symlink_path, apply_atomic_writes
 from adapters.project import get_project_adapter
 from checkup import yamlsub
 from core.config import (
@@ -617,7 +617,10 @@ def lifecycle_sync_pin(
     if gov:
         forge = gov["forge"]
     f_adapter = get_forge_adapter(forge)
-    updated = f_adapter.sync_pins(root, sha)
+    try:
+        updated = f_adapter.sync_pins(root, sha)
+    except (ValueError, OSError) as exc:
+        raise LifecycleError(str(exc)) from exc
     return {
         "ok": True,
         "command": "sync-pin",
@@ -647,27 +650,65 @@ def lifecycle_upgrade(
     f_adapter = get_forge_adapter(gov["forge"])
     actions: list[str] = []
 
-    if not dry_run:
-        updated_pins = f_adapter.sync_pins(root, resolved_sha)
-        actions.extend(f"sync-pin:{p}" for p in updated_pins)
+    skip_autopilot_rules = False
+    if f_adapter.name == "github" and not (root / ".github" / "workflows" / "autopilot-rules.yml").exists():
+        emb_state, emb_detail = f_adapter.inspect_embedded_rules_ci(root, expected_hub_sha=None)
+        if emb_state == "invalid":
+            raise LifecycleError(f".github/workflows/ci.yml 内嵌 rules 配置无效：{emb_detail}")
+        skip_autopilot_rules = emb_state == "valid"
+
+    planned_rewrites: list[tuple[Path, str, str]] = []
+    planned_creates: list[tuple[Path, str, str]] = []
+
+    expected_originals: dict[Path, bytes | None] = {}
+    if f_adapter.name == "github":
+        try:
+            planned_rewrites, expected_originals = f_adapter.plan_pin_sync_with_originals(root, resolved_sha)
+        except (ValueError, OSError) as exc:
+            raise LifecycleError(str(exc)) from exc
+        if skip_autopilot_rules:
+            ci_path = root / ".github" / "workflows" / "ci.yml"
+            ci_planned = next((nt for p, _, nt in planned_rewrites if p == ci_path), None)
+            if ci_planned is None:
+                try:
+                    ci_planned = ci_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise LifecycleError(f"读取 .github/workflows/ci.yml 失败：{exc}") from exc
+            ok_post, post_detail = f_adapter.validate_embedded_rules_text(ci_planned, expected_hub_sha=resolved_sha)
+            if not ok_post:
+                raise LifecycleError(f".github/workflows/ci.yml 升级计划未对齐目标 SHA：{post_detail}")
         for rel, content in f_adapter.render_caller_workflows(resolved_sha).items():
+            if skip_autopilot_rules and rel == ".github/workflows/autopilot-rules.yml":
+                continue
             wf = root / rel
+            try:
+                _assert_no_symlink_path(root, wf)
+            except ValueError as exc:
+                raise LifecycleError(str(exc)) from exc
             if not wf.exists():
-                wf.parent.mkdir(parents=True, exist_ok=True)
-                wf.write_text(content, encoding="utf-8")
-                actions.append(f"create:{rel}")
-    else:
-        wf_dir = root / ".github" / "workflows"
+                planned_creates.append((wf, rel, content))
+                expected_originals[wf] = None
+
+    actions = [f"sync-pin:{rel}" for _, rel, _ in planned_rewrites] + [f"create:{rel}" for _, rel, _ in planned_creates]
+
+    if not dry_run:
         if f_adapter.name == "github":
-            for rel in f_adapter.managed_workflow_relpaths:
-                if not (root / rel).exists():
+            write_batch = [(path, new_text) for path, _, new_text in planned_rewrites] + [
+                (wf, content) for wf, _, content in planned_creates
+            ]
+            try:
+                apply_atomic_writes(write_batch, root=root, expected_originals=expected_originals)
+            except (ValueError, OSError) as exc:
+                raise LifecycleError(str(exc)) from exc
+        else:
+            updated_pins = f_adapter.sync_pins(root, resolved_sha)
+            actions.extend(f"sync-pin:{p}" for p in updated_pins)
+            for rel, content in f_adapter.render_caller_workflows(resolved_sha).items():
+                wf = root / rel
+                if not wf.exists():
+                    wf.parent.mkdir(parents=True, exist_ok=True)
+                    wf.write_text(content, encoding="utf-8")
                     actions.append(f"create:{rel}")
-            if wf_dir.is_dir():
-                for path in sorted(wf_dir.glob("*.y*ml")):
-                    text = path.read_text(encoding="utf-8")
-                    pins = {m.group(2) for m in HUB_USES_RE.finditer(text)} | {m.group(2) for m in HUB_REF_RE.finditer(text)}
-                    if pins and pins != {resolved_sha}:
-                        actions.append(f"sync-pin:{path.relative_to(root).as_posix()}")
 
     return {
         "ok": True,

@@ -678,6 +678,593 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertIn("unknown", c_rec["detail"])
             self.assertIn("绝不假报绿", c_rec["detail"])
 
+    def test_embedded_rules_in_ci_yml_and_sync_pin(self) -> None:
+        from core.lifecycle import LifecycleError, lifecycle_doctor, lifecycle_init, lifecycle_sync_pin, lifecycle_upgrade
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "embedded_repo"
+            repo.mkdir()
+            lifecycle_init(repo, forge="github", template="service", hub_sha=SHA_A)
+            # Remove standalone autopilot-rules.yml and embed rules job inside ci.yml + checkout pins in ci.yml & release-tag.yml
+            (repo / ".github" / "workflows" / "autopilot-rules.yml").unlink()
+            extra_ref = SHA_A + "abcde"  # 45 chars > 40: must NOT be truncated or rewritten
+            ci_yml = (
+                "name: CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    types: [opened, synchronize, reopened, edited]\n"
+                "  push:\n"
+                "    branches: [main]\n"
+                "permissions: {}\n"
+                "jobs:\n"
+                "  lint:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - name: Check out autopilot-hub (reversed key order + comment)\n"
+                "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                "        with:\n"
+                f"          ref: '{SHA_A}' # keep comment\n"
+                "          fetch-depth: 0\n"
+                "          repository: haigeerlab/autopilot-hub\n"
+                "      - name: Unrelated action with hub_ref input\n"
+                "        uses: some/other-action@v1\n"
+                "        with:\n"
+                f"          hub_ref: {SHA_A}\n"
+                f"          ref: {extra_ref}\n"
+                "      - name: Decoy checkout in block scalar\n"
+                "        run: |\n"
+                "          repository: haigeerlab/autopilot-hub\n"
+                f"          ref: {SHA_A}\n"
+                "  rules:\n"
+                "    if: github.event_name == 'pull_request'\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_A}\n"
+                "      mode: report\n"
+            )
+            release_yml = (
+                "name: release-tag\n"
+                "on:\n"
+                "  push:\n"
+                "    tags: ['v*']\n"
+                "jobs:\n"
+                "  release-tag:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "        with:\n"
+                "          repository: haigeerlab/autopilot-hub\n"
+                f"          ref: {SHA_A}\n"
+                "          path: .hub\n"
+                "      - name: Non-hub action with hub_ref input\n"
+                "        uses: some/helper@v2\n"
+                "        with:\n"
+                f"          hub_ref: {SHA_A}\n"
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_yml, encoding="utf-8")
+            (repo / ".github" / "workflows" / "release-tag.yml").write_text(release_yml, encoding="utf-8")
+
+            doc_ok = lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")
+            self.assertTrue(doc_ok["ok"], doc_ok)
+            self.assertEqual(
+                next(c for c in doc_ok["checks"] if c["id"] == "forge:autopilot-rules")["status"],
+                "ok",
+            )
+
+            up_dry_same = lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=True)
+            self.assertFalse(up_dry_same["changed"], up_dry_same)
+            self.assertNotIn("create:.github/workflows/autopilot-rules.yml", up_dry_same["actions"])
+
+            up_dry_new = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=True)
+            self.assertTrue(up_dry_new["changed"])
+            self.assertIn("sync-pin:.github/workflows/ci.yml", up_dry_new["actions"])
+            self.assertIn("sync-pin:.github/workflows/release-tag.yml", up_dry_new["actions"])
+            self.assertIn("sync-pin:.github/workflows/t4-guard.yml", up_dry_new["actions"])
+            self.assertNotIn("create:.github/workflows/autopilot-rules.yml", up_dry_new["actions"])
+
+            # Execute real upgrade (dry_run=False) -> updates pins, does NOT create duplicate autopilot-rules.yml
+            up_exec = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertTrue(up_exec["changed"])
+            self.assertFalse((repo / ".github" / "workflows" / "autopilot-rules.yml").exists())
+            self.assertNotIn("create:.github/workflows/autopilot-rules.yml", up_exec["actions"])
+            self.assertTrue(lifecycle_doctor(repo, expected_hub_sha=SHA_B, codex_config_path=Path(tmp) / "none")["ok"])
+
+            # Verify sync-pin precision (only Hub caller + Hub checkout updated; decoys/unrelated hub_ref/long ref untouched)
+            sync_res = lifecycle_sync_pin(repo, hub_sha=SHA_A)
+            self.assertEqual(
+                sorted(sync_res["updated"]),
+                [
+                    ".github/workflows/ci.yml",
+                    ".github/workflows/release-tag.yml",
+                    ".github/workflows/t4-guard.yml",
+                ],
+            )
+            ci_after = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn(f"ref: '{SHA_A}' # keep comment", ci_after)
+            self.assertIn(f"rules.yml@{SHA_A}", ci_after)
+            self.assertIn(f"hub_ref: {SHA_A}\n      mode: report", ci_after)
+            self.assertIn(f"          hub_ref: {SHA_A}", ci_after)
+            self.assertIn(f"ref: {extra_ref}", ci_after)
+            self.assertNotIn(SHA_B, ci_after)
+            # Re-upgrade back to SHA_B so SHA_A in unrelated step stays untouched as proof against SHA_A leakage
+            lifecycle_sync_pin(repo, hub_sha=SHA_B)
+            ci_b = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn(f"ref: '{SHA_B}' # keep comment", ci_b)
+            self.assertIn(f"rules.yml@{SHA_B}", ci_b)
+            self.assertIn(f"      hub_ref: {SHA_B}\n      mode: report", ci_b)
+            self.assertIn(f"          hub_ref: {SHA_A}\n", ci_b)
+            self.assertIn(f"          ref: {extra_ref}\n", ci_b)
+            self.assertIn(f"        run: |\n          repository: haigeerlab/autopilot-hub\n          ref: {SHA_A}\n", ci_b)
+            rel_b = (repo / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8")
+            self.assertIn(f"          repository: haigeerlab/autopilot-hub\n          ref: {SHA_B}", rel_b)
+            self.assertIn(f"      - name: Non-hub action with hub_ref input\n        uses: some/helper@v2\n        with:\n          hub_ref: {SHA_A}", rel_b)
+
+            # Standalone bundled plugin CLI must match source behavior on embedded ci.yml
+            cli_path = ROOT / "plugins" / "autopilot" / "scripts" / "cli.py"
+            p_doc = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "doctor", "--repo", str(repo), "--expected-hub-sha", SHA_B, "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_doc.returncode, 0, p_doc.stdout + p_doc.stderr)
+            self.assertTrue(json.loads(p_doc.stdout)["repo_ok"])
+
+            # Negative fail-closed checks on embedded rules in ci.yml (doctor AND upgrade consistency)
+            def _assert_invalid_embedded(bad_ci_text: str, label: str) -> None:
+                (repo / ".github" / "workflows" / "ci.yml").write_text(bad_ci_text, encoding="utf-8")
+                doc_bad = lifecycle_doctor(repo, expected_hub_sha=SHA_B, codex_config_path=Path(tmp) / "none")
+                self.assertFalse(doc_bad["ok"], label)
+                self.assertEqual(
+                    next(c for c in doc_bad["checks"] if c["id"] == "forge:autopilot-rules")["status"],
+                    "fail",
+                    label,
+                )
+                for dr in (True, False):
+                    with self.assertRaises(LifecycleError, msg=f"{label} dry_run={dr}"):
+                        lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=dr)
+
+            # 1) Mismatched expected_hub_sha -> doctor fail
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_b, encoding="utf-8")
+            doc_bad_sha = lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")
+            self.assertFalse(doc_bad_sha["ok"])
+            self.assertEqual(
+                next(c for c in doc_bad_sha["checks"] if c["id"] == "forge:autopilot-rules")["status"],
+                "fail",
+            )
+
+            # 2) Disallowed `if` conditions (`false`, `${{ false }}`, branch restriction)
+            for cond in ("false", "${{ false }}", "github.base_ref == 'release'"):
+                _assert_invalid_embedded(
+                    ci_b.replace("if: github.event_name == 'pull_request'", f"if: {cond}"),
+                    f"bad-if:{cond}",
+                )
+
+            # 3) `needs:` dependency on rules job -> fail
+            _assert_invalid_embedded(
+                ci_b.replace("  rules:\n", "  rules:\n    needs: [lint]\n"),
+                "rules-needs",
+            )
+
+            # 4) Missing / excess permissions at top-level or rules job -> fail
+            _assert_invalid_embedded(
+                ci_b.replace("permissions: {}\n", "permissions: write-all\n"),
+                "top-permissions-write-all",
+            )
+            _assert_invalid_embedded(
+                ci_b.replace("permissions: {}\n", ""),
+                "top-permissions-missing",
+            )
+            _assert_invalid_embedded(
+                ci_b.replace("      contents: read\n", "      contents: write\n"),
+                "job-permissions-excess",
+            )
+            _assert_invalid_embedded(
+                ci_b.replace("      pull-requests: read\n", ""),
+                "job-permissions-missing-key",
+            )
+
+            # 5) pull_request with forbidden paths/branches-ignore filters -> fail
+            for flt in ("paths:\n      - 'src/**'", "branches-ignore:\n      - '**'"):
+                _assert_invalid_embedded(
+                    ci_b.replace("    types: [opened,", f"    {flt}\n    types: [opened,"),
+                    f"bad-filter:{flt}",
+                )
+
+            # 6) Prefix spoof (`rules.yml-fake`) does NOT count as valid embedded caller; cross-SHA upgrade plans creation
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                ci_b.replace("/rules.yml@", "/rules.yml-fake@"),
+                encoding="utf-8",
+            )
+            up_spoof = lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=True)
+            self.assertIn("create:.github/workflows/autopilot-rules.yml", up_spoof["actions"])
+
+            # 7) Matrix axis named `steps:` (non-job steps sequence) must NOT crash pin scanner
+            matrix_ci = (
+                "name: CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    types: [opened, synchronize, reopened, edited]\n"
+                "permissions: {}\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        steps:\n"
+                "          - lint\n"
+                "          - test\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                f"        with: {{ path: \"ref: {SHA_A},\", repository: haigeerlab/autopilot-hub, \"ref\": \"{SHA_A}\" }}\n"
+                "  rules:\n"
+                "    if: github.event_name == 'pull_request'\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                f"    with: {{ \"hub_ref\": \"{SHA_A}\", mode: report }}\n"
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(matrix_ci, encoding="utf-8")
+            up_flow_dry = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=True)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", up_flow_dry["actions"])
+            up_flow_exec = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", up_flow_exec["actions"])
+            ci_flow_after = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn(f'path: "ref: {SHA_A},"', ci_flow_after)
+            self.assertIn(f'"ref": "{SHA_B}"', ci_flow_after)
+            self.assertIn(f'"hub_ref": "{SHA_B}"', ci_flow_after)
+            self.assertTrue(lifecycle_doctor(repo, expected_hub_sha=SHA_B, codex_config_path=Path(tmp) / "none")["ok"])
+
+            # 8) Multiple rules jobs: second over-privileged rules job MUST NOT pass behind first compliant job
+            two_rules_ci = ci_b + (
+                "  rules_shadow:\n"
+                "    permissions:\n"
+                "      contents: write\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_B}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_B}\n"
+            )
+            _assert_invalid_embedded(two_rules_ci, "second-overprivileged-rules-job")
+
+            # 9) Double-quoted GitHub Actions expression literal ("pull_request") is invalid and MUST block
+            _assert_invalid_embedded(
+                ci_b.replace("if: github.event_name == 'pull_request'", 'if: github.event_name == "pull_request"'),
+                "double-quoted-event-name",
+            )
+
+            # 10) Legacy standalone autopilot-rules.yml without top-level `permissions: {}` remains accepted
+            legacy_repo = Path(tmp) / "legacy_standalone_rules"
+            legacy_repo.mkdir()
+            lifecycle_init(legacy_repo, forge="github", template="service", hub_sha=SHA_A)
+            standalone_rules = (
+                "name: autopilot-rules\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    types: [opened, synchronize]\n"
+                "jobs:\n"
+                "  rules:\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_A}\n"
+            )
+            (legacy_repo / ".github" / "workflows" / "autopilot-rules.yml").write_text(standalone_rules, encoding="utf-8")
+            self.assertTrue(lifecycle_doctor(legacy_repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")["ok"])
+
+            # 11) Entire job as single-line flow mapping (`rules: { ... }`) & step flow item (`- { ... }`)
+            #     must be diagnosed and rewritten atomically by both dry-run and real upgrade
+            lifecycle_sync_pin(repo, hub_sha=SHA_A)
+            flow_job_ci = (
+                "name: CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    types: [opened, synchronize, reopened, edited]\n"
+                "permissions: {}\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                f"      - {{ name: checkout, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: {{ path: \"ref: {SHA_A},\", repository: haigeerlab/autopilot-hub, \"ref\": \"{SHA_A}\" }} }}\n"
+                f"  rules: {{ if: \"github.event_name == 'pull_request'\", permissions: {{ contents: read, checks: write, pull-requests: read }}, uses: \"haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\", with: {{ \"hub_ref\": '{SHA_A}', mode: report }} }}\n"
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(flow_job_ci, encoding="utf-8")
+            self.assertTrue(lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")["ok"])
+            flow_job_dry = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=True)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", flow_job_dry["actions"])
+            flow_job_exec = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", flow_job_exec["actions"])
+            flow_ci_after = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn(f'path: "ref: {SHA_A},"', flow_ci_after)
+            self.assertIn(f'"ref": "{SHA_B}"', flow_ci_after)
+            self.assertIn(f'rules.yml@{SHA_B}"', flow_ci_after)
+            self.assertIn(f'"hub_ref": \'{SHA_B}\'', flow_ci_after)
+            self.assertTrue(lifecycle_doctor(repo, expected_hub_sha=SHA_B, codex_config_path=Path(tmp) / "none")["ok"])
+
+            # 12) Inline flow sequence `steps: [{ ... }]` rewrites Hub checkout ref while leaving unrelated step untouched
+            flow_steps_ci = (
+                "name: CI\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    types: [opened, synchronize, reopened, edited]\n"
+                "permissions: {}\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                f"    steps: [{{ name: checkout, uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1, with: {{ repository: haigeerlab/autopilot-hub, ref: {SHA_A} }} }}, {{ name: other, uses: some/action@v1, with: {{ ref: {SHA_A}, hub_ref: {SHA_A} }} }}]\n"
+                "  rules:\n"
+                "    if: github.event_name == 'pull_request'\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_A}\n"
+            )
+            lifecycle_sync_pin(repo, hub_sha=SHA_A)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(flow_steps_ci, encoding="utf-8")
+            fs_dry = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=True)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", fs_dry["actions"])
+            fs_exec = lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertIn("sync-pin:.github/workflows/ci.yml", fs_exec["actions"])
+            fs_after = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn(f"repository: haigeerlab/autopilot-hub, ref: {SHA_B}", fs_after)
+            self.assertIn(f"some/action@v1, with: {{ ref: {SHA_A}, hub_ref: {SHA_A} }}", fs_after)
+            self.assertTrue(lifecycle_doctor(repo, expected_hub_sha=SHA_B, codex_config_path=Path(tmp) / "none")["ok"])
+
+            # 13) If post-rewrite embedded validation fails, real upgrade MUST abort before writing OTHER workflows
+            t4_before = (repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8")
+            with mock.patch("adapters.forge.github.GitHubForgeAdapter.validate_embedded_rules_text", return_value=(False, "simulated-post-check-fail")):
+                for dr in (True, False):
+                    with self.assertRaises(LifecycleError, msg=f"atomic-abort dry_run={dr}"):
+                        lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=dr)
+            self.assertEqual((repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"), t4_before)
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), fs_after)
+
+            # 14) Unparseable workflow mentioning autopilot-hub MUST abort dry-run, upgrade, and sync-pin atomically
+            #     without touching earlier workflows (like t4-guard.yml), whereas unrelated unparseable workflows do not block
+            bad_hub_wf = repo / ".github" / "workflows" / "z-custom-hub.yml"
+            bad_hub_text = (
+                "name: custom-hub\n"
+                "on: [push]\n"
+                "jobs:\n"
+                "  custom:\n"
+                "    runs-on: [\n"
+                "      ubuntu-latest\n"
+                "    ]\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                "          repository: haigeerlab/autopilot-hub\n"
+                f"          ref: {SHA_A}\n"
+            )
+            bad_hub_wf.write_text(bad_hub_text, encoding="utf-8")
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError, msg=f"unparseable-hub-wf dry_run={dr}"):
+                    lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=dr)
+            with self.assertRaises(LifecycleError):
+                lifecycle_sync_pin(repo, hub_sha=SHA_A)
+            self.assertEqual((repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"), t4_before)
+            self.assertEqual(bad_hub_wf.read_text(encoding="utf-8"), bad_hub_text)
+            bad_hub_wf.unlink()
+
+            unrelated_wf = repo / ".github" / "workflows" / "z-unrelated.yml"
+            unrelated_wf.write_text(
+                "name: unrelated\non: [push]\njobs:\n  u:\n    runs-on: [\n      ubuntu-latest\n    ]\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=True)["ok"])
+            self.assertTrue(lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=False)["ok"])
+            self.assertEqual(lifecycle_sync_pin(repo, hub_sha=SHA_B)["ok"], True)
+            unrelated_wf.unlink()
+
+            # 15) Failure on second target during batch write MUST atomically roll back earlier replaced workflows
+            lifecycle_sync_pin(repo, hub_sha=SHA_A)
+            ci_snap = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            t4_snap = (repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8")
+            rel_snap = (repo / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8")
+            real_replace = os.replace
+            for op_name, fn in (
+                ("sync-pin", lambda: lifecycle_sync_pin(repo, hub_sha=SHA_B)),
+                ("upgrade", lambda: lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)),
+            ):
+                calls = {"n": 0}
+
+                def _fail_second_replace(src, dst, _calls=calls):
+                    _calls["n"] += 1
+                    if _calls["n"] == 2:
+                        raise OSError("simulated disk full on 2nd workflow")
+                    return real_replace(src, dst)
+
+                with mock.patch("adapters.forge.github.os.replace", side_effect=_fail_second_replace):
+                    with self.assertRaises(LifecycleError, msg=op_name):
+                        fn()
+                self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), ci_snap, op_name)
+                self.assertEqual((repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"), t4_snap, op_name)
+                self.assertEqual((repo / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8"), rel_snap, op_name)
+                self.assertEqual(list((repo / ".github" / "workflows").glob("*.tmp")), [], op_name)
+
+            # 15b) KeyboardInterrupt raised AFTER 2nd real `os.replace` completes MUST still roll back BOTH 1st and 2nd targets
+            calls_ki = {"n": 0}
+
+            def _interrupt_after_second_replace(src, dst):
+                calls_ki["n"] += 1
+                res = real_replace(src, dst)
+                if calls_ki["n"] == 2:
+                    raise KeyboardInterrupt("simulated SIGINT right after 2nd replace")
+                return res
+
+            with mock.patch("adapters.forge.github.os.replace", side_effect=_interrupt_after_second_replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), ci_snap)
+            self.assertEqual((repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"), t4_snap)
+            self.assertEqual((repo / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8"), rel_snap)
+            self.assertEqual(list((repo / ".github" / "workflows").glob("*.tmp")), [])
+
+            # 15c) Valid rules job alongside second rules job with illegal double-quoted `if` MUST fail doctor and upgrade
+            bad_coexist_ci = ci_snap + (
+                "  rules_shadow_bad_if:\n"
+                '    if: github.event_name == "pull_request"\n'
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_A}\n"
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(bad_coexist_ci, encoding="utf-8")
+            self.assertFalse(lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")["ok"])
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=dr)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_snap, encoding="utf-8")
+
+            # 15d) OSError raised during upgrade planning MUST convert to LifecycleError (both dry_run and execute)
+            with mock.patch("adapters.forge.github.GitHubForgeAdapter.plan_pin_sync_with_originals", side_effect=OSError("simulated missing file")):
+                for dr in (True, False):
+                    with self.assertRaises(LifecycleError):
+                        lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=dr)
+
+            # 15e) Coexisting valid rules job + rules job with `needs:` MUST fail doctor & upgrade
+            bad_needs_ci = ci_snap + (
+                "  rules_shadow_needs:\n"
+                "    needs: [missing_job]\n"
+                "    permissions:\n"
+                "      contents: read\n"
+                "      checks: write\n"
+                "      pull-requests: read\n"
+                f"    uses: haigeerlab/autopilot-hub/.github/workflows/rules.yml@{SHA_A}\n"
+                "    with:\n"
+                f"      hub_ref: {SHA_A}\n"
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(bad_needs_ci, encoding="utf-8")
+            self.assertFalse(lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")["ok"])
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=dr)
+
+            # 15f) Invalid UTF-8 bytes in embedded ci.yml MUST produce fail item in doctor & LifecycleError in upgrade
+            (repo / ".github" / "workflows" / "ci.yml").write_bytes(b"\xff\xfeinvalid-utf8")
+            doc_utf8 = lifecycle_doctor(repo, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")
+            self.assertFalse(doc_utf8["ok"])
+            self.assertEqual(next(c for c in doc_utf8["checks"] if c["id"] == "forge:autopilot-rules")["status"], "fail")
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_A, dry_run=dr)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_snap, encoding="utf-8")
+
+            # 15g) External edit between plan/staging and atomic commit MUST abort without overwriting user edit
+            from adapters.forge.github import apply_atomic_writes
+            concurrent_marker = ci_snap + "# concurrent user edit\n"
+
+            def _tamper_before_write(batch, **kwargs):
+                (repo / ".github" / "workflows" / "ci.yml").write_text(concurrent_marker, encoding="utf-8")
+                return apply_atomic_writes(batch, **kwargs)
+
+            with mock.patch("core.lifecycle.apply_atomic_writes", side_effect=_tamper_before_write):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), concurrent_marker)
+            self.assertEqual((repo / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"), t4_snap)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_snap, encoding="utf-8")
+
+            # Also verify post-staging / pre-2nd-replace CAS tamper rolls back 1st file and preserves 2nd user edit
+            rel_marker = rel_snap + "# late external edit\n"
+            late_state = {"calls": 0}
+
+            def _tamper_between_first_and_second_replace(src, dst):
+                late_state["calls"] += 1
+                res = real_replace(src, dst)
+                if late_state["calls"] == 1:
+                    (repo / ".github" / "workflows" / "release-tag.yml").write_text(rel_marker, encoding="utf-8")
+                return res
+
+            with mock.patch("adapters.forge.github.os.replace", side_effect=_tamper_between_first_and_second_replace):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), ci_snap)
+            self.assertEqual((repo / ".github" / "workflows" / "release-tag.yml").read_text(encoding="utf-8"), rel_marker)
+            (repo / ".github" / "workflows" / "release-tag.yml").write_text(rel_snap, encoding="utf-8")
+
+            # 16) Uncommitted temp cleanup failure must NOT block rollback, and rollback failure MUST be reported honestly
+            calls_rb = {"n": 0}
+
+            def _fail_second_and_rollback(src, dst):
+                calls_rb["n"] += 1
+                if calls_rb["n"] in (2, 3):  # 2nd target replace + rollback replace both fail
+                    raise OSError("simulated double failure")
+                return real_replace(src, dst)
+
+            with mock.patch("adapters.forge.github.os.replace", side_effect=_fail_second_and_rollback):
+                with self.assertRaises(LifecycleError) as cm_rb_fail:
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=False)
+            self.assertIn("回滚失败", str(cm_rb_fail.exception))
+            self.assertNotIn("已回滚全部已写入文件", str(cm_rb_fail.exception))
+            (repo / ".github" / "workflows" / "ci.yml").write_text(ci_snap, encoding="utf-8")
+            (repo / ".github" / "workflows" / "t4-guard.yml").write_text(t4_snap, encoding="utf-8")
+            (repo / ".github" / "workflows" / "release-tag.yml").write_text(rel_snap, encoding="utf-8")
+
+            def _fail_temp_unlink(self_path, *args, **kwargs):
+                raise OSError("simulated unlink permission denied")
+
+            def _fail_second_only(src, dst, _c={"n": 0}):
+                _c["n"] += 1
+                if _c["n"] == 2:
+                    raise OSError("simulated write fail")
+                return real_replace(src, dst)
+
+            with mock.patch("adapters.forge.github.os.replace", side_effect=_fail_second_only):
+                with mock.patch("adapters.forge.github.Path.unlink", new=_fail_temp_unlink):
+                    with self.assertRaises(LifecycleError) as cm_unlink:
+                        lifecycle_sync_pin(repo, hub_sha=SHA_B)
+            self.assertIn("已回滚全部已写入文件", str(cm_unlink.exception))
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), ci_snap)
+            for stray in (repo / ".github" / "workflows").glob("*.tmp"):
+                stray.unlink()
+
+            # 17) Symlinked workflow (live or broken) MUST be rejected before any write
+            ext_target = Path(tmp) / "outside_target.yml"
+            ext_target.write_text(t4_snap, encoding="utf-8")
+            t4_path = repo / ".github" / "workflows" / "t4-guard.yml"
+            t4_path.unlink()
+            t4_path.symlink_to(ext_target)
+            with self.assertRaises(LifecycleError):
+                lifecycle_sync_pin(repo, hub_sha=SHA_B)
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=dr)
+            self.assertTrue(t4_path.is_symlink())
+            self.assertEqual(ext_target.read_text(encoding="utf-8"), t4_snap)
+            self.assertEqual((repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"), ci_snap)
+
+            # 18) Symlinked `.github/workflows` parent dir MUST also be rejected before any write
+            t4_path.unlink()
+            t4_path.write_text(t4_snap, encoding="utf-8")
+            ext_wf_dir = Path(tmp) / "outside_workflows_dir"
+            ext_wf_dir.mkdir()
+            (ext_wf_dir / "t4-guard.yml").write_text(t4_snap, encoding="utf-8")
+            shutil.rmtree(repo / ".github" / "workflows")
+            (repo / ".github" / "workflows").symlink_to(ext_wf_dir)
+            with self.assertRaises(LifecycleError):
+                lifecycle_sync_pin(repo, hub_sha=SHA_B)
+            for dr in (True, False):
+                with self.assertRaises(LifecycleError):
+                    lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=dr)
+            self.assertEqual((ext_wf_dir / "t4-guard.yml").read_text(encoding="utf-8"), t4_snap)
+
 
 if __name__ == "__main__":
     unittest.main()
