@@ -12,8 +12,12 @@
 |---|---|---|
 | hub-auto-merge | 总账能力图第 2 行：合并前验证通过后由 hub 写 `autopilot/verified`、打开 GitHub 自动合并（检查已全绿时直接合并）；本机 `watch` 盯 CI；T4 不打开；CI 变红按三种分；主干变红时停下、收紧、通知，不自动撤回；等太久就停下告诉用户；风险分级按 R4 改 | — |
 | hub-release | 总账能力图第 3 行：主干 CI 通过后发版：读需求确认时的提前授权，有就直接发（步骤清单写进汇报），没有或已作废（出现 T4、要升主版本号）就列出清单停下等确认；之后自动走完到本机安装验证；版本 tag 由 hub 用 App 身份推（用户选 A）；已发出的版本有问题时通知用户、不自动撤回；失败或等太久时停下 | hub-auto-merge |
+| autopilot-config-v2 | 收敛双文件正交配置：基于 `checkup/yamlsub.py` 解析 `.github/autopilot.yml` / `.gitlab/autopilot.yml`，实现 `enabled: false` 短路、`takeover` 严序合并、`migration_mode` 等价校验与旧 `.github/autopr/*` 兼容层 | hub-release |
+| t4-guard | `WORKFLOW-LITE` 下 T4 防自放权 CI 硬护栏：`rules/t4_guard.py` 与 `.github/workflows/t4-guard.yml`，实现 `anti-mistake`/`strict-separation` 双档、六元组快照绑定、全事件无过滤重算、`base_ref_changed` 失效与 `auto_merge` 阻断 | autopilot-config-v2 |
+| plugin-release-driver | 通用插件发版驱动 `pipeline/drivers/plugin_driver.py`：取代 4 仓重复 `autopilot_release.py`，强制 `prepare`/`auto-confirm` 权限与独立确认凭证、受控 `hooks`、附注 tag 解引用对账、逐宿主 `--resume` 恢复及 Codex `local` marketplace 刷新修复 | autopilot-config-v2 |
+| autopilot-plugin-cli | 三宿主插件外壳 `plugins/autopilot/` 与生命周期 CLI：提供 `rules/AGENTS.md`、Claude/Codex `SessionStart` 协议注入、`core/lifecycle.py`（`init`/`doctor`/`upgrade`/`sync-pin`/`teardown`）、GitHub/GitLab(`manual-only`) 适配器及 `legacy/` 隔离声明 | t4-guard, plugin-release-driver |
 
-Build order: hub-auto-merge → hub-release
+Build order: hub-auto-merge → hub-release → autopilot-config-v2 → t4-guard → plugin-release-driver → autopilot-plugin-cli
 
 <!-- 总账能力图第 9 行 hub-cleanup 开工时再加。 -->
 

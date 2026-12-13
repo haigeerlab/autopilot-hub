@@ -112,13 +112,14 @@ def _default_runner(cmd, cwd, env):
         return SimpleNamespace(returncode=1, stdout="", stderr=str(error))
 
 
-def _default_push_tag(root, tag):
-    """Push `refs/tags/<tag>` to `origin` when configured; skip cleanly if no origin remote."""
+def _default_push_tag(root, tag, *, refspec=None):
+    """Push `refs/tags/<tag>` (or pinned `oid:refs/tags/<tag>`) to `origin` when configured."""
     try:
         if not _has_origin_remote(root):
             return True, "no-origin-skipped"
+        target_ref = refspec or f"refs/tags/{tag}"
         proc = subprocess.run(
-            ["git", "-C", str(root), "push", "origin", f"refs/tags/{tag}"],
+            ["git", "-C", str(root), "push", "origin", target_ref],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -173,9 +174,14 @@ def run_solo(
     repo_dir,
     version,
     *,
+    repo_slug=None,
     execute=False,
     skip_check=False,
     wait_release_sec=600,
+    confirm_file=None,
+    resume=False,
+    state_dir=None,
+    codex_marketplace=None,
     runner=None,
     push_tag=None,
     wait_release=None,
@@ -185,9 +191,62 @@ def run_solo(
     root = Path(repo_dir).resolve()
     if not root.is_dir():
         raise SoloReleaseError(f"仓库目录不存在：{root}")
+    confirmed_target = None
+    from core.config import ConfigError, GOVERNANCE_FILES, effective_takeover, load_governance
+    if any((root / rel).exists() for rel in GOVERNANCE_FILES.values()):
+        from pipeline.drivers.plugin_driver import (
+            ReleaseDriverError,
+            _verify_confirm_file,
+            run_plugin_release,
+        )
+        try:
+            gov = load_governance(root)
+        except ConfigError as exc:
+            raise SoloReleaseError(str(exc)) from exc
+        if not isinstance(gov, dict) or gov.get("enabled") is False:
+            raise SoloReleaseError("autopilot 已在治理配置中禁用（enabled: false）")
+        rel_cfg = gov.get("release") or {}
+        if rel_cfg.get("mode") == "none":
+            raise SoloReleaseError("release.mode=none 已关闭 solo-release 自动发版链")
+        if rel_cfg.get("mode") == "solo" and rel_cfg.get("driver", "plugin") == "plugin":
+            push_adapter = (lambda _r, tag, _sha: push_tag(_r, tag)) if push_tag else None
+            try:
+                return run_plugin_release(
+                    root,
+                    version,
+                    repo_slug=repo_slug,
+                    execute=execute,
+                    skip_check=skip_check,
+                    wait_release_sec=wait_release_sec,
+                    confirm_file=confirm_file,
+                    resume=resume,
+                    state_dir=state_dir,
+                    codex_marketplace=codex_marketplace,
+                    runner=runner,
+                    push_tag=push_adapter,
+                    wait_release=wait_release,
+                    notifier=notifier,
+                )
+            except ReleaseDriverError as exc:
+                raise SoloReleaseError(str(exc)) from exc
+        # Legacy/custom fallback under governance YAML: still enforce effective strict-min permission
+        takeover = effective_takeover(root)
+        rel_perm = takeover.get("release", "human")
+        if execute:
+            if rel_perm in ("human", "prepare"):
+                raise SoloReleaseError(f"有效 takeover.release={rel_perm} 禁止在兼容路径执行完整发版")
+            if rel_perm == "auto-confirm":
+                clean_ver, _ = normalize_version(version)
+                confirmed_target = _resolve_target_sha(root)
+                try:
+                    _verify_confirm_file(confirm_file, root, repo_slug or root.name, clean_ver, confirmed_target)
+                except ReleaseDriverError as exc:
+                    raise SoloReleaseError(str(exc)) from exc
     clean, tag = normalize_version(version)
     steps = load_steps(root, skip_check=skip_check)
     target = _resolve_target_sha(root)
+    if confirmed_target is not None and target != confirmed_target:
+        raise SoloReleaseError(f"检出 HEAD（{target}）已偏离授权凭证绑定的目标提交（{confirmed_target}）")
     if not execute:
         return {
             "ok": True,
@@ -229,7 +288,54 @@ def run_solo(
             }
         completed.append(step["id"])
         if step["id"] == "release_publish":
-            pushed, push_detail = push_fn(root, tag)
+            tag_oid = None
+            tag_chk = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if confirmed_target is not None:
+                deref = (tag_chk.stdout or "").strip() if tag_chk.returncode == 0 else ""
+                oid_proc = subprocess.run(
+                    ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                tag_oid = (oid_proc.stdout or "").strip() if oid_proc.returncode == 0 else ""
+                if not (SHA_RE.fullmatch(deref) and deref == confirmed_target and SHA_RE.fullmatch(tag_oid)):
+                    return {
+                        "ok": False,
+                        "mode": "execute",
+                        "version": clean,
+                        "tag": tag,
+                        "target": target,
+                        "repo_dir": str(root),
+                        "completed_steps": completed,
+                        "failed_step": "push_tag",
+                        "returncode": 1,
+                        "detail": f"tag {tag} 未解析为已确认提交 {confirmed_target}（实际为 {deref or 'unresolvable'}），拒绝推送",
+                    }
+            elif tag_chk.returncode == 0:
+                deref = (tag_chk.stdout or "").strip()
+                if SHA_RE.fullmatch(deref) and deref != target:
+                    return {
+                        "ok": False,
+                        "mode": "execute",
+                        "version": clean,
+                        "tag": tag,
+                        "target": target,
+                        "repo_dir": str(root),
+                        "completed_steps": completed,
+                        "failed_step": "push_tag",
+                        "returncode": 1,
+                        "detail": f"tag {tag} 解引用提交 {deref} 与目标 {target} 不一致，拒绝推送",
+                    }
+            if tag_oid and push_fn is _default_push_tag:
+                pushed, push_detail = _default_push_tag(root, tag, refspec=f"{tag_oid}:refs/tags/{tag}")
+            else:
+                pushed, push_detail = push_fn(root, tag)
             if not pushed:
                 return {
                     "ok": False,

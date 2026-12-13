@@ -22,10 +22,7 @@ import os
 import re
 import sys
 
-if __package__ in (None, ""):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from admission.decide import glob_match  # noqa: E402
+from admission.decide import glob_match
 
 TIERS = ("T0", "T1", "T2", "T3", "T4")
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.json")
@@ -243,7 +240,10 @@ def classify(files, templates, config=None, verified=()):
     reasons.append(f"最高的文件档 {tier}（{top['file']}：{top['rule']}）")
 
     tests = templates["test_files"]
-    is_test = lambda name: any_match(tests, name) is not None  # noqa: E731
+
+    def is_test(name):
+        return any_match(tests, name) is not None
+
     non_test = [f for f in files if not is_test(f["filename"])]
     lines = sum((f.get("additions") or 0) + (f.get("deletions") or 0) for f in non_test)
     b = templates["bumps"]
@@ -321,7 +321,12 @@ def risk_paths_text(templates, config=None):
 
 
 def read_repo_config_at(root):
-    """The repo's risk config from a checkout: .yml first, then .json; None when neither exists."""
+    """The repo's risk config from a checkout: v2 governance YAML first, then autopr .yml/.json."""
+    if root:
+        from core.config import GOVERNANCE_FILES, load_governance, risk_config_from_governance
+        if any(os.path.exists(os.path.join(root, rel)) for rel in GOVERNANCE_FILES.values()):
+            gov = load_governance(root)
+            return risk_config_from_governance(gov) if gov is not None else None
     yml, js = (os.path.join(root, rel) for rel in REPO_CONFIGS)
     if os.path.exists(yml):
         return read_repo_config_yml(yml)

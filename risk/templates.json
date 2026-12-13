@@ -4,6 +4,7 @@
   "common": {
     "T4": [
       ".github/workflows/**",
+      ".github/autopilot.yml", ".gitlab/autopilot.yml",
       ".claude-plugin/**", ".codex-plugin/**", ".antigravity-plugin/**", "package.json", "pyproject.toml", "RELEASING.md",
       ".github/autopr/**", "*.pem", "**/*.pem", ".env*",
       ".agent/config.json", "audit/baselines.json", "release-limits.json", "bot-identity.json", "standard-target.json"
@@ -55,6 +56,14 @@
       "T2": ["src/**", "packages/**", "apps/**"],
       "T1": ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"],
       "T0": ["docs/**", "apps/docs/**"]
+    },
+    "service": {
+      "default": "T2",
+      "T4": ["**/auth/**", "**/migrations/**", "**/secrets/**", ".env*", "**/.env*", "Dockerfile*", "**/Dockerfile*"],
+      "T3": ["api/**", "proto/**", "**/schema.*", "src/config/**"],
+      "T2": ["src/**", "cmd/**", "internal/**", "pkg/**"],
+      "T1": ["test/**", "tests/**", "**/*_test.*"],
+      "T0": ["docs/**"]
     },
     "content": {
       "default": "T2",

@@ -1,0 +1,10 @@
+{
+  "autopilot": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 -B ./hooks/session-protocol.py"
+      }
+    ]
+  }
+}

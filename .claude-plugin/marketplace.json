@@ -1,0 +1,15 @@
+{
+  "name": "autopilot-marketplace",
+  "owner": {
+    "name": "haigeerlab"
+  },
+  "description": "Policy in Plugin, Config in Repo, Guard in GitHub/GitLab — autopilot 跨宿主插件市场。",
+  "plugins": [
+    {
+      "name": "autopilot",
+      "source": "./plugins/autopilot",
+      "version": "0.1.0",
+      "description": "在 Claude Code、Codex 与 Antigravity（AGY）中提供统一的 autopilot 策略注入、生命周期管理、T4 护栏与插件发版能力。"
+    }
+  ]
+}

@@ -39,6 +39,7 @@ if __package__ in (None, ""):
 from admission import decide as d
 from checkup import workflow
 from checkup import yamlsub
+from core import lifecycle
 from degrade.run import ApiError, NotFound, parse_pages
 from orchestrator import batch, flow, report, token as tokens, watch
 from orchestrator.state import StateCorruptError, StateLockedError, WatchState
@@ -2020,31 +2021,42 @@ def solo_release_command(args):
         print(f"autopilot: 找不到 {args.repo} 的本地检出（请传 --checkout 或写入 ~/.autopilot/config.json checkouts）",
               file=sys.stderr)
         return 2
+    extra = {}
+    if getattr(args, "confirm_file", None):
+        extra["confirm_file"] = args.confirm_file
+    if getattr(args, "resume", False):
+        extra["resume"] = True
+    if getattr(args, "codex_marketplace", None):
+        extra["codex_marketplace"] = args.codex_marketplace
     try:
         result = solo.run_solo(
             checkout,
             args.version,
+            repo_slug=args.repo,
             execute=args.execute,
             skip_check=args.skip_check,
             wait_release_sec=args.wait_sec,
+            **extra,
         )
     except solo.SoloReleaseError as error:
         print(f"autopilot: solo-release 参数或契约无效：{error}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif result["mode"] == "dry-run":
+    elif result.get("mode") == "dry-run":
         print(f"autopilot solo-release {args.repo} ({result['tag']}) dry-run：")
         for step in result["steps"]:
-            print(f"  会执行 {step['id']}: {step['command']}")
+            print(f"  会执行 {step['id']}: {step.get('command', '[' + step['id'] + ']')}")
         print(f"  完成后提醒：{result['notice']}")
-    elif result["ok"]:
+    elif result.get("mode") == "prepare-only":
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) prepare-only：{result.get('detail', '')}")
+    elif result.get("ok"):
         print(f"autopilot solo-release {args.repo} ({result['tag']}) 完成：{', '.join(result['completed_steps'])}")
         print(f"  {result['notice']}")
     else:
-        print(f"autopilot solo-release {args.repo} ({result['tag']}) 在 {result['failed_step']} 失败"
-              f"（退出码 {result['returncode']}）：{result['detail']}", file=sys.stderr)
-    return 0 if result["ok"] else 1
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) 在 {result.get('failed_step', 'unknown')} 失败"
+              f"（退出码 {result.get('returncode', 1)}）：{result.get('detail', '')}", file=sys.stderr)
+    return 0 if result.get("ok") else 1
 
 
 def report_command(args):
@@ -2130,6 +2142,51 @@ def authorize_command(args):
     return 0
 
 
+def lifecycle_command(args):
+    if args.checkout:
+        target = args.checkout
+    elif getattr(args, "repo", None):
+        target = LocalIO.checkout_of(args.repo)
+        if not target:
+            print(f"autopilot: 找不到 {args.repo} 的本地检出（请传 --checkout 或写入 ~/.autopilot/config.json checkouts）",
+                  file=sys.stderr)
+            return 2
+    else:
+        target = "."
+    try:
+        if args.cmd == "init":
+            res = lifecycle.lifecycle_init(
+                target,
+                forge=args.forge,
+                template=args.template,
+                profile=args.profile,
+                hub_sha=args.hub_sha,
+                force=args.force,
+            )
+        elif args.cmd == "doctor":
+            res = lifecycle.lifecycle_doctor(target, expected_hub_sha=args.expected_hub_sha)
+        elif args.cmd == "upgrade":
+            res = lifecycle.lifecycle_upgrade(target, hub_sha=args.hub_sha, dry_run=not args.apply)
+        elif args.cmd == "sync-pin":
+            res = lifecycle.lifecycle_sync_pin(target, hub_sha=args.hub_sha)
+        elif args.cmd == "teardown":
+            res = lifecycle.lifecycle_teardown(
+                target,
+                remove_workflows=not args.keep_workflows,
+                purge_agent_config=args.purge_agent_config,
+            )
+        else:
+            raise ValueError(f"unknown lifecycle cmd: {args.cmd}")
+    except lifecycle.LifecycleError as error:
+        print(f"autopilot: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res.get("summary") or f"autopilot {args.cmd}: {'ok' if res.get('ok') else 'failed'}")
+    return 0 if res.get("ok") else 1
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="autopilot local orchestrator (slice 10)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2195,8 +2252,50 @@ def main(argv=None):
     solo_p.add_argument("--execute", action="store_true", help="实际执行发版链（默认只做 dry-run 预演）")
     solo_p.add_argument("--skip-check", action="store_true", help="跳过 interface.yml 的 check 阶段（仅当主干已校验）")
     solo_p.add_argument("--wait-sec", type=int, default=600, help="发布 tag 后等待 GitHub Release 的最长秒数")
+    solo_p.add_argument("--confirm-file", help="auto-confirm 模式所需授权凭证 JSON 文件")
+    solo_p.add_argument("--resume", action="store_true", help="从 ~/.autopilot/releases 状态文件断点续跑")
+    solo_p.add_argument("--codex-marketplace", help="Codex 本地或 git marketplace 目录路径")
     solo_p.add_argument("--json", action="store_true", help="标准输出打印 JSON 结果")
+
+    lc_init = sub.add_parser("init", help="在仓库初始化 autopilot v2 治理配置与 caller workflows")
+    lc_init.add_argument("--repo", help="owner/name（可选）")
+    lc_init.add_argument("--checkout", help="本地仓库目录路径")
+    lc_init.add_argument("--forge", choices=("github", "gitlab"))
+    lc_init.add_argument("--template", choices=("plugin", "frontend", "service"))
+    lc_init.add_argument("--profile", choices=("lite", "managed"), default="lite")
+    lc_init.add_argument("--hub-sha")
+    lc_init.add_argument("--force", action="store_true")
+    lc_init.add_argument("--json", action="store_true")
+
+    lc_doc = sub.add_parser("doctor", help="检查仓库 autopilot v2 配置与 workflow 钉刺")
+    lc_doc.add_argument("--repo")
+    lc_doc.add_argument("--checkout")
+    lc_doc.add_argument("--expected-hub-sha")
+    lc_doc.add_argument("--json", action="store_true")
+
+    lc_up = sub.add_parser("upgrade", help="检查或升级 caller workflows 的 hub SHA 钉刺")
+    lc_up.add_argument("--repo")
+    lc_up.add_argument("--checkout")
+    lc_up.add_argument("--hub-sha")
+    lc_up.add_argument("--apply", action="store_true")
+    lc_up.add_argument("--json", action="store_true")
+
+    lc_pin = sub.add_parser("sync-pin", help="将仓内 caller workflows 统一钉到指定 40 位 SHA")
+    lc_pin.add_argument("--repo")
+    lc_pin.add_argument("--checkout")
+    lc_pin.add_argument("--hub-sha", required=True)
+    lc_pin.add_argument("--json", action="store_true")
+
+    lc_td = sub.add_parser("teardown", help="移除 autopilot v2 治理配置（默认保留 .agent/config.json）")
+    lc_td.add_argument("--repo")
+    lc_td.add_argument("--checkout")
+    lc_td.add_argument("--keep-workflows", action="store_true")
+    lc_td.add_argument("--purge-agent-config", action="store_true")
+    lc_td.add_argument("--json", action="store_true")
+
     a = p.parse_args(argv)
+    if a.cmd in ("init", "doctor", "upgrade", "sync-pin", "teardown"):
+        return lifecycle_command(a)
     if a.cmd == "watch":
         if a.resume is not None:
             a.resume = watch.PR_TARGET.fullmatch(a.resume)
