@@ -122,6 +122,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
             lifecycle_init(root_pin, forge="github", template="service", hub_sha=SHA_A)
             t4_wf = root_pin / ".github" / "workflows" / "t4-guard.yml"
             orig_t4 = t4_wf.read_text(encoding="utf-8")
+            self.assertIn("issue_comment: # zizmor: ignore[dangerous-triggers]", orig_t4)
             t4_wf.write_text(orig_t4.replace(f"hub_ref: {SHA_A}", f"hub_ref: {SHA_B}"), encoding="utf-8")
             doc_bad = lifecycle_doctor(root_pin)
             self.assertFalse(doc_bad["ok"])
