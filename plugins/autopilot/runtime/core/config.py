@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from checkup import yamlsub
 
@@ -42,16 +45,49 @@ PRESETS = {
 
 TOP_KEYS = {
     "version", "enabled", "migration_mode", "profile", "forge", "template",
-    "takeover", "t4_policy", "checks", "risk", "release",
+    "takeover", "t4_policy", "checks", "risk", "release", "skills",
 }
 TAKEOVER_KEYS = {"design", "merge", "release"}
 T4_POLICY_KEYS = {"mode", "allowed_approvers"}
-CHECKS_KEYS = {"full", "quick"}
+CHECKS_KEYS = {"full", "quick", "extra_verify"}
 RISK_KEYS = {"T0", "T1", "T2", "T3", "T4"}
 RELEASE_KEYS = {
     "mode", "driver", "pluginDir", "pluginName", "marketplace",
     "manifests", "interfaceJson", "hooks",
 }
+
+SKILL_SLOTS = ("intake", "plan_heavy", "verify_review", "deliver_report", "retrospect")
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,47}\Z")
+MAX_SKILLS_PER_SLOT = 3
+MAX_EXTRA_VERIFY = 10
+MAX_EXTRA_VERIFY_LEN = 256
+
+_BASE_DEFAULT_SKILLS = {
+    "intake": ["kb:ask"],
+    "plan_heavy": ["spec-guard"],
+    "verify_review": ["delegate:review"],
+    "deliver_report": [],
+    "retrospect": ["kb:save"],
+}
+DEFAULT_SKILLS_BY_TEMPLATE = {
+    "plugin": {**_BASE_DEFAULT_SKILLS, "deliver_report": ["oil-diff"]},
+    "frontend": {**_BASE_DEFAULT_SKILLS, "deliver_report": ["oil-diff"]},
+    "service": dict(_BASE_DEFAULT_SKILLS),
+    "content": dict(_BASE_DEFAULT_SKILLS),
+    "contract": dict(_BASE_DEFAULT_SKILLS),
+}
+DEFAULT_SKILLS_FALLBACK = dict(_BASE_DEFAULT_SKILLS)
+
+
+def empty_skills() -> dict[str, list[str]]:
+    """Return all 5 skill slots initialized to empty lists."""
+    return {slot: [] for slot in SKILL_SLOTS}
+
+
+def default_skills_for_template(template: str) -> dict[str, list[str]]:
+    """Return a fresh copy of the default skills pointer table for `template`."""
+    base = DEFAULT_SKILLS_BY_TEMPLATE.get(template, DEFAULT_SKILLS_FALLBACK)
+    return {slot: list(base[slot]) for slot in SKILL_SLOTS}
 
 
 class ConfigError(ValueError):
@@ -238,11 +274,49 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
     if not isinstance(chk_raw, dict):
         raise ConfigError("checks 必须为映射")
     _check_keys(chk_raw, CHECKS_KEYS, "checks")
-    checks: dict[str, str] = {}
+    checks: dict[str, Any] = {}
     if "full" in chk_raw:
         checks["full"] = _require_str(chk_raw["full"], "checks.full")
     if "quick" in chk_raw:
         checks["quick"] = _require_str(chk_raw["quick"], "checks.quick")
+    extra_verify: list[str] = []
+    if "extra_verify" in chk_raw:
+        ev_raw = chk_raw["extra_verify"]
+        if not isinstance(ev_raw, list):
+            raise ConfigError("checks.extra_verify 必须为字符串列表")
+        if len(ev_raw) > MAX_EXTRA_VERIFY:
+            raise ConfigError(f"checks.extra_verify 最多 {MAX_EXTRA_VERIFY} 条")
+        for idx, item in enumerate(ev_raw):
+            if not isinstance(item, str):
+                raise ConfigError(f"checks.extra_verify[{idx}] 必须为字符串")
+            if "\n" in item or "\r" in item:
+                raise ConfigError(f"checks.extra_verify[{idx}] 不能包含换行符")
+            cleaned = item.strip()
+            if not cleaned:
+                raise ConfigError(f"checks.extra_verify[{idx}] 不能为空")
+            if len(cleaned) > MAX_EXTRA_VERIFY_LEN:
+                raise ConfigError(f"checks.extra_verify[{idx}] 超过 {MAX_EXTRA_VERIFY_LEN} 字符限制")
+            extra_verify.append(cleaned)
+    checks["extra_verify"] = extra_verify
+
+    # skills
+    skills_raw = raw.get("skills")
+    skills = default_skills_for_template(template)
+    if skills_raw is not None:
+        if not isinstance(skills_raw, dict):
+            raise ConfigError("skills 必须为映射")
+        _check_keys(skills_raw, set(SKILL_SLOTS), "skills")
+        for slot, items_raw in skills_raw.items():
+            if not isinstance(items_raw, list):
+                raise ConfigError(f"skills.{slot} 必须为字符串列表")
+            if len(items_raw) > MAX_SKILLS_PER_SLOT:
+                raise ConfigError(f"skills.{slot} 最多允许 {MAX_SKILLS_PER_SLOT} 项")
+            validated_items: list[str] = []
+            for item in items_raw:
+                if not isinstance(item, str) or not SKILL_NAME_RE.fullmatch(item):
+                    raise ConfigError(f"skills.{slot} 包含非法 Skill 标识符：{item!r}")
+                validated_items.append(item)
+            skills[slot] = validated_items
 
     # risk
     risk_raw = raw.get("risk") or {}
@@ -311,6 +385,7 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
         "checks": checks,
         "risk": risk,
         "release": release_out,
+        "skills": skills,
     }
 
 
@@ -423,8 +498,11 @@ def load_governance(root: str | Path) -> dict[str, Any] | None:
     gov = _validate_governance_schema(raw, forge_from_path)
     gov["_path"] = str(target_path)
 
-    legacy_risk = _read_legacy_risk(base)
-    legacy_iface = _read_legacy_interface(base)
+    try:
+        legacy_risk = _read_legacy_risk(base)
+        legacy_iface = _read_legacy_interface(base)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"解析旧 .github/autopr/* 配置失败：{exc}") from exc
     if legacy_risk is not None or legacy_iface is not None:
         if not gov["migration_mode"]:
             raise ConfigError(
@@ -507,4 +585,324 @@ def effective_takeover(
         "design": sg["design"],
         "merge": sg["merge"],
         "release": release,
+    }
+
+
+def _resolve_state_dir(state_dir: str | Path | None = None) -> Path:
+    if state_dir is not None:
+        return Path(state_dir).expanduser()
+    env_dir = os.environ.get("AUTOPILOT_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".autopilot"
+
+
+def normalize_repo_url(url: str) -> str | None:
+    """Normalize git remote URL or slug to `host[:port]/owner/repo` (or resolved `file://` path)."""
+    if not isinstance(url, str):
+        return None
+    s = url.strip()
+    if not s or any(ch.isspace() for ch in s) or "?" in s or "#" in s:
+        return None
+
+    local_path: str | None = None
+    if s.startswith("file://"):
+        try:
+            parsed = urlparse(s)
+        except ValueError:
+            return None
+        local_path = parsed.path
+    elif s.startswith("/") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")):
+        local_path = s
+    if local_path is not None:
+        if ".." in Path(local_path).parts:
+            return None
+        resolved = str(Path(local_path).resolve()).rstrip("/")
+        if not resolved:
+            return None
+        return f"file://{resolved}"
+
+    host = ""
+    port: int | None = None
+    raw_path = ""
+    if "://" in s:
+        try:
+            parsed = urlparse(s)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError:
+            return None
+        raw_path = parsed.path.lstrip("/")
+    elif ":" in s and not s.startswith(":"):
+        left, right = s.split(":", 1)
+        host_part = left.split("@", 1)[1] if "@" in left else left
+        host = host_part.lower()
+        raw_path = right.lstrip("/")
+    elif "/" in s:
+        first, rest = s.split("/", 1)
+        if "." not in first and first.lower() != "localhost":
+            return None
+        host = first.lower()
+        raw_path = rest
+    else:
+        return None
+
+    if not host or "@" in host or ".." in host or "/" in host:
+        return None
+    segs = [seg for seg in raw_path.split("/") if seg]
+    if len(segs) < 2 or any(seg in (".", "..") for seg in segs):
+        return None
+    if segs[-1].endswith(".git") and len(segs[-1]) > 4:
+        segs[-1] = segs[-1][:-4]
+    host_key = f"{host}:{port}" if port is not None else host
+    return f"{host_key}/{'/'.join(segs).lower()}"
+
+
+def _git_cmd(root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+
+
+def _git_cmd_bytes(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+
+
+def _load_trusted_repos(state_dir: str | Path | None = None) -> set[str]:
+    cfg_path = _resolve_state_dir(state_dir) / "config.json"
+    if not cfg_path.is_file():
+        return set()
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    repos = data.get("trustedRepos")
+    if not isinstance(repos, list):
+        return set()
+    out: set[str] = set()
+    for item in repos:
+        if isinstance(item, str):
+            norm = normalize_repo_url(item)
+            if norm:
+                out.add(norm)
+    return out
+
+
+def _load_governance_at_commit(root: Path, commit_sha: str) -> dict[str, Any] | None:
+    found: list[tuple[str, str]] = []
+    for forge, rel in GOVERNANCE_FILES.items():
+        p_exists = _git_cmd(root, "cat-file", "-e", f"{commit_sha}:{rel}")
+        if p_exists is not None and p_exists.returncode == 0:
+            found.append((forge, rel))
+    if len(found) != 1:
+        return None
+    forge, rel = found[0]
+    p_show = _git_cmd(root, "show", f"{commit_sha}:{rel}")
+    if p_show is None or p_show.returncode != 0:
+        return None
+    try:
+        raw = yamlsub.loads(p_show.stdout)
+        return _validate_governance_schema(raw, forge)
+    except (ConfigError, yamlsub.YamlSubsetError, ValueError):
+        return None
+
+
+def resolve_trusted_skills(
+    root: str | Path,
+    gov: dict[str, Any],
+    *,
+    state_dir: str | Path | None = None,
+) -> tuple[dict[str, list[str]], bool]:
+    """Resolve effective soft-routing `skills` and `skillsTrusted` via the 3-tier baseline rules."""
+    base = Path(root).resolve()
+    trusted_repos = _load_trusted_repos(state_dir)
+    if not trusted_repos:
+        return empty_skills(), False
+
+    p_origin = _git_cmd(base, "remote", "get-url", "origin")
+    if p_origin is None or p_origin.returncode != 0:
+        return empty_skills(), False
+    origin_norm = normalize_repo_url(p_origin.stdout.strip())
+    if not origin_norm or origin_norm not in trusted_repos:
+        return empty_skills(), False
+
+    p_shallow = _git_cmd(base, "rev-parse", "--is-shallow-repository")
+    if p_shallow is None or p_shallow.returncode != 0 or p_shallow.stdout.strip().lower() != "false":
+        return empty_skills(), False
+
+    p_sym = _git_cmd(base, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    if p_sym is None or p_sym.returncode != 0 or not p_sym.stdout.strip():
+        return empty_skills(), False
+    sym_ref = p_sym.stdout.strip()
+
+    p_base_sha = _git_cmd(base, "rev-parse", "--verify", f"{sym_ref}^{{commit}}")
+    if p_base_sha is None or p_base_sha.returncode != 0:
+        return empty_skills(), False
+    base_sha = p_base_sha.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        return empty_skills(), False
+
+    base_gov = _load_governance_at_commit(base, base_sha)
+    if base_gov is None or base_gov.get("enabled") is False:
+        return empty_skills(), False
+
+    p_dirty = _git_cmd(base, "status", "--porcelain", "--", *GOVERNANCE_FILES.values())
+    if p_dirty is None or p_dirty.returncode != 0 or p_dirty.stdout.strip():
+        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
+
+    p_anc = _git_cmd(base, "merge-base", "--is-ancestor", "HEAD", base_sha)
+    if p_anc is None or p_anc.returncode != 0:
+        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
+
+    head_gov = _load_governance_at_commit(base, "HEAD")
+    try:
+        gov_rel = Path(gov["_path"]).resolve().relative_to(base).as_posix()
+        ws_bytes = (base / gov_rel).read_bytes()
+    except (ValueError, OSError):
+        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
+    p_head_blob = _git_cmd_bytes(base, "cat-file", "blob", f"HEAD:{gov_rel}")
+    if (
+        head_gov is None
+        or p_head_blob is None
+        or p_head_blob.returncode != 0
+        or p_head_blob.stdout != ws_bytes
+    ):
+        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
+
+    return {slot: list(head_gov["skills"][slot]) for slot in SKILL_SLOTS}, True
+
+
+def resolve_status(
+    root: str | Path,
+    module: str | None = None,
+    *,
+    state_dir: str | Path | None = None,
+    repo_slug: str | None = None,
+    hub_limits_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute unified `autopilot status` response obeying strict 5-tier precedence."""
+    base = Path(root).resolve()
+    if not base.is_dir():
+        raise ConfigError(f"仓库目录不存在：{base}")
+
+    agent_data, agent_valid = load_local_agent_config(base)
+    mod_map = agent_data.get("moduleTakeover") if agent_valid else None
+    has_module_takeover = isinstance(mod_map, dict) and len(mod_map) > 0
+
+    try:
+        gov = load_governance(base)
+    except ConfigError as exc:
+        tk = _human_takeover()
+        forge_hint = "gitlab" if (base / GOVERNANCE_FILES["gitlab"]).is_file() else "github"
+        tk.update(enabled=False, source="governance-invalid", forge=forge_hint, error=str(exc))
+        return {
+            "ok": False,
+            "command": "status",
+            "enabled": False,
+            "legacyCompat": False,
+            "skillsTrusted": False,
+            "takeover": tk,
+            "skills": {},
+            "error": str(exc),
+            "summary": f"autopilot status: invalid ({exc})",
+        }
+
+    if gov is not None:
+        if gov.get("enabled") is False:
+            tk = _human_takeover()
+            tk.update(enabled=False, source="governance-disabled", forge=gov["forge"])
+            return {
+                "ok": True,
+                "command": "status",
+                "enabled": False,
+                "legacyCompat": False,
+                "skillsTrusted": False,
+                "forge": gov["forge"],
+                "template": gov["template"],
+                "profile": gov["profile"],
+                "takeover": tk,
+                "skills": {},
+                "summary": "autopilot status: disabled (enabled: false)",
+            }
+
+        skills, skills_trusted = resolve_trusted_skills(base, gov, state_dir=state_dir)
+        if has_module_takeover and not module:
+            tk = _human_takeover()
+            tk.update(enabled=True, source="module-unspecified-conservative", forge=gov["forge"])
+        else:
+            tk = effective_takeover(
+                base, module=module, repo_slug=repo_slug, hub_limits_path=hub_limits_path
+            )
+        return {
+            "ok": True,
+            "command": "status",
+            "enabled": True,
+            "legacyCompat": False,
+            "skillsTrusted": skills_trusted,
+            "forge": gov["forge"],
+            "template": gov["template"],
+            "profile": gov["profile"],
+            "t4_policy": gov["t4_policy"],
+            "release": gov["release"],
+            "takeover": tk,
+            "skills": skills,
+            "summary": (
+                f"autopilot status: active ({gov['forge']}/{gov['profile']}/{gov['template']}), "
+                f"effective={tk['design']}/{tk['merge']}/{tk['release']}, "
+                f"skillsTrusted={skills_trusted}"
+            ),
+        }
+
+    has_legacy = any((base / rel).is_file() for rel in (*LEGACY_RISK_FILES, LEGACY_INTERFACE_FILE))
+    if not has_legacy:
+        tk = _human_takeover()
+        tk.update(enabled=False, source="unconfigured", forge="github")
+        return {
+            "ok": True,
+            "command": "status",
+            "enabled": False,
+            "legacyCompat": False,
+            "skillsTrusted": False,
+            "takeover": tk,
+            "skills": {},
+            "summary": "autopilot status: unconfigured",
+        }
+
+    if has_module_takeover and not module:
+        tk = _human_takeover()
+        tk.update(enabled=False, source="legacy-module-unspecified-conservative", forge="github")
+    else:
+        tk = effective_takeover(
+            base, module=module, repo_slug=repo_slug, hub_limits_path=hub_limits_path
+        )
+        tk["enabled"] = False
+    return {
+        "ok": True,
+        "command": "status",
+        "enabled": False,
+        "legacyCompat": True,
+        "skillsTrusted": False,
+        "takeover": tk,
+        "skills": {},
+        "summary": (
+            f"autopilot status: legacy-compat, "
+            f"effective={tk['design']}/{tk['merge']}/{tk['release']}"
+        ),
     }

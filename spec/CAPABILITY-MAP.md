@@ -16,8 +16,9 @@
 | t4-guard | `WORKFLOW-LITE` 下 T4 防自放权 CI 硬护栏：`rules/t4_guard.py` 与 `.github/workflows/t4-guard.yml`，实现 `anti-mistake`/`strict-separation` 双档、六元组快照绑定、全事件无过滤重算、`base_ref_changed` 失效与 `auto_merge` 阻断 | autopilot-config-v2 |
 | plugin-release-driver | 通用插件发版驱动 `pipeline/drivers/plugin_driver.py`：取代 4 仓重复 `autopilot_release.py`，强制 `prepare`/`auto-confirm` 权限与独立确认凭证、受控 `hooks`、附注 tag 解引用对账、逐宿主 `--resume` 恢复及 Codex `local` marketplace 刷新修复 | autopilot-config-v2 |
 | autopilot-plugin-cli | 三宿主插件外壳 `plugins/autopilot/` 与生命周期 CLI：提供 `rules/AGENTS.md`、Claude/Codex `SessionStart` 协议注入、`core/lifecycle.py`（`init`/`doctor`/`upgrade`/`sync-pin`/`teardown`）、GitHub/GitLab(`manual-only`) 适配器及 `legacy/` 隔离声明 | t4-guard, plugin-release-driver |
+| autopilot-extensible-v21 | v2.1 极简无侵入扩展：`core/config.py`（`skills` 五槽位指针表、`checks.extra_verify[]`、`trustedRepos`+`origin/HEAD` 三档信任基线、`resolve_status` 5 级终态）、`core/verify.py`（`autopilot verify` 默认 `--dry-run` / `--execute` 串行 fail-fast）、`core/metrics.py`（`AUTOPILOT_STATE_DIR/metrics.jsonl` 两步原子计数）、`session-protocol.py` 纯 ASCII `<=320` 字节自适应注入、`rules/AGENTS.md` 4 条纪律补丁与 `cli.py` 入口对齐 | autopilot-plugin-cli |
 
-Build order: hub-auto-merge → hub-release → autopilot-config-v2 → t4-guard → plugin-release-driver → autopilot-plugin-cli
+Build order: hub-auto-merge → hub-release → autopilot-config-v2 → t4-guard → plugin-release-driver → autopilot-plugin-cli → autopilot-extensible-v21
 
 <!-- 总账能力图第 9 行 hub-cleanup 开工时再加。 -->
 
