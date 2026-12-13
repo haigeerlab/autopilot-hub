@@ -16,13 +16,48 @@ from risk.tiers import any_match, changed_lines, count_markers, load_templates
 from rules.common import emit, load_json, parse_today, render, waived
 
 RULE = "no-weakened-assertion"
+_TEST_PREFIXES = ("test_", "test-")
+_TEST_SUFFIXES = ("_test", "-test", ".test", ".spec")
+
+
+def _normalize_stem(stem):
+    return stem.replace("-", "_").lower()
+
+
+def _removed_source_stems(files, templates):
+    stems = set()
+    for f in files:
+        if f.get("status") != "removed":
+            continue
+        name = f.get("filename") or ""
+        if not name or any_match(templates["test_files"], name) or any_match(templates["prose_files"], name):
+            continue
+        stem = os.path.splitext(os.path.basename(name))[0]
+        if stem:
+            stems.add(_normalize_stem(stem))
+    return stems
+
+
+def _test_subject_stem(filename):
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    for prefix in _TEST_PREFIXES:
+        if stem.startswith(prefix) and len(stem) > len(prefix):
+            return _normalize_stem(stem[len(prefix):])
+    for suffix in _TEST_SUFFIXES:
+        if stem.endswith(suffix) and len(stem) > len(suffix):
+            return _normalize_stem(stem[:-len(suffix)])
+    return None
 
 
 def check(files, templates, today):
     errors = []
+    removed_sources = _removed_source_stems(files, templates)
     for f in files:
         name = f["filename"]
         if not any_match(templates["test_files"], name):
+            continue
+        subject = _test_subject_stem(name)
+        if f.get("status") == "removed" and subject and subject in removed_sources:
             continue
         patch = f.get("patch")
         if patch is None:
