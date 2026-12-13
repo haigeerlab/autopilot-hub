@@ -515,6 +515,63 @@ class T4GuardTest(unittest.TestCase):
                     self.assertEqual(rc_auto, 1)
                     self.assertEqual(sent_auto[0]["conclusion"], "failure")
 
+    def test_publish_check_run_title_exposes_approve_command(self):
+        import json as _json
+        import os
+        from unittest import mock
+
+        captured = []
+
+        def fake_runner(cmd, raw):
+            captured.append((cmd, _json.loads(raw)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            strict_tmp = Path(tmp) / "strict"
+            strict_tmp.mkdir()
+            base = make_base_checkout(tmp)
+            strict_base = make_base_checkout(strict_tmp, BASE_YML_STRICT)
+            head = "60a4a0f0bb271c910c17353f5b21d727ae11c5af"
+            res_anti = evaluate_t4_guard(make_snapshot(base, head_sha=head))
+            res_strict = evaluate_t4_guard(make_snapshot(strict_base, head_sha=head))
+            res_auto = evaluate_t4_guard(
+                make_snapshot(base, head_sha=head, auto_merge={"enabled_by": {"login": "maintainer"}})
+            )
+            res_ok = evaluate_t4_guard(
+                make_snapshot(
+                    base,
+                    head_sha=head,
+                    comments=[{
+                        "id": 1,
+                        "user": "maintainer",
+                        "body": f"/t4-approve main:{head[:12]}",
+                        "created_at": "2026-12-13T10:01:00Z",
+                        "updated_at": "2026-12-13T10:01:00Z",
+                    }],
+                )
+            )
+            res_non_t4 = evaluate_t4_guard(
+                make_snapshot(base, head_sha=head, files=[{"filename": "README.md", "status": "modified"}])
+            )
+
+        with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://github.com"}, clear=False):
+            for res in (res_anti, res_strict, res_auto, res_ok, res_non_t4):
+                publish_check_run("haigeerlab/demo", head, res, runner=fake_runner)
+
+        self.assertEqual(
+            captured[0][1]["output"]["title"],
+            "请评论 /t4-approve main:60a4a0f0bb27 放行 [t4-approval-required]",
+        )
+        self.assertEqual(
+            captured[1][1]["output"]["title"],
+            "待白名单审批人 Approve [t4-approval-required]",
+        )
+        self.assertEqual(
+            captured[2][1]["output"]["title"],
+            "请先取消 auto-merge 再人工审批 [t4-auto-merge-queued]",
+        )
+        self.assertEqual(captured[3][1]["output"]["title"], "t4-guard [t4-approved]")
+        self.assertEqual(captured[4][1]["output"]["title"], "t4-guard [non-t4]")
+
 
 if __name__ == "__main__":
     unittest.main()

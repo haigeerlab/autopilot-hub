@@ -26,6 +26,7 @@ from risk.tiers import classify, load_templates, read_repo_config_at
 
 WRITE_ROLES = frozenset({"write", "maintain", "admin"})
 APPROVE_CMD_RE = re.compile(r"^\s*/t4-approve\s+([^\s:]+):([0-9a-fA-F]{12})\s*$", re.MULTILINE)
+APPROVE_HINT_RE = re.compile(r"/t4-approve\s+([^\s:]+):([0-9a-fA-F]{12})(?![0-9a-fA-F])")
 GH_USER_RE = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
 ACTION_REQUIRED_REASONS = frozenset({"t4-approval-required"})
 
@@ -36,6 +37,18 @@ def _check_run_conclusion(result: dict[str, Any]) -> str:
     if str(result.get("reason") or "") in ACTION_REQUIRED_REASONS:
         return "action_required"
     return "failure"
+
+
+def _check_run_title(result: dict[str, Any]) -> str:
+    reason = str(result.get("reason") or "")
+    if reason == "t4-approval-required":
+        match = APPROVE_HINT_RE.search(str(result.get("message") or ""))
+        if match:
+            return f"请评论 /t4-approve {match.group(1)}:{match.group(2)} 放行 [t4-approval-required]"
+        return "待白名单审批人 Approve [t4-approval-required]"
+    if reason == "t4-auto-merge-queued":
+        return "请先取消 auto-merge 再人工审批 [t4-auto-merge-queued]"
+    return f"t4-guard [{reason}]"
 
 
 def _parse_iso(ts: Any) -> datetime.datetime | None:
@@ -517,7 +530,7 @@ def publish_check_run(
         "status": "completed",
         "conclusion": conclusion,
         "output": {
-            "title": f"t4-guard [{result.get('reason', '')}]",
+            "title": _check_run_title(result),
             "summary": str(result.get("message") or ""),
         },
     }
