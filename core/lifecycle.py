@@ -12,7 +12,16 @@ from typing import Any
 from adapters.forge import get_forge_adapter
 from adapters.forge.github import HUB_REF_RE, HUB_USES_RE
 from adapters.project import get_project_adapter
-from core.config import ConfigError, GOVERNANCE_FILES, effective_takeover, load_governance
+from checkup import yamlsub
+from core.config import (
+    ConfigError,
+    GOVERNANCE_FILES,
+    LEGACY_INTERFACE_FILE,
+    LEGACY_RISK_FILES,
+    _validate_governance_schema,
+    effective_takeover,
+    load_governance,
+)
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 HUB_ROOT = Path(__file__).resolve().parents[1]
@@ -81,14 +90,34 @@ def lifecycle_init(
     except ValueError as exc:
         raise LifecycleError(str(exc)) from exc
 
+    # Fail-closed preflight: forbid cross-forge conflict and unhandled legacy dual-source
+    other_forge = "gitlab" if chosen_forge == "github" else "github"
+    other_gov = root / GOVERNANCE_FILES[other_forge]
+    if other_gov.exists():
+        raise LifecycleError(f"冲突：仓库已存在另一平台的治理文件 {GOVERNANCE_FILES[other_forge]}，请先清理或移除")
+
+    legacy_present = [
+        rel for rel in (*LEGACY_RISK_FILES, LEGACY_INTERFACE_FILE)
+        if (root / rel).exists()
+    ]
+    if legacy_present:
+        raise LifecycleError(
+            f"冲突：仓库仍保留旧版配置 {', '.join(legacy_present)}；"
+            "请先迁移删除旧文件，或在手动配置中显式启用 migration_mode: true 后再执行 init"
+        )
+
+    gov_text = p_adapter.render_governance_yaml(root, forge=chosen_forge, profile=profile)
+    try:
+        raw_doc = yamlsub.loads(gov_text)
+        _validate_governance_schema(raw_doc, chosen_forge)
+    except (ConfigError, yamlsub.YamlSubsetError, ValueError) as exc:
+        raise LifecycleError(f"生成的候选治理配置未通过校验：{exc}") from exc
+
     gov_path = root / f_adapter.governance_relpath
     written: list[str] = []
     if force or not gov_path.exists():
         gov_path.parent.mkdir(parents=True, exist_ok=True)
-        gov_path.write_text(
-            p_adapter.render_governance_yaml(root, forge=chosen_forge, profile=profile),
-            encoding="utf-8",
-        )
+        gov_path.write_text(gov_text, encoding="utf-8")
         written.append(f_adapter.governance_relpath)
 
     for rel, content in f_adapter.render_caller_workflows(resolved_sha).items():

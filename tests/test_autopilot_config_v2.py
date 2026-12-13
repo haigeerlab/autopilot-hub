@@ -7,16 +7,33 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from core.config import (  # noqa: E402
-    ConfigError,
-    effective_takeover,
-    load_governance,
-    resolve_spec_guard_takeover,
-    risk_config_from_governance,
-)
-from risk import tiers as r  # noqa: E402
+ConfigError = None
+effective_takeover = None
+load_governance = None
+resolve_spec_guard_takeover = None
+risk_config_from_governance = None
+r = None
+
+
+def setUpModule():
+    global ConfigError, effective_takeover, load_governance, resolve_spec_guard_takeover, risk_config_from_governance, r
+    from core.config import (
+        ConfigError as _CE,
+        effective_takeover as _et,
+        load_governance as _lg,
+        resolve_spec_guard_takeover as _rst,
+        risk_config_from_governance as _rcg,
+    )
+    from risk import tiers as _r
+    ConfigError = _CE
+    effective_takeover = _et
+    load_governance = _lg
+    resolve_spec_guard_takeover = _rst
+    risk_config_from_governance = _rcg
+    r = _r
 
 
 VALID_GITHUB_YML = """version: 1
@@ -176,16 +193,66 @@ class AutopilotConfigV2Test(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_governance(tmp)
 
+            # migration_mode: true + missing checks.full when legacy check.run exists -> fail loudly
+            self._write(tmp, ".github/autopr/risk-tiers.yml", "extends: plugin\nT4:\n  - 'scripts/validate.sh'\nT3:\n  - 'plugins/*/hooks/**'\n")
+            no_full_yml = VALID_GITHUB_YML.replace("migration_mode: false", "migration_mode: true").replace('  full: "bash scripts/validate.sh"\n', "")
+            self._write(tmp, ".github/autopilot.yml", no_full_yml)
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+    def test_preset_order_independent_strict_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            # Case 1: design before preset
+            self._write(tmp, ".agent/config.json", '{"takeover": {"design": "human", "preset": "autopilot"}}')
+            t1 = effective_takeover(tmp)
+            self.assertEqual((t1["design"], t1["merge"], t1["release"]), ("human", "auto", "auto-confirm"))
+            # Case 2: preset before design -> identical result
+            self._write(tmp, ".agent/config.json", '{"takeover": {"preset": "autopilot", "design": "human"}}')
+            t2 = effective_takeover(tmp)
+            self.assertEqual(t1, t2)
+
     def test_legacy_repo_samples_equivalence_across_four_active_repos(self):
-        # Verify yamlsub parses all existing active repo autopr configs cleanly
-        parent = ROOT.parent
-        for repo_name in ("kb-plugin", "delegate-plugin", "spec-guard-plugin"):
-            repo_dir = parent / repo_name
-            if not (repo_dir / ".github" / "autopr").is_dir():
-                continue
-            cfg = r.read_repo_config_at(str(repo_dir))
-            self.assertIsInstance(cfg, dict, repo_name)
-            self.assertEqual(cfg.get("extends"), "plugin", repo_name)
+        samples = {
+            "autopilot-hub": ("service", ["rules/t4_guard.py"], "bash scripts/validate.sh"),
+            "kb-plugin": ("plugin", ["plugins/kb/scripts/kb.py"], "bash scripts/validate.sh"),
+            "delegate-plugin": ("plugin", ["plugins/delegate/scripts/delegate-exec.sh"], "PYTHONDONTWRITEBYTECODE=1 /bin/bash scripts/validate.sh"),
+            "spec-guard-plugin": ("plugin", ["plugins/spec-guard/hooks/verify-artifacts.sh"], "bash scripts/validate.sh"),
+        }
+        tpl = r.load_templates()
+        for name, (ext, t3_paths, chk) in samples.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                self._write(tmp, ".github/autopr/risk-tiers.yml", f"extends: {ext}\nT3:\n  - '{t3_paths[0]}'\n")
+                self._write(
+                    tmp,
+                    ".github/autopr/interface.yml",
+                    f"version: 1\nentries:\n  check:\n    run: '{chk}'\n"
+                    "  release_prepare:\n    run: 'p'\n  release_publish:\n    run: 'pub'\n"
+                    "  install_local:\n    run: 'in'\n  verify_install:\n    run: 'v'\n  release_record:\n    run: 'rec'\n",
+                )
+                rel_blk = (
+                    "release:\n  mode: solo\n  driver: plugin\n"
+                    f"  pluginDir: plugins/{name.split('-')[0]}\n"
+                    f"  pluginName: {name.split('-')[0]}\n"
+                    f"  manifests:\n    - plugins/{name.split('-')[0]}/.claude-plugin/plugin.json\n"
+                    if ext == "plugin"
+                    else "release:\n  mode: none\n  driver: custom\n"
+                )
+                self._write(
+                    tmp,
+                    ".github/autopilot.yml",
+                    f"version: 1\nenabled: true\nmigration_mode: true\nprofile: lite\nforge: github\ntemplate: {ext}\n"
+                    "takeover:\n  design: reviewer\n  merge: auto\n  release: auto-confirm\n"
+                    f"checks:\n  full: '{chk}'\n"
+                    f"risk:\n  T3:\n    - '{t3_paths[0]}'\n"
+                    + rel_blk,
+                )
+                gov = load_governance(tmp)
+                self.assertTrue(gov["migration_mode"], name)
+                old_cfg = r.read_repo_config_yml(os.path.join(tmp, ".github/autopr/risk-tiers.yml"))
+                new_cfg = risk_config_from_governance(gov)
+                self.assertEqual(r.risk_paths(tpl, old_cfg)["T3"], r.risk_paths(tpl, new_cfg)["T3"], name)
+                self.assertEqual(r.risk_paths(tpl, old_cfg)["T4"], r.risk_paths(tpl, new_cfg)["T4"], name)
 
 
 if __name__ == "__main__":

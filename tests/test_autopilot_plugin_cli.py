@@ -5,29 +5,59 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-
-from adapters.forge import get_forge_adapter  # noqa: E402
-from adapters.project import get_project_adapter  # noqa: E402
-from core.lifecycle import (  # noqa: E402
-    LifecycleError,
-    lifecycle_doctor,
-    lifecycle_init,
-    lifecycle_sync_pin,
-    lifecycle_teardown,
-    lifecycle_upgrade,
-)
-from orchestrator import cli as hub_cli  # noqa: E402
-from rules import frontmatter, version_consistency  # noqa: E402
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
+
+get_forge_adapter = None
+get_project_adapter = None
+LifecycleError = None
+lifecycle_doctor = None
+lifecycle_init = None
+lifecycle_sync_pin = None
+lifecycle_teardown = None
+lifecycle_upgrade = None
+hub_cli = None
+frontmatter = None
+version_consistency = None
+
+
+def setUpModule():
+    global get_forge_adapter, get_project_adapter, LifecycleError
+    global lifecycle_doctor, lifecycle_init, lifecycle_sync_pin, lifecycle_teardown, lifecycle_upgrade
+    global hub_cli, frontmatter, version_consistency
+    from adapters.forge import get_forge_adapter as _gfa
+    from adapters.project import get_project_adapter as _gpa
+    from core.lifecycle import (
+        LifecycleError as _LE,
+        lifecycle_doctor as _ld,
+        lifecycle_init as _li,
+        lifecycle_sync_pin as _lsp,
+        lifecycle_teardown as _lt,
+        lifecycle_upgrade as _lu,
+    )
+    from orchestrator import cli as _hc
+    from rules import frontmatter as _fm, version_consistency as _vc
+    get_forge_adapter = _gfa
+    get_project_adapter = _gpa
+    LifecycleError = _LE
+    lifecycle_doctor = _ld
+    lifecycle_init = _li
+    lifecycle_sync_pin = _lsp
+    lifecycle_teardown = _lt
+    lifecycle_upgrade = _lu
+    hub_cli = _hc
+    frontmatter = _fm
+    version_consistency = _vc
 
 
 class AutopilotPluginCliTest(unittest.TestCase):
@@ -67,6 +97,33 @@ class AutopilotPluginCliTest(unittest.TestCase):
                 self.assertTrue(doc["ok"], doc)
                 self.assertIn(adapter.template, str(doc))
 
+    def test_init_rejects_cross_forge_and_legacy_conflicts_and_doctor_checks_per_job_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root_cf = Path(tmp) / "cross"
+            root_cf.mkdir()
+            (root_cf / ".gitlab").mkdir()
+            (root_cf / ".gitlab" / "autopilot.yml").write_text("version: 1\n", encoding="utf-8")
+            with self.assertRaises(LifecycleError):
+                lifecycle_init(root_cf, forge="github", template="service", hub_sha=SHA_A)
+
+            root_leg = Path(tmp) / "legacy"
+            root_leg.mkdir()
+            (root_leg / ".github" / "autopr").mkdir(parents=True)
+            (root_leg / ".github" / "autopr" / "risk-tiers.yml").write_text("extends: service\n", encoding="utf-8")
+            with self.assertRaises(LifecycleError):
+                lifecycle_init(root_leg, forge="github", template="service", hub_sha=SHA_A)
+            self.assertFalse((root_leg / ".github" / "autopilot.yml").exists())
+
+            # doctor detects inconsistent uses vs hub_ref even without expected_hub_sha
+            root_pin = Path(tmp) / "pin"
+            root_pin.mkdir()
+            lifecycle_init(root_pin, forge="github", template="service", hub_sha=SHA_A)
+            t4_wf = root_pin / ".github" / "workflows" / "t4-guard.yml"
+            t4_wf.write_text(t4_wf.read_text(encoding="utf-8").replace(f"hub_ref: {SHA_A}", f"hub_ref: {SHA_B}"), encoding="utf-8")
+            doc_bad = lifecycle_doctor(root_pin)
+            self.assertFalse(doc_bad["ok"])
+            self.assertTrue(any(c["status"] == "fail" and c["id"] == "forge:t4-guard" for c in doc_bad["checks"]))
+
     def test_init_sync_pin_upgrade_and_teardown_preserves_agent_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -79,45 +136,44 @@ class AutopilotPluginCliTest(unittest.TestCase):
             t4_wf = root / ".github" / "workflows" / "t4-guard.yml"
             self.assertIn(SHA_A, t4_wf.read_text(encoding="utf-8"))
 
-            # Doctor catches pin drift
             bad_doc = lifecycle_doctor(root, expected_hub_sha=SHA_B)
             self.assertFalse(bad_doc["ok"])
 
-            # sync-pin updates 40-char SHA deterministically
             lifecycle_sync_pin(root, hub_sha=SHA_B)
             self.assertIn(SHA_B, t4_wf.read_text(encoding="utf-8"))
             self.assertNotIn(SHA_A, t4_wf.read_text(encoding="utf-8"))
             self.assertTrue(lifecycle_doctor(root, expected_hub_sha=SHA_B)["ok"])
 
-            # Invalid SHA rejected
             with self.assertRaises(LifecycleError):
                 lifecycle_sync_pin(root, hub_sha="not-a-sha")
 
-            # Upgrade dry-run vs apply
             up_dry = lifecycle_upgrade(root, hub_sha=SHA_A, dry_run=True)
             self.assertIn(SHA_B, t4_wf.read_text(encoding="utf-8"))
             self.assertTrue(up_dry["changed"])
             lifecycle_upgrade(root, hub_sha=SHA_A, dry_run=False)
             self.assertIn(SHA_A, t4_wf.read_text(encoding="utf-8"))
 
-            # Teardown removes autopilot files while preserving .agent/config.json by default
             lifecycle_teardown(root)
             self.assertFalse((root / ".github" / "autopilot.yml").exists())
             self.assertFalse(t4_wf.exists())
             self.assertTrue(agent_cfg.is_file())
             self.assertEqual(agent_cfg.read_text(encoding="utf-8"), original_agent)
 
-    def test_session_start_hook_activation_and_plugin_cli(self):
-        hook_script = ROOT / "plugins" / "autopilot" / "hooks" / "session-protocol.py"
-        plugin_cli = ROOT / "plugins" / "autopilot" / "scripts" / "cli.py"
-
+    def test_standalone_plugin_bundle_works_without_hub_checkout(self):
+        # Copy plugins/autopilot to an isolated directory outside autopilot-hub to verify zero external dependency
+        src_plugin = ROOT / "plugins" / "autopilot"
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # 1. No governance YAML -> silent exit 0 even if .agent/config.json exists
-            (root / ".agent").mkdir()
-            (root / ".agent" / "config.json").write_text('{"takeover": {"preset": "autopilot"}}', encoding="utf-8")
+            isolated_plugin = Path(tmp) / "cache" / "autopilot" / "0.1.0"
+            shutil.copytree(src_plugin, isolated_plugin)
+            proj = Path(tmp) / "target_proj"
+            proj.mkdir()
+
+            hook_script = isolated_plugin / "hooks" / "session-protocol.py"
+            plugin_cli = isolated_plugin / "scripts" / "cli.py"
+
+            # Absent governance -> silent exit 0
             p_absent = subprocess.run(
-                [sys.executable, "-B", str(hook_script), "--project-dir", str(root)],
+                [sys.executable, "-B", str(hook_script), "--project-dir", str(proj)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -125,19 +181,20 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_absent.returncode, 0)
             self.assertEqual(p_absent.stdout.strip(), "")
 
-            # 2. Init via plugin CLI script (without needing .agent/config.json)
-            (root / ".agent" / "config.json").unlink()
+            # Init from standalone plugin bundle
             p_init = subprocess.run(
-                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(root), "--template", "service", "--hub-sha", SHA_A, "--json"],
+                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(proj), "--template", "service", "--hub-sha", SHA_A, "--json"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(p_init.returncode, 0, p_init.stderr)
 
-            # Active governance YAML -> outputs SessionStart JSON context
+            # SessionStart outputs effective takeover context
+            (proj / ".agent").mkdir()
+            (proj / ".agent" / "config.json").write_text('{"takeover": {"preset": "design"}}', encoding="utf-8")
             p_active = subprocess.run(
-                [sys.executable, "-B", str(hook_script), "--project-dir", str(root)],
+                [sys.executable, "-B", str(hook_script), "--project-dir", str(proj)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -145,14 +202,14 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_active.returncode, 0, p_active.stderr)
             payload = json.loads(p_active.stdout)
             ctx = payload["hookSpecificOutput"]["additionalContext"]
-            self.assertIn("autopilot", ctx)
-            self.assertIn("service", ctx)
+            self.assertIn("merge=human", ctx)
+            self.assertIn("本地已收紧", ctx)
 
-            # 3. enabled: false -> silent exit 0
-            yml_path = root / ".github" / "autopilot.yml"
+            # enabled: false -> silent exit 0
+            yml_path = proj / ".github" / "autopilot.yml"
             yml_path.write_text(yml_path.read_text(encoding="utf-8").replace("enabled: true", "enabled: false"), encoding="utf-8")
             p_off = subprocess.run(
-                [sys.executable, "-B", str(hook_script), "--project-dir", str(root)],
+                [sys.executable, "-B", str(hook_script), "--project-dir", str(proj)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -160,12 +217,31 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_off.returncode, 0)
             self.assertEqual(p_off.stdout.strip(), "")
 
-    def test_orchestrator_cli_exposes_lifecycle_and_plugin_manifests_consistent(self):
+    def test_bundled_runtime_parity_orchestrator_fail_closed_and_manifests(self):
+        # 1. Bundled runtime parity check
+        rt = ROOT / "plugins" / "autopilot" / "runtime"
+        for rel in (
+            "core/__init__.py", "core/config.py", "core/lifecycle.py",
+            "adapters/__init__.py",
+            "adapters/forge/__init__.py", "adapters/forge/github.py", "adapters/forge/gitlab.py",
+            "adapters/project/__init__.py", "adapters/project/plugin.py", "adapters/project/frontend.py", "adapters/project/service.py",
+            "checkup/__init__.py", "checkup/yamlsub.py",
+            "standard-target.json",
+        ):
+            self.assertEqual((rt / rel).read_bytes(), (ROOT / rel).read_bytes(), f"runtime drift: {rel}")
+
+        # 2. orchestrator/cli explicit --repo lookup failure must NOT fall back to CWD
         with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = hub_cli.main(["doctor", "--repo", "unknown/missing-repo"])
+            self.assertEqual(rc, 2)
+            self.assertIn("找不到", err.getvalue())
+
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = hub_cli.main(["init", "--checkout", tmp, "--template", "service", "--hub-sha", SHA_A, "--json"])
-            self.assertEqual(rc, 0)
+                rc2 = hub_cli.main(["init", "--checkout", tmp, "--template", "service", "--hub-sha", SHA_A, "--json"])
+            self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(out.getvalue())["ok"])
 
         self.assertEqual(version_consistency.check(str(ROOT)), [])

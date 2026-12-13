@@ -76,12 +76,14 @@ def _expand_takeover_value(value: Any, *, allow_release_auto: bool = True) -> di
     if not isinstance(value, dict):
         return None
     out = _human_takeover()
+    if "preset" in value:
+        pval = value["preset"]
+        if isinstance(pval, str) and pval in PRESETS:
+            out.update(PRESETS[pval])
+        else:
+            return None
     for key, val in value.items():
         if key == "preset":
-            if isinstance(val, str) and val in PRESETS:
-                out.update(PRESETS[val])
-            else:
-                return None
             continue
         if key == "design":
             if val not in DESIGN_ORDER:
@@ -372,16 +374,16 @@ def verify_migration_equivalence(
         if isinstance(entries, dict) and isinstance(entries.get("check"), dict):
             old_check = (entries["check"].get("run") or "").strip()
             new_check = (gov["checks"].get("full") or "").strip()
-            if old_check and new_check and old_check != new_check:
+            if old_check != new_check:
                 raise ConfigError(
                     f"migration_mode 等价校验失败：checks.full={new_check!r} != 旧 check={old_check!r}"
                 )
         if gov["release"].get("mode") == "solo" and gov["release"].get("driver") == "plugin":
             needed = ("release_prepare", "release_publish", "install_local", "verify_install", "release_record")
-            missing = [k for k in needed if k not in entries]
+            missing = [k for k in needed if k not in entries or not isinstance(entries.get(k), dict) or not str(entries[k].get("run") or "").strip()]
             if missing:
                 raise ConfigError(
-                    f"migration_mode 等价校验失败：旧 interface.yml 缺少入口 {', '.join(missing)}"
+                    f"migration_mode 等价校验失败：旧 interface.yml 缺少有效入口 {', '.join(missing)}"
                 )
 
 

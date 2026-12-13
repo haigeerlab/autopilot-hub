@@ -2041,18 +2041,20 @@ def solo_release_command(args):
         return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif result["mode"] == "dry-run":
+    elif result.get("mode") == "dry-run":
         print(f"autopilot solo-release {args.repo} ({result['tag']}) dry-run：")
         for step in result["steps"]:
             print(f"  会执行 {step['id']}: {step.get('command', '[' + step['id'] + ']')}")
         print(f"  完成后提醒：{result['notice']}")
-    elif result["ok"]:
+    elif result.get("mode") == "prepare-only":
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) prepare-only：{result.get('detail', '')}")
+    elif result.get("ok"):
         print(f"autopilot solo-release {args.repo} ({result['tag']}) 完成：{', '.join(result['completed_steps'])}")
         print(f"  {result['notice']}")
     else:
-        print(f"autopilot solo-release {args.repo} ({result['tag']}) 在 {result['failed_step']} 失败"
-              f"（退出码 {result['returncode']}）：{result['detail']}", file=sys.stderr)
-    return 0 if result["ok"] else 1
+        print(f"autopilot solo-release {args.repo} ({result['tag']}) 在 {result.get('failed_step', 'unknown')} 失败"
+              f"（退出码 {result.get('returncode', 1)}）：{result.get('detail', '')}", file=sys.stderr)
+    return 0 if result.get("ok") else 1
 
 
 def report_command(args):
@@ -2139,7 +2141,16 @@ def authorize_command(args):
 
 
 def lifecycle_command(args):
-    target = args.checkout or (LocalIO.checkout_of(args.repo) if getattr(args, "repo", None) else None) or "."
+    if args.checkout:
+        target = args.checkout
+    elif getattr(args, "repo", None):
+        target = LocalIO.checkout_of(args.repo)
+        if not target:
+            print(f"autopilot: 找不到 {args.repo} 的本地检出（请传 --checkout 或写入 ~/.autopilot/config.json checkouts）",
+                  file=sys.stderr)
+            return 2
+    else:
+        target = "."
     try:
         if args.cmd == "init":
             res = lifecycle.lifecycle_init(

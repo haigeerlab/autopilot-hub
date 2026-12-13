@@ -1,5 +1,7 @@
 """Plugin CLI entrypoint (`plugins/autopilot/scripts/cli.py`).
 
+Uses bundled runtime inside `plugins/autopilot/runtime` so standalone installations
+across Claude Code, Codex, and Antigravity work with zero external checkouts.
 Stdlib only; Python 3.9+ compatible.
 """
 from __future__ import annotations
@@ -11,35 +13,35 @@ import sys
 from pathlib import Path
 
 
-def _ensure_hub_path() -> None:
-    env_hub = os.environ.get("AUTOPILOT_HUB_DIR", "").strip()
+def _ensure_runtime_path() -> None:
+    plugin_root = Path(__file__).resolve().parents[1]
     candidates = []
+    env_hub = os.environ.get("AUTOPILOT_HUB_DIR", "").strip()
     if env_hub:
         candidates.append(Path(env_hub))
-    here = Path(__file__).resolve()
-    if len(here.parents) >= 4:
-        candidates.append(here.parents[3])
-    candidates.append(Path.home() / "Documents" / "haigeerlab" / "autopilot-hub")
+    candidates.append(plugin_root / "runtime")
+    if len(plugin_root.parents) >= 2:
+        candidates.append(plugin_root.parents[1])
     for cand in candidates:
         if (cand / "core" / "lifecycle.py").is_file():
-            sys.path.insert(0, str(cand))
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
             return
-
-
-_ensure_hub_path()
-
-from core.config import effective_takeover  # noqa: E402
-from core.lifecycle import (  # noqa: E402
-    LifecycleError,
-    lifecycle_doctor,
-    lifecycle_init,
-    lifecycle_sync_pin,
-    lifecycle_teardown,
-    lifecycle_upgrade,
-)
+    raise RuntimeError("找不到 autopilot runtime（请检查插件安装包内 runtime/ 目录或设置 AUTOPILOT_HUB_DIR）")
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_runtime_path()
+    from core.config import effective_takeover
+    from core.lifecycle import (
+        LifecycleError,
+        lifecycle_doctor,
+        lifecycle_init,
+        lifecycle_sync_pin,
+        lifecycle_teardown,
+        lifecycle_upgrade,
+    )
+
     p = argparse.ArgumentParser(description="autopilot plugin CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 

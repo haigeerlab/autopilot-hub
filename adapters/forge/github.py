@@ -5,10 +5,14 @@ import re
 from pathlib import Path
 from typing import Any
 
+from checkup import yamlsub
+
+HUB_WORKFLOW_PREFIX = "haigeerlab/autopilot-hub/.github/workflows/"
 HUB_USES_RE = re.compile(
     r"(haigeerlab/autopilot-hub/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@)([0-9a-f]{40}|<HUB_SHA>)"
 )
 HUB_REF_RE = re.compile(r"(\bhub_ref:\s*)([0-9a-f]{40}|<HUB_SHA>)")
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class GitHubForgeAdapter:
@@ -29,11 +33,11 @@ class GitHubForgeAdapter:
             "name: t4-guard\n\n"
             "on:\n"
             "  pull_request:\n"
-            "    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft]\n"
+            "    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, auto_merge_enabled, auto_merge_disabled]\n"
             "  pull_request_review:\n"
             "    types: [submitted, edited, dismissed]\n"
             "  issue_comment:\n"
-            "    types: [created, edited]\n\n"
+            "    types: [created, edited, deleted]\n\n"
             "permissions: {}\n\n"
             "jobs:\n"
             "  t4-guard:\n"
@@ -75,6 +79,8 @@ class GitHubForgeAdapter:
             return updated
         for path in sorted(wf_dir.glob("*.y*ml")):
             text = path.read_text(encoding="utf-8")
+            if HUB_WORKFLOW_PREFIX not in text:
+                continue
             new_text = HUB_USES_RE.sub(rf"\g<1>{hub_sha}", text)
             new_text = HUB_REF_RE.sub(rf"\g<1>{hub_sha}", new_text)
             if new_text != text:
@@ -96,18 +102,54 @@ class GitHubForgeAdapter:
                 checks.append({"id": cid, "status": "missing", "detail": f"缺少 caller workflow：{rel}"})
                 continue
             text = p.read_text(encoding="utf-8")
-            pins = {m.group(2) for m in HUB_USES_RE.finditer(text)} | {m.group(2) for m in HUB_REF_RE.finditer(text)}
-            if not pins:
-                checks.append({"id": cid, "status": "warn", "detail": f"{rel} 未引用 autopilot-hub 40 位 SHA"})
+            try:
+                doc = yamlsub.loads(text)
+            except yamlsub.YamlSubsetError as exc:
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel} YAML 解析失败：{exc}"})
                 continue
-            if "<HUB_SHA>" in pins:
-                checks.append({"id": cid, "status": "fail", "detail": f"{rel} 仍包含未替换占位符 <HUB_SHA>"})
+            jobs = doc.get("jobs") if isinstance(doc, dict) else None
+            if not isinstance(jobs, dict):
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少 jobs 定义"})
                 continue
-            if expected_hub_sha and pins != {expected_hub_sha}:
+            hub_jobs: list[tuple[str, str]] = []
+            errors: list[str] = []
+            for jid, jcfg in jobs.items():
+                if not isinstance(jcfg, dict):
+                    continue
+                uses = str(jcfg.get("uses") or "")
+                if not uses.startswith(HUB_WORKFLOW_PREFIX):
+                    continue
+                if "@" not in uses:
+                    errors.append(f"job {jid} uses 缺少 @<40-hex>")
+                    continue
+                uses_ref = uses.rsplit("@", 1)[1].strip()
+                with_blk = jcfg.get("with") or {}
+                hub_ref = str(with_blk.get("hub_ref") or "").strip() if isinstance(with_blk, dict) else ""
+                if not SHA40_RE.fullmatch(uses_ref):
+                    errors.append(f"job {jid} uses 未钉死 40 位 SHA（{uses_ref!r}）")
+                    continue
+                if not SHA40_RE.fullmatch(hub_ref):
+                    errors.append(f"job {jid} hub_ref 未钉死 40 位 SHA（{hub_ref!r}）")
+                    continue
+                if uses_ref != hub_ref:
+                    errors.append(f"job {jid} uses ({uses_ref}) != hub_ref ({hub_ref})")
+                    continue
+                hub_jobs.append((str(jid), uses_ref))
+            if errors:
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel}：{'; '.join(errors)}"})
+                continue
+            if not hub_jobs:
+                checks.append({"id": cid, "status": "warn", "detail": f"{rel} 未调用 autopilot-hub reusable workflow"})
+                continue
+            unique_refs = {ref for _, ref in hub_jobs}
+            if len(unique_refs) > 1:
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel} 各 job SHA 不一致：{sorted(unique_refs)}"})
+                continue
+            if expected_hub_sha and unique_refs != {expected_hub_sha}:
                 checks.append({
                     "id": cid,
                     "status": "fail",
-                    "detail": f"{rel} 钉住的 SHA {sorted(pins)} 与目标 {expected_hub_sha} 不一致",
+                    "detail": f"{rel} 钉住的 SHA {sorted(unique_refs)} 与目标 {expected_hub_sha} 不一致",
                 })
                 continue
             checks.append({"id": cid, "status": "ok", "detail": f"{rel} 已钉住有效 SHA"})

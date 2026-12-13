@@ -189,15 +189,23 @@ def run_solo(
     root = Path(repo_dir).resolve()
     if not root.is_dir():
         raise SoloReleaseError(f"仓库目录不存在：{root}")
-    from core.config import ConfigError, GOVERNANCE_FILES, load_governance
+    from core.config import ConfigError, GOVERNANCE_FILES, effective_takeover, load_governance
     if any((root / rel).exists() for rel in GOVERNANCE_FILES.values()):
-        from pipeline.drivers.plugin_driver import ReleaseDriverError, run_plugin_release
+        from pipeline.drivers.plugin_driver import (
+            ReleaseDriverError,
+            _verify_confirm_file,
+            run_plugin_release,
+        )
         try:
             gov = load_governance(root)
         except ConfigError as exc:
             raise SoloReleaseError(str(exc)) from exc
-        rel_cfg = (gov or {}).get("release") or {}
-        if isinstance(gov, dict) and (gov.get("enabled") is False or rel_cfg.get("driver", "plugin") == "plugin"):
+        if not isinstance(gov, dict) or gov.get("enabled") is False:
+            raise SoloReleaseError("autopilot 已在治理配置中禁用（enabled: false）")
+        rel_cfg = gov.get("release") or {}
+        if rel_cfg.get("mode") == "none":
+            raise SoloReleaseError("release.mode=none 已关闭 solo-release 自动发版链")
+        if rel_cfg.get("mode") == "solo" and rel_cfg.get("driver", "plugin") == "plugin":
             push_adapter = (lambda _r, tag, _sha: push_tag(_r, tag)) if push_tag else None
             try:
                 return run_plugin_release(
@@ -217,6 +225,19 @@ def run_solo(
                 )
             except ReleaseDriverError as exc:
                 raise SoloReleaseError(str(exc)) from exc
+        # Legacy/custom fallback under governance YAML: still enforce effective strict-min permission
+        takeover = effective_takeover(root)
+        rel_perm = takeover.get("release", "human")
+        if execute:
+            if rel_perm in ("human", "prepare"):
+                raise SoloReleaseError(f"有效 takeover.release={rel_perm} 禁止在兼容路径执行完整发版")
+            if rel_perm == "auto-confirm":
+                clean_ver, _ = normalize_version(version)
+                target_sha = _resolve_target_sha(root)
+                try:
+                    _verify_confirm_file(confirm_file, root, repo_slug or root.name, clean_ver, target_sha)
+                except ReleaseDriverError as exc:
+                    raise SoloReleaseError(str(exc)) from exc
     clean, tag = normalize_version(version)
     steps = load_steps(root, skip_check=skip_check)
     target = _resolve_target_sha(root)

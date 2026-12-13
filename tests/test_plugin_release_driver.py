@@ -10,14 +10,36 @@ from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from pipeline.drivers.plugin_driver import (  # noqa: E402
-    ReleaseDriverError,
-    refresh_codex_marketplace,
-    run_plugin_release,
-)
-from pipeline.solo import SoloReleaseError, run_solo  # noqa: E402
+ReleaseDriverError = None
+refresh_codex_marketplace = None
+run_plugin_release = None
+_default_host_installer = None
+_default_wait_release = None
+SoloReleaseError = None
+run_solo = None
+
+
+def setUpModule():
+    global ReleaseDriverError, refresh_codex_marketplace, run_plugin_release
+    global _default_host_installer, _default_wait_release, SoloReleaseError, run_solo
+    from pipeline.drivers.plugin_driver import (
+        ReleaseDriverError as _RDE,
+        _default_host_installer as _dhi,
+        _default_wait_release as _dwr,
+        refresh_codex_marketplace as _rcm,
+        run_plugin_release as _rpr,
+    )
+    from pipeline.solo import SoloReleaseError as _SRE, run_solo as _rs
+    ReleaseDriverError = _RDE
+    _default_host_installer = _dhi
+    _default_wait_release = _dwr
+    refresh_codex_marketplace = _rcm
+    run_plugin_release = _rpr
+    SoloReleaseError = _SRE
+    run_solo = _rs
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -30,7 +52,7 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def init_plugin_repo(tmp: str, *, yml_text: str, plugin_name: str = "demo", dirty: bool = False) -> tuple[Path, str]:
+def init_plugin_repo(tmp: str, *, yml_text: str, plugin_name: str = "demo", dirty: bool = False, agent_preset: str | None = "autopilot") -> tuple[Path, str]:
     repo = Path(tmp) / "repo"
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init")
@@ -38,6 +60,9 @@ def init_plugin_repo(tmp: str, *, yml_text: str, plugin_name: str = "demo", dirt
     _git(repo, "config", "user.name", "CI Bot")
     (repo / ".github").mkdir(parents=True, exist_ok=True)
     (repo / ".github" / "autopilot.yml").write_text(yml_text, encoding="utf-8")
+    if agent_preset is not None:
+        (repo / ".agent").mkdir(parents=True, exist_ok=True)
+        (repo / ".agent" / "config.json").write_text(json.dumps({"takeover": {"preset": agent_preset}}), encoding="utf-8")
     pdir = repo / "plugins" / plugin_name / ".claude-plugin"
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "plugin.json").write_text(json.dumps({"name": plugin_name, "version": "1.0.0"}), encoding="utf-8")
@@ -161,12 +186,41 @@ release:
                 run_plugin_release(repo_ac, "1.0.1", repo_slug="haigeerlab/demo", execute=True, state_dir=Path(tmp) / "s3")
 
             bad_cf = Path(tmp) / "bad_confirm.json"
-            bad_cf.write_text(json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": "0" * 40}), encoding="utf-8")
+            bad_cf.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": "0" * 40, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
             with self.assertRaises(ReleaseDriverError):
                 run_plugin_release(repo_ac, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=bad_cf, state_dir=Path(tmp) / "s3")
 
+            # Missing confirmed_by/confirmed_at rejected
+            no_auth_cf = Path(tmp) / "no_auth_confirm.json"
+            no_auth_cf.write_text(json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": sha_ac}), encoding="utf-8")
+            with self.assertRaises(ReleaseDriverError):
+                run_plugin_release(repo_ac, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=no_auth_cf, state_dir=Path(tmp) / "s3")
+
+            # Missing or stricter .agent/config.json blocks auto-confirm via strict-min
+            repo_strict, sha_strict = init_plugin_repo(tmp + "/ac_strict", yml_text=YML_AUTO_CONFIRM, agent_preset=None)
+            strict_cf = Path(tmp) / "strict_confirm.json"
+            strict_cf.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": sha_strict, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ReleaseDriverError):
+                run_plugin_release(repo_strict, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=strict_cf, state_dir=Path(tmp) / "s3")
+
             good_cf = Path(tmp) / "good_confirm.json"
-            good_cf.write_text(json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": sha_ac}), encoding="utf-8")
+            good_cf.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": sha_ac, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+
+            # Origin remote mismatch rejected
+            _git(repo_ac, "remote", "add", "origin", "https://github.com/other/wrong.git")
+            with self.assertRaises(ReleaseDriverError):
+                run_plugin_release(repo_ac, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=good_cf, state_dir=Path(tmp) / "s3")
+            _git(repo_ac, "remote", "remove", "origin")
+
             ok_ac = run_plugin_release(
                 repo_ac,
                 "1.0.1",
@@ -189,7 +243,10 @@ release:
             # Create annotated tag pointing to head_sha
             _git(repo, "tag", "-a", "v1.0.1", "-m", "release v1.0.1")
             cf = Path(tmp) / "confirm.json"
-            cf.write_text(json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": head_sha}), encoding="utf-8")
+            cf.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": head_sha, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
             pushed = []
 
             res_match = run_plugin_release(
@@ -225,7 +282,10 @@ release:
         with tempfile.TemporaryDirectory() as tmp:
             repo, head_sha = init_plugin_repo(tmp, yml_text=YML_AUTO_CONFIRM)
             cf = Path(tmp) / "confirm.json"
-            cf.write_text(json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": head_sha}), encoding="utf-8")
+            cf.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": head_sha, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
             state_dir = Path(tmp) / "state"
             calls = []
             agy_attempts = {"n": 0}
@@ -300,6 +360,98 @@ release:
 
             with self.assertRaises(SoloReleaseError):
                 run_solo(repo, "1.0.1", execute=True)  # missing confirm_file wraps as SoloReleaseError
+
+            # release.mode: none must refuse solo-release
+            yml_none = YML_AUTO_CONFIRM.replace("  mode: solo\n", "  mode: none\n")
+            repo_none, _ = init_plugin_repo(tmp + "/none", yml_text=yml_none)
+            with self.assertRaises(SoloReleaseError):
+                run_solo(repo_none, "1.0.1", execute=False)
+
+    def test_local_tag_leftover_still_pushes_to_remote_and_prepare_cli_text_safe(self):
+        import contextlib
+        import io
+        from orchestrator import cli as hub_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, head_sha = init_plugin_repo(tmp + "/bare_case", yml_text=YML_AUTO_CONFIRM)
+            bare = Path(tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            _git(repo, "remote", "add", "origin", str(bare))
+            # Simulate interrupted run where local annotated tag exists, but origin lacks it
+            _git(repo, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
+            cf = Path(tmp) / "cf.json"
+            cf.write_text(
+                json.dumps({"repo": "repo", "version": "1.0.1", "head_sha": head_sha, "confirmed_by": "maintainer", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+            pushed = []
+
+            def fake_push(r, tag, sha):
+                pushed.append(tag)
+                _git(r, "push", "origin", tag)
+                return True, "pushed"
+
+            res = run_plugin_release(
+                repo,
+                "1.0.1",
+                repo_slug="repo",
+                execute=True,
+                confirm_file=cf,
+                push_tag=fake_push,
+                wait_release=lambda r, t, s: (True, "ok"),
+                host_installer=lambda h, **kw: {"installed": True, "verified": True, "method": "stub"},
+                notifier=lambda t, m: None,
+                state_dir=Path(tmp) / "state",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(pushed, ["v1.0.1"])
+
+            # Non-JSON prepare-only CLI must not crash with KeyError
+            repo_prep, _ = init_plugin_repo(tmp + "/prep_cli", yml_text=YML_AUTO_CONFIRM.replace("release: auto-confirm", "release: prepare"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = hub_cli.main(["solo-release", "--repo", "haigeerlab/demo", "--version", "1.0.1", "--checkout", str(repo_prep), "--execute"])
+            self.assertEqual(rc, 1)
+            self.assertIn("prepare-only", out.getvalue())
+
+    def test_default_installer_fails_closed_and_wait_release_polls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Missing CLI/marketplace fails closed with verified=False
+            r_claude_miss = _default_host_installer("claude", repo_dir=root, version="1.0.1", release_cfg={"pluginName": "demo"}, which_fn=lambda _: None)
+            self.assertFalse(r_claude_miss["verified"])
+            r_codex_miss = _default_host_installer("codex", repo_dir=root, version="1.0.1", release_cfg={"pluginName": "demo"})
+            self.assertFalse(r_codex_miss["verified"])
+            r_agy_miss = _default_host_installer("agy", repo_dir=root, version="1.0.1", release_cfg={"pluginName": "demo"}, which_fn=lambda _: None)
+            self.assertFalse(r_agy_miss["verified"])
+
+            # Verified claude path succeeds only when version matches
+            def fake_run(cmd, cwd, env):
+                if "list" in cmd:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo@mkt", "version": "1.0.1"}]), stderr="")
+                return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+            r_claude_ok = _default_host_installer(
+                "claude",
+                repo_dir=root,
+                version="1.0.1",
+                release_cfg={"pluginName": "demo"},
+                which_fn=lambda name: f"/usr/bin/{name}",
+                run_fn=fake_run,
+            )
+            self.assertTrue(r_claude_ok["installed"] and r_claude_ok["verified"])
+
+            # Polling wait_release retries across sleep intervals until ready
+            attempts = {"n": 0}
+
+            def fake_view(r, t):
+                attempts["n"] += 1
+                return (attempts["n"] >= 3, "pending" if attempts["n"] < 3 else "ready")
+
+            ready, detail = _default_wait_release(root, "v1.0.1", 5, view_fn=fake_view, sleep_fn=lambda _: None)
+            self.assertTrue(ready)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(detail, "ready")
 
 
 if __name__ == "__main__":

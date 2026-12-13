@@ -2,22 +2,24 @@
 
 Spec: `spec/plugin-release-driver.md`. Stdlib only; Python 3.9+ compatible.
 Replaces duplicated per-repo `scripts/autopilot_release.py` scripts with a single
-governance-driven engine enforcing clean worktree preflight, permission boundaries,
-Core-exclusive `tag`/`publish_wait`/`record` stages, annotated tag dereferencing,
-and per-host resume state.
+governance-driven engine enforcing clean worktree preflight, strict-min permission
+boundaries, Core-exclusive `tag`/`publish_wait`/`record` stages, local+remote
+annotated tag dereferencing, and per-host resume state.
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from core.config import ConfigError, load_governance
+from core.config import ConfigError, effective_takeover, load_governance
 
 VERSION_RE = re.compile(
     r"^v?(\d+\.\d+\.\d+(?:-(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+(?:[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?)$"
@@ -46,6 +48,21 @@ def _normalize_version(version: Any) -> tuple[str, str]:
     return clean, f"v{clean}"
 
 
+def _parse_iso(ts: Any) -> datetime.datetime | None:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
 def _resolve_target_sha(root: Path) -> str:
     try:
         proc = subprocess.run(
@@ -60,6 +77,37 @@ def _resolve_target_sha(root: Path) -> str:
     if proc.returncode != 0 or not SHA_RE.fullmatch(sha):
         raise ReleaseDriverError("仓库不在有效的 git HEAD 提交上")
     return sha
+
+
+def _extract_remote_slug(url: str) -> str | None:
+    raw = url.strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        parsed = urlparse(raw)
+        path = (parsed.path or "").strip("/")
+    elif ":" in raw:
+        path = raw.split(":", 1)[1].strip("/")
+    else:
+        return None
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[-2]}/{parts[-1]}"
+    return None
+
+
+def _get_origin_url(root: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or "").strip() or None
 
 
 def _ensure_clean_worktree(root: Path, checker: Callable[[Path], bool] | None = None) -> None:
@@ -87,7 +135,7 @@ def _default_runner(command: Any, cwd: Path, env: dict[str, str]) -> Any:
     return subprocess.run(list(args), cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
 
 
-def _default_tag_resolver(root: Path, tag: str) -> str | None:
+def _default_local_tag_resolver(root: Path, tag: str) -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
         capture_output=True,
@@ -100,17 +148,49 @@ def _default_tag_resolver(root: Path, tag: str) -> str | None:
     return sha if SHA_RE.fullmatch(sha) else None
 
 
-def _default_push_tag(root: Path, tag: str, target_sha: str) -> tuple[bool, str]:
-    created = subprocess.run(
-        ["git", "-C", str(root), "tag", "-a", tag, "-m", f"release {tag}", target_sha],
+def _default_remote_tag_resolver(root: Path, tag: str) -> tuple[bool, str | None]:
+    """Return `(has_origin, remote_commit_sha)` using `git ls-remote`."""
+    if not _get_origin_url(root):
+        return False, None
+    proc = subprocess.run(
+        ["git", "-C", str(root), "ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if created.returncode != 0:
-        return False, (created.stderr or created.stdout or "git tag failed").strip()
+    if proc.returncode != 0:
+        return True, None
+    direct_sha = None
+    deref_sha = None
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) != 2 or not SHA_RE.fullmatch(parts[0]):
+            continue
+        sha, ref = parts
+        if ref == f"refs/tags/{tag}^{{}}":
+            deref_sha = sha
+        elif ref == f"refs/tags/{tag}":
+            direct_sha = sha
+    return True, deref_sha or direct_sha
+
+
+def _default_push_tag(root: Path, tag: str, target_sha: str) -> tuple[bool, str]:
+    local_commit = _default_local_tag_resolver(root, tag)
+    if local_commit is not None and local_commit != target_sha:
+        return False, f"本地 tag {tag} 已存在但指向 {local_commit}，与目标 {target_sha} 不一致"
+    if local_commit is None:
+        created = subprocess.run(
+            ["git", "-C", str(root), "tag", "-a", tag, "-m", f"release {tag}", target_sha],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if created.returncode != 0:
+            return False, (created.stderr or created.stdout or "git tag failed").strip()
+    if not _get_origin_url(root):
+        return True, "no-origin-skipped"
     pushed = subprocess.run(
-        ["git", "-C", str(root), "push", "origin", tag],
+        ["git", "-C", str(root), "push", "origin", f"refs/tags/{tag}"],
         capture_output=True,
         text=True,
         check=False,
@@ -118,25 +198,37 @@ def _default_push_tag(root: Path, tag: str, target_sha: str) -> tuple[bool, str]
     return pushed.returncode == 0, (pushed.stderr or pushed.stdout or "").strip()
 
 
-def _default_wait_release(root: Path, tag: str, wait_sec: int) -> tuple[bool, str]:
-    proc = subprocess.run(
-        ["gh", "release", "view", tag],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0:
-        return True, "ready"
-    return False, (proc.stderr or proc.stdout or f"release {tag} not ready").strip()
+def _default_wait_release(
+    root: Path,
+    tag: str,
+    wait_sec: int,
+    *,
+    view_fn: Callable[[Path, str], tuple[bool, str]] | None = None,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[bool, str]:
+    def _gh_view(r: Path, t: str) -> tuple[bool, str]:
+        proc = subprocess.run(
+            ["gh", "release", "view", t],
+            cwd=str(r),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()
 
-
-def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
-    return {"installed": True, "verified": True, "method": f"noop:{host}"}
-
-
-def _default_notifier(title: str, message: str) -> None:
-    return None
+    check = view_fn or _gh_view
+    deadline = time.monotonic() + max(0, int(wait_sec))
+    last_detail = ""
+    while True:
+        ok, detail = check(root, tag)
+        if ok:
+            return True, detail or "ready"
+        last_detail = detail
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sleep_fn(min(10.0, remaining))
+    return False, last_detail or f"release {tag} not ready within {wait_sec}s"
 
 
 def refresh_codex_marketplace(
@@ -147,7 +239,7 @@ def refresh_codex_marketplace(
     """Refresh a Codex marketplace entry cleanly for both `local` directory and `git` sources."""
     source_type = str(cfg.get("source_type") or "git").strip().lower()
     mkt_path = Path(str(cfg.get("path") or "")).expanduser()
-    if not str(mkt_path):
+    if not str(cfg.get("path") or "").strip():
         raise ReleaseDriverError("Codex marketplace 缺少 path")
     if source_type == "local":
         plugin_name = str(cfg.get("plugin_name") or "").strip()
@@ -169,8 +261,100 @@ def refresh_codex_marketplace(
     return {"ok": True, "method": "git", "target": str(mkt_path)}
 
 
+def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
+    """Verify/install plugin in the target host CLI fail-closed; never fabricates success."""
+    root = Path(kwargs["repo_dir"])
+    version = str(kwargs["version"])
+    release_cfg = kwargs.get("release_cfg") or {}
+    plugin_name = str(release_cfg.get("pluginName") or root.name)
+    plugin_dir = root / str(release_cfg.get("pluginDir") or f"plugins/{plugin_name}")
+    which = kwargs.get("which_fn") or shutil.which
+    run_fn = kwargs.get("run_fn") or _default_runner
+    env = dict(os.environ)
+
+    if host == "claude":
+        cli_bin = which("claude")
+        if not cli_bin:
+            return {"installed": False, "verified": False, "detail": "未找到 claude CLI，无法自动安装或验证 Claude 插件"}
+        proc = run_fn([cli_bin, "plugin", "update", plugin_name], root, env)
+        if proc.returncode != 0:
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            return {"installed": False, "verified": False, "detail": f"claude plugin update 失败：{detail}"}
+        vproc = run_fn([cli_bin, "plugin", "list", "--json"], root, env)
+        if vproc.returncode != 0:
+            return {"installed": True, "verified": False, "detail": "claude plugin list --json 验证失败"}
+        try:
+            items = json.loads(getattr(vproc, "stdout", "[]") or "[]")
+        except json.JSONDecodeError:
+            return {"installed": True, "verified": False, "detail": "claude plugin list --json 输出不可解析"}
+        matched = any(
+            isinstance(it, dict) and str(it.get("name") or "").split("@")[0] == plugin_name and it.get("version") == version
+            for it in (items if isinstance(items, list) else [])
+        )
+        return {
+            "installed": True,
+            "verified": matched,
+            "method": "claude-cli",
+            "detail": f"version={version} verified={matched}",
+        }
+
+    if host == "codex":
+        mkt_cfg = kwargs.get("codex_marketplace") or release_cfg.get("codex_marketplace")
+        if isinstance(mkt_cfg, dict) and mkt_cfg.get("path"):
+            refresh_res = refresh_codex_marketplace(mkt_cfg, runner=run_fn)
+            target_manifest = Path(refresh_res["target"]) / ".codex-plugin" / "plugin.json"
+            if not target_manifest.is_file():
+                return {"installed": False, "verified": False, "detail": f"Codex 插件清单缺失：{target_manifest}"}
+            data = json.loads(target_manifest.read_text(encoding="utf-8"))
+            ok = data.get("version") == version
+            return {"installed": True, "verified": ok, "method": refresh_res["method"], "detail": f"version={data.get('version')}"}
+        return {"installed": False, "verified": False, "detail": "未配置 Codex marketplace 刷新目标"}
+
+    if host == "agy":
+        cli_bin = which("agy")
+        if not cli_bin:
+            return {"installed": False, "verified": False, "detail": "未找到 agy CLI，无法自动安装或验证 AGY 插件"}
+        manifest_path = plugin_dir / ".antigravity-plugin" / "plugin.json"
+        if not manifest_path.is_file():
+            return {"installed": False, "verified": False, "detail": f"AGY 插件清单缺失：{manifest_path}"}
+        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if mdata.get("version") != version:
+            return {"installed": False, "verified": False, "detail": f"AGY 清单版本 {mdata.get('version')} != {version}"}
+        vproc = run_fn([cli_bin, "plugin", "validate", "--json", str(plugin_dir)], root, env)
+        ok = vproc.returncode == 0
+        return {
+            "installed": ok,
+            "verified": ok,
+            "method": "agy-cli",
+            "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200],
+        }
+
+    return {"installed": False, "verified": False, "detail": f"未知宿主：{host}"}
+
+
+def _default_notifier(title: str, message: str) -> None:
+    if sys_platform_darwin():
+        try:
+            script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+            subprocess.run(
+                ["osascript", "-e", script, str(title), str(message)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def sys_platform_darwin() -> bool:
+    import sys as _sys
+    return _sys.platform == "darwin"
+
+
 def _verify_confirm_file(
     confirm_file: str | Path | None,
+    root: Path,
     repo_slug: str,
     clean_version: str,
     target_sha: str,
@@ -186,14 +370,27 @@ def _verify_confirm_file(
         raise ReleaseDriverError(f"无法读取授权凭证文件：{exc}") from exc
     if not isinstance(data, dict):
         raise ReleaseDriverError("授权凭证必须是 JSON 对象")
+
     cf_repo = str(data.get("repo") or "").strip()
     cf_ver = str(data.get("version") or "").strip().lstrip("v")
     cf_sha = str(data.get("head_sha") or "").strip()
+    confirmed_by = str(data.get("confirmed_by") or "").strip()
+    confirmed_at = _parse_iso(data.get("confirmed_at"))
+
+    if not confirmed_by or confirmed_at is None:
+        raise ReleaseDriverError("授权凭证缺少有效的 confirmed_by 或 confirmed_at ISO 时间戳")
     if cf_repo != repo_slug or cf_ver != clean_version or cf_sha != target_sha:
         raise ReleaseDriverError(
             f"授权凭证与当前目标不匹配：期望 ({repo_slug}, {clean_version}, {target_sha})，"
             f"实际 ({cf_repo}, {cf_ver}, {cf_sha})"
         )
+    origin_url = _get_origin_url(root)
+    if origin_url:
+        origin_slug = _extract_remote_slug(origin_url)
+        if origin_slug and origin_slug.casefold() != repo_slug.casefold():
+            raise ReleaseDriverError(
+                f"授权凭证仓库 {repo_slug} 与本地 git origin 远端 ({origin_slug}) 不匹配"
+            )
     return data
 
 
@@ -241,6 +438,7 @@ def run_plugin_release(
     host_installer: Callable[..., dict[str, Any]] | None = None,
     notifier: Callable[[str, str], Any] | None = None,
     tag_resolver: Callable[[Path, str], str | None] | None = None,
+    remote_tag_resolver: Callable[[Path, str], tuple[bool, str | None]] | None = None,
     worktree_checker: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic plugin release driven by `.github/autopilot.yml`."""
@@ -257,9 +455,14 @@ def run_plugin_release(
     if gov.get("enabled") is False:
         raise ReleaseDriverError("autopilot 已在治理配置中禁用（enabled: false）")
 
-    takeover = gov.get("takeover") or {}
-    release_mode = str(takeover.get("release") or "human")
     release_cfg = gov.get("release") or {}
+    if release_cfg.get("mode") != "solo" or release_cfg.get("driver", "plugin") != "plugin":
+        raise ReleaseDriverError(
+            f"当前仓库 release 配置（mode={release_cfg.get('mode')!r}, driver={release_cfg.get('driver')!r}）不适用 plugin 发版驱动"
+        )
+
+    takeover = effective_takeover(root)
+    release_mode = str(takeover.get("release") or "human")
     checks_cfg = gov.get("checks") or {}
     check_cmd = checks_cfg.get("full")
     hooks = _validate_hooks(release_cfg.get("hooks"))
@@ -301,11 +504,11 @@ def run_plugin_release(
     # Preflight 1: dirty worktree blocks BEFORE any hook runs
     _ensure_clean_worktree(root, worktree_checker)
 
-    # Preflight 2: permission boundaries
+    # Preflight 2: strict-min permission boundaries
     if release_mode == "human":
-        raise ReleaseDriverError("takeover.release=human 仅允许人工发版，禁止自动执行")
+        raise ReleaseDriverError("有效 takeover.release=human 仅允许人工发版，禁止自动执行")
     if release_mode == "auto-confirm":
-        _verify_confirm_file(confirm_file, slug, clean, target)
+        _verify_confirm_file(confirm_file, root, slug, clean, target)
 
     state_path = _state_file_path(state_dir, slug, clean)
     if resume and state_path.is_file():
@@ -329,7 +532,8 @@ def run_plugin_release(
     wait_fn = wait_release or _default_wait_release
     install_fn = host_installer or _default_host_installer
     notify_fn = notifier or _default_notifier
-    resolve_tag_fn = tag_resolver or _default_tag_resolver
+    resolve_local_fn = tag_resolver or _default_local_tag_resolver
+    resolve_remote_fn = remote_tag_resolver or _default_remote_tag_resolver
 
     env = dict(
         os.environ,
@@ -389,20 +593,33 @@ def run_plugin_release(
             "repo_dir": str(root),
             "completed_steps": completed,
             "failed_step": "tag",
+            "returncode": 1,
             "reason": "prepare-mode-refuses-tag-push",
-            "detail": "takeover.release=prepare 仅执行到准备阶段，拒绝推送 tag。",
+            "detail": "有效 takeover.release=prepare 仅执行到准备阶段，拒绝推送 tag。",
             "state_file": str(state_path),
         }
 
-    # Core-exclusive stage: tag (with annotated tag dereference reconciliation)
+    # Core-exclusive stage: tag (reconcile local and remote separately before marking published)
     if not (resume and state["stages"].get("tag")):
-        existing_commit = resolve_tag_fn(root, tag)
-        if existing_commit is not None:
-            if existing_commit != target:
-                raise ReleaseDriverError(
-                    f"tag {tag} 已存在但解引用 commit {existing_commit} 与目标 {target} 不一致"
-                )
+        local_commit = resolve_local_fn(root, tag)
+        if local_commit is not None and local_commit != target:
+            raise ReleaseDriverError(
+                f"本地 tag {tag} 已存在但解引用 commit {local_commit} 与目标 {target} 不一致"
+            )
+        has_origin, remote_commit = resolve_remote_fn(root, tag)
+        if has_origin:
+            if remote_commit is not None:
+                if remote_commit != target:
+                    raise ReleaseDriverError(
+                        f"远端 tag {tag} 已存在但解引用 commit {remote_commit} 与目标 {target} 不一致"
+                    )
+                already_published = True
+            else:
+                already_published = False
         else:
+            already_published = local_commit == target
+
+        if not already_published:
             pushed, push_detail = push_fn(root, tag, target)
             if not pushed:
                 _save_state(state_path, state)

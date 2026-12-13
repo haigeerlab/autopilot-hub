@@ -191,6 +191,25 @@ def _digest_approvals(approvals: list[tuple[str, str, str, str, str]]) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+def _verify_base_checkout(snapshot: dict[str, Any]) -> str | None:
+    base_checkout = snapshot.get("base_checkout")
+    base_sha = str(snapshot.get("base_sha") or "")
+    explicit_sha = snapshot.get("base_checkout_sha")
+    if explicit_sha and base_sha and explicit_sha != base_sha:
+        return f"base checkout SHA ({explicit_sha}) != PR base_sha ({base_sha})"
+    if base_checkout and (Path(base_checkout) / ".git").exists() and SHA40_RE.match(base_sha):
+        proc = subprocess.run(
+            ["git", "-C", str(base_checkout), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        head = (proc.stdout or "").strip()
+        if proc.returncode != 0 or head != base_sha:
+            return f"base checkout HEAD ({head or 'unknown'}) != PR base_sha ({base_sha})"
+    return None
+
+
 def evaluate_t4_guard(
     snapshot: dict[str, Any],
     *,
@@ -213,93 +232,116 @@ def evaluate_t4_guard(
             "PR 文件列表分页不完整，按 fail-closed 阻断（无法确认是否触及 T4）。",
         )
 
+    base_err = _verify_base_checkout(snapshot)
+    if base_err:
+        return _fail(snapshot, "base-config-invalid", f"base checkout 与 PR base_sha 不一致：{base_err}")
+
     try:
         gov, risk_cfg = _load_base_config(snapshot.get("base_checkout"))
     except (ConfigError, ValueError, yamlsub.YamlSubsetError, OSError) as exc:
         return _fail(snapshot, "base-config-invalid", f"base_sha 配置无法解析：{exc}")
 
+    tpl = templates if templates is not None else load_templates()
+    eval_files: list[dict[str, Any]] = []
+    for f in files:
+        eval_files.append(f)
+        prev = f.get("previous_filename") if isinstance(f, dict) else None
+        if isinstance(prev, str) and prev:
+            eval_files.append({
+                "filename": prev,
+                "status": "removed",
+                "additions": 0,
+                "deletions": 0,
+                "patch": None,
+            })
+
     if isinstance(gov, dict) and gov.get("enabled") is False:
-        return {
+        success_res: dict[str, Any] = {
             "ok": True,
             "t4": False,
             "reason": "autopilot-disabled",
             "message": "base_sha 治理配置已显式关闭 autopilot（enabled: false），放行。",
             "snapshot": _snapshot_meta(snapshot, None),
         }
+    else:
+        result = classify(eval_files, tpl, config=risk_cfg, verified=())
+        if result["tier"] != "T4":
+            success_res = {
+                "ok": True,
+                "t4": False,
+                "reason": "non-t4",
+                "message": f"本次改动风险级别为 {result['tier']}（非 T4），T4 护栏放行。",
+                "snapshot": _snapshot_meta(snapshot, None),
+            }
+        else:
+            if snapshot.get("auto_merge") is not None:
+                return _fail(
+                    snapshot,
+                    "t4-auto-merge-queued",
+                    "命中 T4 改动且 PR 已挂载 auto-merge；请先取消 auto-merge 再人工审批合并。",
+                )
 
-    tpl = templates if templates is not None else load_templates()
-    result = classify(files, tpl, config=risk_cfg, verified=())
-    if result["tier"] != "T4":
-        return {
-            "ok": True,
-            "t4": False,
-            "reason": "non-t4",
-            "message": f"本次改动风险级别为 {result['tier']}（非 T4），T4 护栏放行。",
-            "snapshot": _snapshot_meta(snapshot, None),
-        }
+            if bool(snapshot.get("timeline_incomplete")) or bool(snapshot.get("reviews_truncated")) or bool(snapshot.get("comments_truncated")):
+                return _fail(
+                    snapshot,
+                    "timeline-incomplete",
+                    "PR timeline / review / comment 分页不完整，按 fail-closed 阻断。",
+                )
 
-    if snapshot.get("auto_merge") is not None:
-        return _fail(
-            snapshot,
-            "t4-auto-merge-queued",
-            "命中 T4 改动且 PR 已挂载 auto-merge；请先取消 auto-merge 再人工审批合并。",
-        )
+            timeline_events = snapshot.get("timeline_events") or []
+            latest_base_change, timeline_valid = _latest_base_ref_change(timeline_events)
+            if not timeline_valid:
+                return _fail(
+                    snapshot,
+                    "timeline-incomplete",
+                    "PR timeline 中 base_ref_changed 事件缺少有效时间戳，按 fail-closed 阻断。",
+                )
 
-    if bool(snapshot.get("timeline_incomplete")) or bool(snapshot.get("reviews_truncated")) or bool(snapshot.get("comments_truncated")):
-        return _fail(
-            snapshot,
-            "timeline-incomplete",
-            "PR timeline / review / comment 分页不完整，按 fail-closed 阻断。",
-        )
+            policy = (gov or {}).get("t4_policy") or {}
+            mode = str(policy.get("mode") or "anti-mistake")
+            allowed_approvers = {str(x) for x in (policy.get("allowed_approvers") or [])}
 
-    timeline_events = snapshot.get("timeline_events") or []
-    latest_base_change, timeline_valid = _latest_base_ref_change(timeline_events)
-    if not timeline_valid:
-        return _fail(
-            snapshot,
-            "timeline-incomplete",
-            "PR timeline 中 base_ref_changed 事件缺少有效时间戳，按 fail-closed 阻断。",
-        )
+            approvals = _valid_approvals(snapshot, mode, allowed_approvers, latest_base_change, permission_fn)
+            if not approvals:
+                head12 = str(snapshot.get("head_sha") or "")[:12]
+                base_ref = str(snapshot.get("base_ref") or "")
+                hint = (
+                    f"请由白名单非作者审批人（{', '.join(sorted(allowed_approvers)) or '未配置'}）提交 APPROVED Review"
+                    if mode == "strict-separation"
+                    else f"请由具备 write/maintain/admin 权限的维护者提交 APPROVED Review，或评论 `/t4-approve {base_ref}:{head12}`"
+                )
+                return _fail(snapshot, "t4-approval-required", f"命中 T4 高危改动且尚无有效人工放行确认：{hint}。")
 
-    policy = (gov or {}).get("t4_policy") or {}
-    mode = str(policy.get("mode") or "anti-mistake")
-    allowed_approvers = {str(x) for x in (policy.get("allowed_approvers") or [])}
-
-    approvals = _valid_approvals(snapshot, mode, allowed_approvers, latest_base_change, permission_fn)
-    if not approvals:
-        head12 = str(snapshot.get("head_sha") or "")[:12]
-        base_ref = str(snapshot.get("base_ref") or "")
-        hint = (
-            f"请由白名单非作者审批人（{', '.join(sorted(allowed_approvers)) or '未配置'}）提交 APPROVED Review"
-            if mode == "strict-separation"
-            else f"请由具备 write/maintain/admin 权限的维护者提交 APPROVED Review，或评论 `/t4-approve {base_ref}:{head12}`"
-        )
-        return _fail(snapshot, "t4-approval-required", f"命中 T4 高危改动且尚无有效人工放行确认：{hint}。")
-
-    digest = _digest_approvals(approvals)
-    meta = _snapshot_meta(snapshot, digest)
+            digest = _digest_approvals(approvals)
+            success_res = {
+                "ok": True,
+                "t4": True,
+                "reason": "t4-approved",
+                "message": f"命中 T4，已通过 {mode} 人工确认（{len(approvals)} 条有效授权）。",
+                "snapshot": _snapshot_meta(snapshot, digest),
+            }
 
     if recheck_fn is not None:
+        meta = success_res["snapshot"]
         try:
             live = recheck_fn()
         except Exception as exc:
-            return _fail(snapshot, "snapshot-drifted-before-publish", f"发布前复核失败：{exc}", approval_digest=digest)
+            return _fail(snapshot, "snapshot-drifted-before-publish", f"发布前复核失败：{exc}", approval_digest=meta.get("approval_digest"))
         live_res = evaluate_t4_guard(live, templates=tpl, permission_fn=permission_fn, recheck_fn=None)
-        if not live_res.get("ok") or live_res.get("snapshot") != meta or live.get("auto_merge") is not None:
+        if (
+            not live_res.get("ok")
+            or live_res.get("snapshot") != meta
+            or live_res.get("t4") != success_res["t4"]
+            or (success_res["t4"] and live.get("auto_merge") is not None)
+        ):
             return _fail(
                 snapshot,
                 "snapshot-drifted-before-publish",
                 f"发布前实时复核检测到快照漂移或已失效（live reason: {live_res.get('reason')}），按 fail-closed 阻断。",
-                approval_digest=digest,
+                approval_digest=meta.get("approval_digest"),
             )
 
-    return {
-        "ok": True,
-        "t4": True,
-        "reason": "t4-approved",
-        "message": f"命中 T4，已通过 {mode} 人工确认（{len(approvals)} 条有效授权）。",
-        "snapshot": meta,
-    }
+    return success_res
 
 
 def _gh_api_json(endpoint: str, *, paginate: bool = False) -> Any:
@@ -328,6 +370,7 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
     files = [
         {
             "filename": f.get("filename", ""),
+            "previous_filename": f.get("previous_filename"),
             "status": f.get("status", ""),
             "additions": f.get("additions", 0),
             "deletions": f.get("deletions", 0),

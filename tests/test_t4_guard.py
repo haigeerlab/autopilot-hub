@@ -5,9 +5,18 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from rules.t4_guard import evaluate_t4_guard, publish_check_run  # noqa: E402
+evaluate_t4_guard = None
+publish_check_run = None
+
+
+def setUpModule():
+    global evaluate_t4_guard, publish_check_run
+    from rules.t4_guard import evaluate_t4_guard as _eval, publish_check_run as _pub
+    evaluate_t4_guard = _eval
+    publish_check_run = _pub
 
 
 BASE_YML_ANTI = """version: 1
@@ -275,6 +284,40 @@ class T4GuardTest(unittest.TestCase):
         res_fail = {"ok": False, "t4": True, "reason": "t4-approval-required", "message": "blocked"}
         publish_check_run("haigeerlab/demo", head, res_fail, runner=fake_runner)
         self.assertEqual(captured[1][1]["conclusion"], "failure")
+
+    def test_rename_protects_previous_filename_and_base_sha_mismatch_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = make_base_checkout(tmp)
+            # Renaming a T4 workflow file to a plain doc must trigger T4 via previous_filename
+            snap_rename = make_snapshot(
+                base,
+                files=[{
+                    "filename": "docs/moved.md",
+                    "previous_filename": ".github/workflows/ci.yml",
+                    "status": "renamed",
+                    "additions": 0,
+                    "deletions": 0,
+                    "patch": None,
+                }],
+            )
+            res_rename = evaluate_t4_guard(snap_rename)
+            self.assertFalse(res_rename["ok"])
+            self.assertTrue(res_rename["t4"])
+            self.assertEqual(res_rename["reason"], "t4-approval-required")
+
+            # Mismatched base_checkout_sha must fail closed
+            snap_bad_base = make_snapshot(base, files=[{"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "+x"}])
+            snap_bad_base["base_checkout_sha"] = "f" * 40
+            res_bad_base = evaluate_t4_guard(snap_bad_base)
+            self.assertFalse(res_bad_base["ok"])
+            self.assertEqual(res_bad_base["reason"], "base-config-invalid")
+
+            # Non-T4 pass still fails if live recheck drifts to T4
+            snap_non_t4 = make_snapshot(base, files=[{"filename": "docs/a.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "+x"}])
+            drifted_to_t4 = make_snapshot(base)
+            res_drift = evaluate_t4_guard(snap_non_t4, recheck_fn=lambda: drifted_to_t4)
+            self.assertFalse(res_drift["ok"])
+            self.assertEqual(res_drift["reason"], "snapshot-drifted-before-publish")
 
 
 if __name__ == "__main__":
