@@ -27,6 +27,15 @@ from risk.tiers import classify, load_templates, read_repo_config_at
 WRITE_ROLES = frozenset({"write", "maintain", "admin"})
 APPROVE_CMD_RE = re.compile(r"^\s*/t4-approve\s+([^\s:]+):([0-9a-fA-F]{12})\s*$", re.MULTILINE)
 GH_USER_RE = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
+ACTION_REQUIRED_REASONS = frozenset({"t4-approval-required"})
+
+
+def _check_run_conclusion(result: dict[str, Any]) -> str:
+    if result.get("ok"):
+        return "success"
+    if str(result.get("reason") or "") in ACTION_REQUIRED_REASONS:
+        return "action_required"
+    return "failure"
 
 
 def _parse_iso(ts: Any) -> datetime.datetime | None:
@@ -66,17 +75,26 @@ def _fail(snapshot: dict[str, Any], reason: str, message: str, *, t4: bool = Tru
     }
 
 
-def _has_write_permission(user: str, permissions: dict[str, Any],
-                          permission_fn: Callable[[str], Any] | None) -> bool:
+def _check_write_permission(
+    user: str,
+    permissions: dict[str, Any],
+    permission_errors: dict[str, Any],
+    permission_fn: Callable[[str], Any] | None,
+) -> tuple[bool, bool]:
     if not user:
-        return False
-    try:
-        role = permission_fn(user) if permission_fn is not None else permissions.get(user)
-    except Exception:
-        return False
+        return False, False
+    if permission_fn is not None:
+        try:
+            role = permission_fn(user)
+        except Exception:
+            return False, True
+    elif user in permission_errors:
+        return False, True
+    else:
+        role = permissions.get(user)
     if isinstance(role, bool):
-        return role
-    return str(role or "").strip().lower() in WRITE_ROLES
+        return role, False
+    return (str(role or "").strip().lower() in WRITE_ROLES), False
 
 
 def _load_base_config(base_checkout: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -106,15 +124,21 @@ def _latest_base_ref_change(timeline_events: list[dict[str, Any]]) -> tuple[date
     return latest, True
 
 
-def _valid_approvals(snapshot: dict[str, Any], mode: str, allowed_approvers: set[str],
-                     latest_base_change: datetime.datetime | None,
-                     permission_fn: Callable[[str], Any] | None) -> list[tuple[str, str, str, str, str]]:
+def _valid_approvals(
+    snapshot: dict[str, Any],
+    mode: str,
+    allowed_approvers: set[str],
+    latest_base_change: datetime.datetime | None,
+    permission_fn: Callable[[str], Any] | None,
+) -> tuple[list[tuple[str, str, str, str, str]], set[str]]:
     head_sha = str(snapshot.get("head_sha") or "")
     base_ref = str(snapshot.get("base_ref") or "")
     pr_author = str(snapshot.get("pr_author") or "")
     permissions = snapshot.get("permissions") or {}
+    permission_errors = snapshot.get("permission_errors") or {}
 
     valid: list[tuple[str, str, str, str, str]] = []
+    perm_failures: set[str] = set()
 
     # Track per-user latest state on head_sha so a subsequent CHANGES_REQUESTED revokes prior approval.
     reviews_by_user: dict[str, list[tuple[datetime.datetime, dict[str, Any]]]] = {}
@@ -140,11 +164,15 @@ def _valid_approvals(snapshot: dict[str, Any], mode: str, allowed_approvers: set
             continue
         if latest_base_change is not None and latest_dt <= latest_base_change:
             continue
-        if not _has_write_permission(user, permissions, permission_fn):
-            continue
         if mode == "strict-separation":
             if user == pr_author or user not in allowed_approvers:
                 continue
+        has_perm, perm_err = _check_write_permission(user, permissions, permission_errors, permission_fn)
+        if perm_err:
+            perm_failures.add(user)
+            continue
+        if not has_perm:
+            continue
         valid.append((
             "review",
             str(latest_rev.get("id") or ""),
@@ -165,25 +193,30 @@ def _valid_approvals(snapshot: dict[str, Any], mode: str, allowed_approvers: set
                 continue
             if latest_base_change is not None and ts_dt <= latest_base_change:
                 continue
-            if not _has_write_permission(user, permissions, permission_fn):
-                continue
             matched = False
             for m in APPROVE_CMD_RE.finditer(body):
                 cmd_base, cmd_head12 = m.group(1), m.group(2).lower()
                 if cmd_base == base_ref and cmd_head12 == head12:
                     matched = True
                     break
-            if matched:
-                valid.append((
-                    "comment",
-                    str(cmt.get("id") or ""),
-                    user,
-                    ts_dt.isoformat(),
-                    f"{base_ref}:{head12}",
-                ))
+            if not matched:
+                continue
+            has_perm, perm_err = _check_write_permission(user, permissions, permission_errors, permission_fn)
+            if perm_err:
+                perm_failures.add(user)
+                continue
+            if not has_perm:
+                continue
+            valid.append((
+                "comment",
+                str(cmt.get("id") or ""),
+                user,
+                ts_dt.isoformat(),
+                f"{base_ref}:{head12}",
+            ))
 
     valid.sort()
-    return valid
+    return valid, perm_failures
 
 
 def _digest_approvals(approvals: list[tuple[str, str, str, str, str]]) -> str:
@@ -256,7 +289,7 @@ def evaluate_t4_guard(
             })
 
     if isinstance(gov, dict) and gov.get("enabled") is False:
-        success_res: dict[str, Any] = {
+        final_res: dict[str, Any] = {
             "ok": True,
             "t4": False,
             "reason": "autopilot-disabled",
@@ -266,7 +299,7 @@ def evaluate_t4_guard(
     else:
         result = classify(eval_files, tpl, config=risk_cfg, verified=())
         if result["tier"] != "T4":
-            success_res = {
+            final_res = {
                 "ok": True,
                 "t4": False,
                 "reason": "non-t4",
@@ -301,8 +334,14 @@ def evaluate_t4_guard(
             mode = str(policy.get("mode") or "anti-mistake")
             allowed_approvers = {str(x) for x in (policy.get("allowed_approvers") or [])}
 
-            approvals = _valid_approvals(snapshot, mode, allowed_approvers, latest_base_change, permission_fn)
+            approvals, perm_failures = _valid_approvals(snapshot, mode, allowed_approvers, latest_base_change, permission_fn)
             if not approvals:
+                if perm_failures:
+                    return _fail(
+                        snapshot,
+                        "permission-check-failed",
+                        f"审批候选人权限校验失败（{', '.join(sorted(perm_failures))}），按 fail-closed 阻断。",
+                    )
                 head12 = str(snapshot.get("head_sha") or "")[:12]
                 base_ref = str(snapshot.get("base_ref") or "")
                 hint = (
@@ -310,29 +349,30 @@ def evaluate_t4_guard(
                     if mode == "strict-separation"
                     else f"请由具备 write/maintain/admin 权限的维护者提交 APPROVED Review，或评论 `/t4-approve {base_ref}:{head12}`"
                 )
-                return _fail(snapshot, "t4-approval-required", f"命中 T4 高危改动且尚无有效人工放行确认：{hint}。")
-
-            digest = _digest_approvals(approvals)
-            success_res = {
-                "ok": True,
-                "t4": True,
-                "reason": "t4-approved",
-                "message": f"命中 T4，已通过 {mode} 人工确认（{len(approvals)} 条有效授权）。",
-                "snapshot": _snapshot_meta(snapshot, digest),
-            }
+                final_res = _fail(snapshot, "t4-approval-required", f"命中 T4 高危改动且尚无有效人工放行确认：{hint}。")
+            else:
+                digest = _digest_approvals(approvals)
+                final_res = {
+                    "ok": True,
+                    "t4": True,
+                    "reason": "t4-approved",
+                    "message": f"命中 T4，已通过 {mode} 人工确认（{len(approvals)} 条有效授权）。",
+                    "snapshot": _snapshot_meta(snapshot, digest),
+                }
 
     if recheck_fn is not None:
-        meta = success_res["snapshot"]
+        meta = final_res["snapshot"]
         try:
             live = recheck_fn()
         except Exception as exc:
             return _fail(snapshot, "snapshot-drifted-before-publish", f"发布前复核失败：{exc}", approval_digest=meta.get("approval_digest"))
         live_res = evaluate_t4_guard(live, templates=tpl, permission_fn=permission_fn, recheck_fn=None)
         if (
-            not live_res.get("ok")
+            live_res.get("ok") != final_res["ok"]
+            or live_res.get("reason") != final_res["reason"]
             or live_res.get("snapshot") != meta
-            or live_res.get("t4") != success_res["t4"]
-            or (success_res["t4"] and live.get("auto_merge") is not None)
+            or live_res.get("t4") != final_res["t4"]
+            or (final_res["t4"] and live.get("auto_merge") is not None)
         ):
             return _fail(
                 snapshot,
@@ -341,7 +381,7 @@ def evaluate_t4_guard(
                 approval_digest=meta.get("approval_digest"),
             )
 
-    return success_res
+    return final_res
 
 
 def _gh_api_json(endpoint: str, *, paginate: bool = False) -> Any:
@@ -405,14 +445,19 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
 
     users = {r["user"] for r in reviews if r["user"]} | {c["user"] for c in comments if c["user"]}
     permissions: dict[str, str] = {}
+    permission_errors: dict[str, str] = {}
     for user in sorted(users):
         if not GH_USER_RE.match(user):
             continue
         try:
             perm = _gh_api_json(f"repos/{repo}/collaborators/{user}/permission")
             permissions[user] = str(perm.get("permission") or "")
-        except Exception:
-            permissions[user] = ""
+        except Exception as exc:
+            err_msg = str(exc)
+            if re.search(r"\bHTTP\s+404\b", err_msg):
+                permissions[user] = ""
+            else:
+                permission_errors[user] = err_msg
 
     return {
         "repo": repo,
@@ -432,6 +477,7 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
         "timeline_events": timeline,
         "timeline_incomplete": False,
         "permissions": permissions,
+        "permission_errors": permission_errors,
     }
 
 
@@ -464,17 +510,22 @@ def publish_check_run(
     """Publish or update existing `autopilot/t4-guard` check run on PR head_sha."""
     if not SHA40_RE.match(head_sha or ""):
         raise ValueError(f"invalid head_sha for check run: {head_sha!r}")
-    ok = bool(result.get("ok"))
+    conclusion = _check_run_conclusion(result)
     payload: dict[str, Any] = {
         "name": "autopilot/t4-guard",
         "head_sha": head_sha,
         "status": "completed",
-        "conclusion": "success" if ok else "failure",
+        "conclusion": conclusion,
         "output": {
             "title": f"t4-guard [{result.get('reason', '')}]",
             "summary": str(result.get("message") or ""),
         },
     }
+    if conclusion == "action_required":
+        pr_num = (result.get("snapshot") or {}).get("pr_number")
+        server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+        if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
+            payload["details_url"] = f"{server_url}/{repo}/pull/{pr_num}"
     existing_id = lookup_fn(repo, head_sha) if lookup_fn is not None else (_find_existing_check_run_id(repo, head_sha) if runner is None else None)
     if existing_id:
         endpoint = f"repos/{repo}/check-runs/{existing_id}"
@@ -506,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-md", help="输出 Markdown 摘要文件")
     a = p.parse_args(argv)
 
+    published_check_ok = False
     if a.snapshot:
         with open(a.snapshot, encoding="utf-8") as fh:
             snap = json.load(fh)
@@ -533,14 +585,21 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if pub.get("skipped_fork_readonly"):
                     print("[fork PR readonly token: check-runs POST skipped; job exit status enforces t4-guard]")
+                else:
+                    published_check_ok = True
 
-    status_icon = "✅" if res["ok"] else "❌"
+    conclusion = _check_run_conclusion(res)
+    status_icon = "✅" if conclusion == "success" else ("⚠️" if conclusion == "action_required" else "❌")
     summary = f"{status_icon} t4-guard [{res['reason']}]: {res['message']}"
     print(summary)
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if a.out_md:
         Path(a.out_md).write_text(summary + "\n", encoding="utf-8")
-    return 0 if res["ok"] else 1
+    if res["ok"]:
+        return 0
+    if a.publish_check and published_check_ok and conclusion == "action_required":
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
