@@ -8,7 +8,8 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, auto_merge_enabled, auto_merge_disabled]
   pull_request_review:
     types: [submitted, edited, dismissed]
-  issue_comment:
+  # Only reads PR metadata/comments via trusted base_sha + pinned hub; never checks out or executes PR head code.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
     types: [created, edited, deleted]
 
 # plugin-standard C8: nothing at the top level; each job asks for what it needs.
