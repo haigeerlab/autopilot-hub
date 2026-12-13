@@ -108,6 +108,64 @@ class NoWeakenedAssertionTest(TempDirCase):
         with open(md, encoding="utf-8") as fh:
             self.assertIn("改成：", fh.read())
 
+    def test_removed_test_file_with_matching_removed_source_passes(self):
+        removed_patch = "@@ -1,3 +0,0 @@\n-def t():\n-    self.assertEqual(a, 1)\n"
+        self.assertEqual(
+            nwa.check(
+                [
+                    pfile("scripts/autopilot_release.py", None, 0, 522, status="removed"),
+                    pfile("tests/test_autopilot_release.py", removed_patch, 0, 224, status="removed"),
+                ],
+                TEMPLATES,
+                TODAY,
+            ),
+            [],
+        )
+        self.assertEqual(
+            nwa.check(
+                [
+                    pfile("scripts/autopilot_release.py", None, 0, 445, status="removed"),
+                    pfile("scripts/tests/test-autopilot-release.py", removed_patch, 0, 120, status="removed"),
+                ],
+                TEMPLATES,
+                TODAY,
+            ),
+            [],
+        )
+
+    def test_removed_test_file_without_matching_removed_source_still_fails(self):
+        removed_patch = "@@ -1,3 +0,0 @@\n-def t():\n-    self.assertEqual(a, 1)\n"
+        self.assertEqual(
+            len(nwa.check([pfile("tests/test_auth.py", removed_patch, 0, 10, status="removed")], TEMPLATES, TODAY)),
+            1,
+        )
+        self.assertEqual(
+            len(
+                nwa.check(
+                    [
+                        pfile("docs/auth.md", None, 0, 50, status="removed"),
+                        pfile("tests/test_auth.py", removed_patch, 0, 10, status="removed"),
+                    ],
+                    TEMPLATES,
+                    TODAY,
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            len(
+                nwa.check(
+                    [
+                        pfile("scripts/autopilot_release.py", None, 0, 522, status="removed"),
+                        pfile("tests/test_autopilot_release.py", self.REMOVE, 1, 2, status="modified"),
+                    ],
+                    TEMPLATES,
+                    TODAY,
+                )
+            ),
+            1,
+        )
+
 
 class SuppressionBudgetPatchTest(TempDirCase):
     def patch(self, added=(), removed=()):
