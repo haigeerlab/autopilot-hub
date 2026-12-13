@@ -1,8 +1,8 @@
 """SessionStart activation hook for the `autopilot` plugin (`plugins/autopilot/hooks/session-protocol.py`).
 
 Activates ONLY when `.github/autopilot.yml` or `.gitlab/autopilot.yml` exists in the
-project directory and `enabled != false`. Uses the plugin's bundled runtime by default
-so standalone host installations work with zero external repo checkouts.
+project directory and `enabled != false`. Emits compact pure-ASCII additionalContext
+(fixed prefix <=220 bytes, total <=320 bytes with deterministic short-pointer fallback).
 Stdlib only; Python 3.9+ compatible.
 """
 from __future__ import annotations
@@ -12,6 +12,10 @@ import json
 import os
 import sys
 from pathlib import Path
+
+FIXED_PREFIX_MAX_BYTES = 220
+TOTAL_CONTEXT_MAX_BYTES = 320
+SKILLS_OVERFLOW_FALLBACK = "skills: custom (run autopilot status --json)"
 
 
 def _add_runtime_to_sys_path() -> None:
@@ -32,39 +36,50 @@ def _add_runtime_to_sys_path() -> None:
 def build_session_context(project_dir: Path) -> str | None:
     _add_runtime_to_sys_path()
     try:
-        from core.config import ConfigError, GOVERNANCE_FILES, effective_takeover, load_governance
+        from core.config import GOVERNANCE_FILES, load_governance, resolve_status
     except ImportError:
         return None
 
     has_gov = any((project_dir / rel).is_file() for rel in GOVERNANCE_FILES.values())
     if not has_gov:
         return None
-    try:
-        gov = load_governance(project_dir)
-    except ConfigError as exc:
+
+    st = resolve_status(project_dir)
+    if not st.get("ok"):
         return (
-            f"autopilot v2: 检测到治理配置文件但解析失败（{exc}）。"
-            "请运行 autopilot doctor 排查；在修复前所有高危与自动合并动作按 fail-closed 停止。"
+            "autopilot v2: governance invalid; run autopilot doctor. "
+            "All high-risk/auto-merge halted (fail-closed)."
         )
-    if not gov or gov.get("enabled") is False:
+    if not st.get("enabled"):
         return None
 
-    eff = effective_takeover(project_dir)
+    gov = load_governance(project_dir)
+    assert gov is not None
     cap = gov["takeover"]
-    t4 = gov["t4_policy"]
+    tk = st["takeover"]
+    t4_mode = gov["t4_policy"]["mode"]
     rel = gov["release"]
-    cap_note = (
-        f"（仓库上限 {cap['design']}/{cap['merge']}/{cap['release']}，本地已收紧）"
-        if (eff["design"], eff["merge"], eff["release"]) != (cap["design"], cap["merge"], cap["release"])
-        else ""
+
+    if tk.get("source") == "module-unspecified-conservative":
+        mod_note = ",mod-human"
+    elif (tk["design"], tk["merge"], tk["release"]) != (cap["design"], cap["merge"], cap["release"]):
+        mod_note = ",tightened"
+    else:
+        mod_note = ""
+
+    prefix = (
+        f"autopilot-protocol: v2 | active({gov['forge']}/{gov['profile']}/{gov['template']})"
+        f" | design={tk['design']},merge={tk['merge']},release={tk['release']}{mod_note}"
+        f" | t4={t4_mode} | rel={rel['mode']}/{rel['driver']}"
+        " | rules: read ${PLUGIN_ROOT}/rules/AGENTS.md"
     )
-    return (
-        f"autopilot-protocol: v2 | 已激活（forge={gov['forge']}, profile={gov['profile']}, template={gov['template']}）"
-        f" | effective takeover(design={eff['design']}, merge={eff['merge']}, release={eff['release']}){cap_note}"
-        f" | t4_policy={t4['mode']}"
-        f" | release={rel['mode']}/{rel['driver']}"
-        " | 仅准按仓内治理契约推进；T4 严禁挂载 auto-merge，低风险 merge=auto 须先过全检与独立红线终检。"
-    )
+    skills_map = st.get("skills") or {}
+    non_empty = [f"{slot}={','.join(items)}" for slot, items in skills_map.items() if items]
+    skills_part = ("skills: " + ";".join(non_empty)) if non_empty else "skills: none"
+    full = f"{prefix} | {skills_part}"
+    if len(full.encode("ascii")) > TOTAL_CONTEXT_MAX_BYTES:
+        return f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}"
+    return full
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -83,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                     "additionalContext": ctx,
                 }
             },
-            ensure_ascii=False,
+            ensure_ascii=True,
         )
     )
     return 0

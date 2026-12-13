@@ -219,6 +219,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
 
             hook_script = isolated_plugin / "hooks" / "session-protocol.py"
             plugin_cli = isolated_plugin / "scripts" / "cli.py"
+            iso_env = dict(os.environ, AUTOPILOT_STATE_DIR=str(Path(tmp) / "isolated_state"))
 
             # Absent governance -> silent exit 0
             p_absent = subprocess.run(
@@ -235,6 +236,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
                 [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(proj), "--template", "service", "--hub-sha", SHA_A, "--json"],
                 capture_output=True,
                 text=True,
+                env=iso_env,
                 check=False,
             )
             self.assertEqual(p_init.returncode, 0, p_init.stderr)
@@ -251,9 +253,11 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_active.returncode, 0, p_active.stderr)
             payload = json.loads(p_active.stdout)
             ctx = payload["hookSpecificOutput"]["additionalContext"]
+            ctx.encode("ascii")
+            self.assertLessEqual(len(ctx.encode("ascii")), 320)
             self.assertIn("autopilot-protocol: v2", ctx)
             self.assertIn("merge=human", ctx)
-            self.assertIn("本地已收紧", ctx)
+            self.assertIn("tightened", ctx)
             rules_txt = (isolated_plugin / "rules" / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("autopilot-protocol: v2", rules_txt)
 
@@ -271,11 +275,13 @@ class AutopilotPluginCliTest(unittest.TestCase):
                 [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(plugin_proj), "--template", "plugin", "--hub-sha", SHA_A, "--json"],
                 check=True,
                 capture_output=True,
+                env=iso_env,
             )
             p_rel = subprocess.run(
                 [sys.executable, "-B", str(plugin_cli), "release", "--repo", str(plugin_proj), "--version", "1.0.1", "--json"],
                 capture_output=True,
                 text=True,
+                env=iso_env,
                 check=False,
             )
             self.assertEqual(p_rel.returncode, 0, p_rel.stderr)
@@ -297,7 +303,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
         # 1. Bundled runtime parity check
         rt = ROOT / "plugins" / "autopilot" / "runtime"
         for rel in (
-            "core/__init__.py", "core/config.py", "core/lifecycle.py",
+            "core/__init__.py", "core/config.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py",
             "adapters/__init__.py",
             "adapters/forge/__init__.py", "adapters/forge/github.py", "adapters/forge/gitlab.py",
             "adapters/project/__init__.py", "adapters/project/plugin.py", "adapters/project/frontend.py", "adapters/project/service.py",

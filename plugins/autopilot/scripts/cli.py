@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -32,7 +33,7 @@ def _ensure_runtime_path() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _ensure_runtime_path()
-    from core.config import effective_takeover
+    from core.config import ConfigError, resolve_status
     from core.lifecycle import (
         LifecycleError,
         lifecycle_doctor,
@@ -41,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle_teardown,
         lifecycle_upgrade,
     )
+    from core.metrics import record_metric
+    from core.verify import run_verify
     from pipeline.solo import SoloReleaseError, run_solo
 
     p = argparse.ArgumentParser(description="autopilot plugin CLI")
@@ -53,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_init.add_argument("--profile", choices=("lite", "managed"), default="lite")
     sp_init.add_argument("--hub-sha")
     sp_init.add_argument("--force", action="store_true")
+    sp_init.add_argument("--confirm", action="store_true", help="显式确认写盘")
     sp_init.add_argument("--json", action="store_true")
 
     sp_doc = sub.add_parser("doctor", help="检查仓库 autopilot v2 配置与 workflow 钉刺状态")
@@ -63,21 +67,31 @@ def main(argv: list[str] | None = None) -> int:
     sp_up = sub.add_parser("upgrade", help="检查或升级 caller workflows 的 hub SHA 钉刺")
     sp_up.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_up.add_argument("--hub-sha")
-    sp_up.add_argument("--apply", action="store_true", help="实际写盘（默认仅 dry-run）")
+    sp_up.add_argument("--confirm", "--apply", dest="confirm", action="store_true", help="实际写盘（默认仅 dry-run）")
     sp_up.add_argument("--json", action="store_true")
 
     sp_pin = sub.add_parser("sync-pin", help="将仓内 caller workflows 统一钉到指定 40 位 SHA")
     sp_pin.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_pin.add_argument("--hub-sha", required=True)
+    sp_pin.add_argument("--execute", action="store_true", help="显式确认执行写盘")
     sp_pin.add_argument("--json", action="store_true")
 
     sp_td = sub.add_parser("teardown", help="移除 autopilot 治理配置与 caller workflows（默认保留 .agent/config.json）")
     sp_td.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_td.add_argument("--keep-workflows", action="store_true")
     sp_td.add_argument("--purge-agent-config", action="store_true")
+    sp_td.add_argument("--confirm", action="store_true", help="显式确认清理")
     sp_td.add_argument("--json", action="store_true")
 
-    sp_rel = sub.add_parser("release", help="按仓内治理契约预演或执行插件发版链")
+    sp_ver = sub.add_parser("verify", help="预览或串行执行仓库本地 checks 校验")
+    sp_ver.add_argument("--repo", default=".", help="目标仓库根目录")
+    sp_ver.add_argument("--quick", action="store_true", help="仅运行 checks.quick（无则回退 checks.full）")
+    ver_mode = sp_ver.add_mutually_exclusive_group()
+    ver_mode.add_argument("--dry-run", action="store_true", help="只读输出计划清单（默认）")
+    ver_mode.add_argument("--execute", action="store_true", help="在受信任工作区实际串行执行")
+    sp_ver.add_argument("--json", action="store_true")
+
+    sp_rel = sub.add_parser("solo-release", aliases=["release"], help="按仓内治理契约预演或执行插件发版链")
     sp_rel.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_rel.add_argument("--repo-slug", help="owner/name（auto-confirm 凭证校验用）")
     sp_rel.add_argument("--version", required=True, help="语义版本号 X.Y.Z 或 vX.Y.Z")
@@ -89,23 +103,43 @@ def main(argv: list[str] | None = None) -> int:
     sp_rel.add_argument("--codex-marketplace", help="Codex 本地或 git marketplace 目录路径")
     sp_rel.add_argument("--json", action="store_true")
 
-    sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover 与策略摘要")
+    sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover、skills 与策略摘要")
     sp_st.add_argument("--repo", default=".", help="目标仓库根目录")
+    sp_st.add_argument("--module", help="指定 spec-guard 模块 ID 以刷新模块权限")
     sp_st.add_argument("--json", action="store_true")
 
     a = p.parse_args(argv)
+    t0 = time.monotonic()
+
+    if a.cmd == "verify":
+        res, rc = run_verify(a.repo, quick=a.quick, execute=a.execute, capture_output=a.json)
+        if a.execute and rc in (0, 1):
+            record_metric("verify", rc, int((time.monotonic() - t0) * 1000))
+        if a.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif rc == 2 and res.get("error"):
+            print(f"autopilot verify: {res['error']}", file=sys.stderr)
+        else:
+            print(res.get("summary") or f"autopilot verify: {'ok' if res.get('ok') else 'failed'}")
+        return rc
+
     try:
         if a.cmd == "init":
             res = lifecycle_init(a.repo, forge=a.forge, template=a.template, profile=a.profile, hub_sha=a.hub_sha, force=a.force)
+            metric_cmd: str | None = "init"
         elif a.cmd == "doctor":
             res = lifecycle_doctor(a.repo, expected_hub_sha=a.expected_hub_sha)
+            metric_cmd = None
         elif a.cmd == "upgrade":
-            res = lifecycle_upgrade(a.repo, hub_sha=a.hub_sha, dry_run=not a.apply)
+            res = lifecycle_upgrade(a.repo, hub_sha=a.hub_sha, dry_run=not a.confirm)
+            metric_cmd = "upgrade" if a.confirm else None
         elif a.cmd == "sync-pin":
             res = lifecycle_sync_pin(a.repo, hub_sha=a.hub_sha)
+            metric_cmd = "sync-pin"
         elif a.cmd == "teardown":
             res = lifecycle_teardown(a.repo, remove_workflows=not a.keep_workflows, purge_agent_config=a.purge_agent_config)
-        elif a.cmd == "release":
+            metric_cmd = "teardown"
+        elif a.cmd in ("solo-release", "release"):
             res = run_solo(
                 a.repo,
                 a.version,
@@ -117,17 +151,23 @@ def main(argv: list[str] | None = None) -> int:
                 resume=a.resume,
                 codex_marketplace=a.codex_marketplace,
             )
+            metric_cmd = "solo-release" if a.execute else None
         else:
-            res = {"ok": True, "command": "status", "takeover": effective_takeover(a.repo)}
-    except (LifecycleError, SoloReleaseError) as exc:
+            res = resolve_status(a.repo, module=a.module)
+            metric_cmd = None
+    except (LifecycleError, SoloReleaseError, ConfigError) as exc:
         print(f"autopilot: {exc}", file=sys.stderr)
         return 2
+
+    rc = 0 if res.get("ok") else 1
+    if metric_cmd is not None:
+        record_metric(metric_cmd, rc, int((time.monotonic() - t0) * 1000))
 
     if getattr(a, "json", False):
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(res.get("summary") or f"autopilot {a.cmd}: {'ok' if res.get('ok') else 'failed'}")
-    return 0 if res.get("ok") else 1
+    return rc
 
 
 if __name__ == "__main__":
