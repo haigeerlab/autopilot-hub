@@ -22,13 +22,7 @@ import os
 import re
 import sys
 
-def _glob_match(pattern, path):
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from admission.decide import glob_match
-    return glob_match(pattern, path)
-
+from admission.decide import glob_match
 
 TIERS = ("T0", "T1", "T2", "T3", "T4")
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.json")
@@ -58,7 +52,7 @@ def at_least(tier, floor):
 
 
 def any_match(patterns, path):
-    return next((p for p in patterns if _glob_match(p, path)), None)
+    return next((p for p in patterns if glob_match(p, path)), None)
 
 
 META_KEYS = ("extends", "version")

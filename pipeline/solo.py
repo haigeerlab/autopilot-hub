@@ -294,9 +294,9 @@ def run_solo(
                 text=True,
                 check=False,
             )
-            if tag_chk.returncode == 0:
-                deref = (tag_chk.stdout or "").strip()
-                if SHA_RE.fullmatch(deref) and deref != expected_sha:
+            if confirmed_target is not None:
+                deref = (tag_chk.stdout or "").strip() if tag_chk.returncode == 0 else ""
+                if not (SHA_RE.fullmatch(deref) and deref == confirmed_target):
                     return {
                         "ok": False,
                         "mode": "execute",
@@ -307,7 +307,22 @@ def run_solo(
                         "completed_steps": completed,
                         "failed_step": "push_tag",
                         "returncode": 1,
-                        "detail": f"tag {tag} 解引用提交 {deref} 与已确认提交 {expected_sha} 不一致，拒绝推送",
+                        "detail": f"tag {tag} 未解析为已确认提交 {confirmed_target}（实际为 {deref or 'unresolvable'}），拒绝推送",
+                    }
+            elif tag_chk.returncode == 0:
+                deref = (tag_chk.stdout or "").strip()
+                if SHA_RE.fullmatch(deref) and deref != target:
+                    return {
+                        "ok": False,
+                        "mode": "execute",
+                        "version": clean,
+                        "tag": tag,
+                        "target": target,
+                        "repo_dir": str(root),
+                        "completed_steps": completed,
+                        "failed_step": "push_tag",
+                        "returncode": 1,
+                        "detail": f"tag {tag} 解引用提交 {deref} 与目标 {target} 不一致，拒绝推送",
                     }
             pushed, push_detail = push_fn(root, tag)
             if not pushed:

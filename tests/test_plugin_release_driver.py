@@ -265,8 +265,9 @@ release:
             self.assertTrue(res_match["ok"])
             self.assertEqual(pushed, [])  # matching annotated tag already exists, no duplicate push
 
-            # Different tag SHA must fail closed
-            with self.assertRaises(ReleaseDriverError):
+            # Different tag SHA must fail closed specifically at tag reconciliation (not preflight), without pushing
+            mismatch_pushed = []
+            with self.assertRaises(ReleaseDriverError) as ctx:
                 run_plugin_release(
                     repo,
                     "1.0.1",
@@ -274,9 +275,13 @@ release:
                     execute=True,
                     confirm_file=cf,
                     tag_resolver=lambda r, t: "f" * 40,
+                    push_tag=lambda r, t, sha: mismatch_pushed.append(t) or (True, "ok"),
+                    host_installer=lambda h, **kw: {"installed": True, "verified": True, "method": "stub"},
                     runner=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="ok", stderr=""),
                     state_dir=Path(tmp) / "state2",
                 )
+            self.assertIn("不一致", str(ctx.exception))
+            self.assertEqual(mismatch_pushed, [])
 
     def test_per_host_resume_and_codex_marketplace_branches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,24 +461,44 @@ release:
             self.assertEqual(attempts["n"], 3)
             self.assertEqual(detail, "ready")
 
-            # Source manifest valid (1.0.1), but installed AGY dir still has 1.0.0 -> fails verified=False
+            # Source manifest valid (1.0.1), but agy plugin list reports stale 1.0.0 -> verified=False; matching 1.0.1 -> True
             p_src = root / "plugins" / "demo" / ".antigravity-plugin"
             p_src.mkdir(parents=True)
             (p_src / "plugin.json").write_text('{"name": "demo", "version": "1.0.1"}', encoding="utf-8")
-            agy_inst = root / "agy_cache" / "demo" / ".antigravity-plugin"
-            agy_inst.mkdir(parents=True)
-            (agy_inst / "plugin.json").write_text('{"name": "demo", "version": "1.0.0"}', encoding="utf-8")
             r_agy_stale = _default_host_installer(
                 "agy",
                 repo_dir=root,
                 version="1.0.1",
                 release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
                 which_fn=lambda name: f"/usr/bin/{name}",
-                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="{}", stderr=""),
-                agy_plugins_dir=root / "agy_cache",
+                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo", "version": "1.0.0"}]), stderr=""),
             )
-            self.assertFalse(r_agy_stale["installed"])
             self.assertFalse(r_agy_stale["verified"])
+            r_agy_ok = _default_host_installer(
+                "agy",
+                repo_dir=root,
+                version="1.0.1",
+                release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
+                which_fn=lambda name: f"/usr/bin/{name}",
+                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo", "version": "1.0.1", "path": "/tmp/demo"}]), stderr=""),
+            )
+            self.assertTrue(r_agy_ok["installed"] and r_agy_ok["verified"])
+
+            # Codex marketplace update alone without installed manifest must fail closed
+            local_mkt = root / "mkt_ok"
+            local_mkt.mkdir()
+            (root / "plugins" / "demo" / ".codex-plugin").mkdir(parents=True)
+            (root / "plugins" / "demo" / ".codex-plugin" / "plugin.json").write_text('{"name": "demo", "version": "1.0.1"}', encoding="utf-8")
+            r_codex_uninst = _default_host_installer(
+                "codex",
+                repo_dir=root,
+                version="1.0.1",
+                release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
+                codex_marketplace={"source_type": "local", "path": str(local_mkt), "plugin_name": "demo", "plugin_src": str(root / "plugins" / "demo")},
+                codex_plugins_dir=root / "empty_codex_installed",
+            )
+            self.assertFalse(r_codex_uninst["installed"])
+            self.assertFalse(r_codex_uninst["verified"])
 
             # Local Codex marketplace blocks path traversal and src/dest overlap
             bad_mkt = root / "mkt"

@@ -421,10 +421,11 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
                 return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 市场版本 {data.get('version')} != {version}"}
             codex_installed_dir = Path(kwargs.get("codex_plugins_dir") or (Path.home() / ".codex" / "plugins"))
             installed_manifest = codex_installed_dir / plugin_name / ".codex-plugin" / "plugin.json"
-            if installed_manifest.is_file():
-                idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
-                if idata.get("version") != version:
-                    return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {idata.get('version')} != {version}"}
+            if not installed_manifest.is_file():
+                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装目录缺少清单：{installed_manifest}"}
+            idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
+            if idata.get("version") != version:
+                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {idata.get('version')} != {version}"}
             return {"installed": True, "verified": True, "method": refresh_res["method"], "detail": f"version={version}"}
         return {"installed": False, "verified": False, "detail": "未配置 Codex marketplace 刷新目标"}
 
@@ -441,20 +442,29 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
         iproc = run_fn([cli_bin, "plugin", "install", str(plugin_dir)], root, env)
         if iproc.returncode != 0:
             return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(iproc, "stderr", "") or getattr(iproc, "stdout", "") or "").strip()[:200]}
-        vproc = run_fn([cli_bin, "plugin", "validate", "--json", str(plugin_dir)], root, env)
-        if vproc.returncode != 0:
-            return {"installed": True, "verified": False, "method": "agy-cli", "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200]}
-        agy_plugins_dir = Path(kwargs.get("agy_plugins_dir") or (Path.home() / ".gemini" / "config" / "plugins"))
-        installed_manifest = agy_plugins_dir / plugin_name / ".antigravity-plugin" / "plugin.json"
-        if not installed_manifest.is_file():
-            return {"installed": False, "verified": False, "method": "agy-cli", "detail": f"AGY 已安装目录缺少清单：{installed_manifest}"}
-        idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
-        matched = idata.get("version") == version
+        lproc = run_fn([cli_bin, "plugin", "list", "--json"], root, env)
+        if lproc.returncode != 0:
+            return {"installed": True, "verified": False, "method": "agy-cli", "detail": (getattr(lproc, "stderr", "") or getattr(lproc, "stdout", "") or "").strip()[:200]}
+        try:
+            items = json.loads(getattr(lproc, "stdout", "[]") or "[]")
+        except json.JSONDecodeError:
+            return {"installed": True, "verified": False, "method": "agy-cli", "detail": "agy plugin list --json 输出不可解析"}
+        entry = next(
+            (it for it in (items if isinstance(items, list) else []) if isinstance(it, dict) and it.get("name") == plugin_name),
+            None,
+        )
+        if not entry or entry.get("version") != version:
+            return {
+                "installed": bool(entry),
+                "verified": False,
+                "method": "agy-cli",
+                "detail": f"agy plugin list version={entry.get('version') if entry else None} != {version}",
+            }
         return {
-            "installed": matched,
-            "verified": matched,
+            "installed": True,
+            "verified": True,
             "method": "agy-cli",
-            "detail": f"installed_version={idata.get('version')} expected={version}",
+            "detail": f"installed_version={entry.get('version')} path={entry.get('path', '')}",
         }
 
     return {"installed": False, "verified": False, "detail": f"未知宿主：{host}"}
