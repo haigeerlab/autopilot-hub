@@ -112,13 +112,14 @@ def _default_runner(cmd, cwd, env):
         return SimpleNamespace(returncode=1, stdout="", stderr=str(error))
 
 
-def _default_push_tag(root, tag):
-    """Push `refs/tags/<tag>` to `origin` when configured; skip cleanly if no origin remote."""
+def _default_push_tag(root, tag, *, refspec=None):
+    """Push `refs/tags/<tag>` (or pinned `oid:refs/tags/<tag>`) to `origin` when configured."""
     try:
         if not _has_origin_remote(root):
             return True, "no-origin-skipped"
+        target_ref = refspec or f"refs/tags/{tag}"
         proc = subprocess.run(
-            ["git", "-C", str(root), "push", "origin", f"refs/tags/{tag}"],
+            ["git", "-C", str(root), "push", "origin", target_ref],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -287,7 +288,7 @@ def run_solo(
             }
         completed.append(step["id"])
         if step["id"] == "release_publish":
-            expected_sha = confirmed_target or target
+            tag_oid = None
             tag_chk = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"],
                 capture_output=True,
@@ -296,7 +297,14 @@ def run_solo(
             )
             if confirmed_target is not None:
                 deref = (tag_chk.stdout or "").strip() if tag_chk.returncode == 0 else ""
-                if not (SHA_RE.fullmatch(deref) and deref == confirmed_target):
+                oid_proc = subprocess.run(
+                    ["git", "-C", str(root), "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                tag_oid = (oid_proc.stdout or "").strip() if oid_proc.returncode == 0 else ""
+                if not (SHA_RE.fullmatch(deref) and deref == confirmed_target and SHA_RE.fullmatch(tag_oid)):
                     return {
                         "ok": False,
                         "mode": "execute",
@@ -324,7 +332,10 @@ def run_solo(
                         "returncode": 1,
                         "detail": f"tag {tag} 解引用提交 {deref} 与目标 {target} 不一致，拒绝推送",
                     }
-            pushed, push_detail = push_fn(root, tag)
+            if tag_oid and push_fn is _default_push_tag:
+                pushed, push_detail = _default_push_tag(root, tag, refspec=f"{tag_oid}:refs/tags/{tag}")
+            else:
+                pushed, push_detail = push_fn(root, tag)
             if not pushed:
                 return {
                     "ok": False,

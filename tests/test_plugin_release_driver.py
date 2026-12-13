@@ -461,17 +461,31 @@ release:
             self.assertEqual(attempts["n"], 3)
             self.assertEqual(detail, "ready")
 
-            # Source manifest valid (1.0.1), but agy plugin list reports stale 1.0.0 -> verified=False; matching 1.0.1 -> True
+            # Source manifest valid (1.0.1), test distinct validate/install/list responses for AGY
             p_src = root / "plugins" / "demo" / ".antigravity-plugin"
             p_src.mkdir(parents=True)
             (p_src / "plugin.json").write_text('{"name": "demo", "version": "1.0.1"}', encoding="utf-8")
+
+            def agy_runner(stale_list=True):
+                def _run(cmd, cwd, env):
+                    sub = cmd[2] if len(cmd) > 2 else ""
+                    if sub == "validate":
+                        return SimpleNamespace(returncode=0, stdout='{"findings": []}', stderr="")
+                    if sub == "install":
+                        return SimpleNamespace(returncode=0, stdout="installed", stderr="")
+                    if sub == "list":
+                        ver = "1.0.0" if stale_list else "1.0.1"
+                        return SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo", "version": ver, "path": "/tmp/demo"}]), stderr="")
+                    return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+                return _run
+
             r_agy_stale = _default_host_installer(
                 "agy",
                 repo_dir=root,
                 version="1.0.1",
                 release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
                 which_fn=lambda name: f"/usr/bin/{name}",
-                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo", "version": "1.0.0"}]), stderr=""),
+                run_fn=agy_runner(stale_list=True),
             )
             self.assertFalse(r_agy_stale["verified"])
             r_agy_ok = _default_host_installer(
@@ -480,11 +494,11 @@ release:
                 version="1.0.1",
                 release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
                 which_fn=lambda name: f"/usr/bin/{name}",
-                run_fn=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "demo", "version": "1.0.1", "path": "/tmp/demo"}]), stderr=""),
+                run_fn=agy_runner(stale_list=False),
             )
             self.assertTrue(r_agy_ok["installed"] and r_agy_ok["verified"])
 
-            # Codex marketplace update alone without installed manifest must fail closed
+            # Codex marketplace update alone without installed manifest fails; cached layout matching version passes
             local_mkt = root / "mkt_ok"
             local_mkt.mkdir()
             (root / "plugins" / "demo" / ".codex-plugin").mkdir(parents=True)
@@ -499,6 +513,109 @@ release:
             )
             self.assertFalse(r_codex_uninst["installed"])
             self.assertFalse(r_codex_uninst["verified"])
+
+            cached_codex = root / "codex_cache_dir" / "cache" / "mkt" / "demo" / "1.0.1" / ".codex-plugin"
+            cached_codex.mkdir(parents=True)
+            (cached_codex / "plugin.json").write_text('{"name": "demo", "version": "1.0.1"}', encoding="utf-8")
+            r_codex_ok = _default_host_installer(
+                "codex",
+                repo_dir=root,
+                version="1.0.1",
+                release_cfg={"pluginName": "demo", "pluginDir": "plugins/demo"},
+                codex_marketplace={"source_type": "local", "path": str(local_mkt), "plugin_name": "demo", "plugin_src": str(root / "plugins" / "demo")},
+                codex_plugins_dir=root / "codex_cache_dir",
+            )
+            self.assertTrue(r_codex_ok["installed"] and r_codex_ok["verified"])
+
+            # Legacy old-schema state missing verify_version=2 forces codex re-verification on resume
+            legacy_repo, leg_sha = init_plugin_repo(
+                tmp + "/leg_resume",
+                yml_text=YML_AUTO_CONFIRM,
+            )
+            cf_leg_r = root / "cf_leg_r.json"
+            cf_leg_r.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": leg_sha, "confirmed_by": "m", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+            st_dir = root / "old_schema_state" / "haigeerlab__demo"
+            st_dir.mkdir(parents=True)
+            (st_dir / "1.0.1.json").write_text(
+                json.dumps({
+                    "repo": "haigeerlab/demo",
+                    "version": "1.0.1",
+                    "tag": "v1.0.1",
+                    "target": leg_sha,
+                    "stages": {"check": True, "impact": True, "pre_prepare": True, "tag": True, "publish_wait": True},
+                    "hosts": {"claude": {"installed": True, "verified": True}, "codex": {"installed": True, "verified": True}, "agy": {"installed": True, "verified": True}},
+                    "recorded": False,
+                }),
+                encoding="utf-8",
+            )
+            reverified = []
+            res_re = run_plugin_release(
+                legacy_repo,
+                "1.0.1",
+                repo_slug="haigeerlab/demo",
+                execute=True,
+                resume=True,
+                confirm_file=cf_leg_r,
+                host_installer=lambda h, **kw: reverified.append(h) or {"installed": True, "verified": True, "method": "v2"},
+                notifier=lambda t, m: None,
+                state_dir=root / "old_schema_state",
+            )
+            self.assertTrue(res_re["ok"])
+            self.assertEqual(reverified, ["claude", "codex", "agy"])
+
+            # Legacy custom path refuses when tag is missing OR points to non-commit blob object OR mismatched commit
+            legacy_custom, leg_c_sha = init_plugin_repo(
+                tmp + "/leg_missing_tag",
+                yml_text=YML_AUTO_CONFIRM.replace("enabled: true\n", "enabled: true\nmigration_mode: true\n").replace("mode: solo\n  driver: plugin\n", "mode: solo\n  driver: custom\n"),
+            )
+            (legacy_custom / ".github" / "autopr").mkdir(parents=True, exist_ok=True)
+            (legacy_custom / ".github" / "autopr" / "interface.yml").write_text(
+                "version: 1\nentries:\n  check:\n    run: 'echo check-ok'\n  release_prepare:\n    run: 'echo p'\n"
+                "  release_publish:\n    run: 'echo pub'\n  install_local:\n    run: 'echo in'\n"
+                "  verify_install:\n    run: 'echo v'\n  release_record:\n    run: 'echo r'\n",
+                encoding="utf-8",
+            )
+            _git(legacy_custom, "add", "-A")
+            _git(legacy_custom, "commit", "-m", "add legacy iface")
+            head_c = _git(legacy_custom, "rev-parse", "HEAD")
+            cf_c = root / "cf_c.json"
+            cf_c.write_text(
+                json.dumps({"repo": "haigeerlab/demo", "version": "1.0.1", "head_sha": head_c, "confirmed_by": "m", "confirmed_at": "2026-12-13T10:00:00Z"}),
+                encoding="utf-8",
+            )
+            missing_pushed = []
+            res_missing = run_solo(
+                legacy_custom,
+                "1.0.1",
+                repo_slug="haigeerlab/demo",
+                execute=True,
+                confirm_file=cf_c,
+                runner=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                push_tag=lambda r, t: missing_pushed.append(t) or (True, "ok"),
+            )
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["failed_step"], "push_tag")
+            self.assertEqual(missing_pushed, [])
+
+            # Tag pointing to a non-commit blob object must also fail cleanly without push
+            blob_oid = _git(legacy_custom, "rev-parse", "HEAD:README.md")
+            _git(legacy_custom, "tag", "v1.0.1", blob_oid)
+            blob_pushed = []
+            res_blob = run_solo(
+                legacy_custom,
+                "1.0.1",
+                repo_slug="haigeerlab/demo",
+                execute=True,
+                confirm_file=cf_c,
+                runner=lambda cmd, cwd, env: SimpleNamespace(returncode=0, stdout="", stderr=""),
+                push_tag=lambda r, t: blob_pushed.append(t) or (True, "ok"),
+            )
+            self.assertFalse(res_blob["ok"])
+            self.assertEqual(res_blob["failed_step"], "push_tag")
+            self.assertEqual(blob_pushed, [])
 
             # Local Codex marketplace blocks path traversal and src/dest overlap
             bad_mkt = root / "mkt"

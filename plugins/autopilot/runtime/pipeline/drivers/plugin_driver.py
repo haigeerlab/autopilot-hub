@@ -28,6 +28,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ALLOWED_HOOK_KEYS = frozenset({"impact", "pre_prepare", "post_install_verify"})
 FORBIDDEN_HOOK_KEYS = frozenset({"tag", "publish_wait", "record"})
 SUPPORTED_HOSTS = ("claude", "codex", "agy")
+HOST_VERIFY_VERSION = 2
 RELOAD_NOTICE = (
     "请按需重启/重载桌面宿主以生效：ChatGPT/Codex（⌘Q 重开）、"
     "Claude Code（/reload-plugins）、Antigravity（AGY 重开会话）"
@@ -420,12 +421,28 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
             if data.get("version") != version:
                 return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 市场版本 {data.get('version')} != {version}"}
             codex_installed_dir = Path(kwargs.get("codex_plugins_dir") or (Path.home() / ".codex" / "plugins"))
-            installed_manifest = codex_installed_dir / plugin_name / ".codex-plugin" / "plugin.json"
-            if not installed_manifest.is_file():
-                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装目录缺少清单：{installed_manifest}"}
-            idata = json.loads(installed_manifest.read_text(encoding="utf-8"))
-            if idata.get("version") != version:
-                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {idata.get('version')} != {version}"}
+            matched_manifests: list[Path] = []
+            flat_manifest = codex_installed_dir / plugin_name / ".codex-plugin" / "plugin.json"
+            if flat_manifest.is_file():
+                matched_manifests.append(flat_manifest)
+            elif codex_installed_dir.is_dir():
+                for cand in sorted(codex_installed_dir.rglob("plugin.json")):
+                    if cand.parent.name != ".codex-plugin":
+                        continue
+                    try:
+                        cdata = json.loads(cand.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if isinstance(cdata, dict) and cdata.get("name") == plugin_name:
+                        matched_manifests.append(cand)
+            if not matched_manifests:
+                return {"installed": False, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装目录缺少 {plugin_name} 清单：{codex_installed_dir}"}
+            versions_found = []
+            for mf in matched_manifests:
+                idata = json.loads(mf.read_text(encoding="utf-8"))
+                versions_found.append(str(idata.get("version") or ""))
+            if version not in versions_found:
+                return {"installed": True, "verified": False, "method": refresh_res["method"], "detail": f"Codex 已安装版本 {versions_found} 不含 {version}"}
             return {"installed": True, "verified": True, "method": refresh_res["method"], "detail": f"version={version}"}
         return {"installed": False, "verified": False, "detail": "未配置 Codex marketplace 刷新目标"}
 
@@ -439,6 +456,9 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
         mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
         if mdata.get("version") != version:
             return {"installed": False, "verified": False, "detail": f"AGY 源清单版本 {mdata.get('version')} != {version}"}
+        vproc = run_fn([cli_bin, "plugin", "validate", "--json", str(plugin_dir)], root, env)
+        if vproc.returncode != 0:
+            return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(vproc, "stderr", "") or getattr(vproc, "stdout", "") or "").strip()[:200]}
         iproc = run_fn([cli_bin, "plugin", "install", str(plugin_dir)], root, env)
         if iproc.returncode != 0:
             return {"installed": False, "verified": False, "method": "agy-cli", "detail": (getattr(iproc, "stderr", "") or getattr(iproc, "stdout", "") or "").strip()[:200]}
@@ -809,7 +829,7 @@ def run_plugin_release(
     # Core-exclusive per-host install + verify with resume
     for host in SUPPORTED_HOSTS:
         prev = state["hosts"].get(host) or {}
-        if resume and prev.get("installed") and prev.get("verified"):
+        if resume and prev.get("installed") and prev.get("verified") and prev.get("verify_version") == HOST_VERIFY_VERSION:
             completed.append(f"install:{host}")
             continue
         res = install_fn(
@@ -821,7 +841,10 @@ def run_plugin_release(
             release_cfg=release_cfg,
             codex_marketplace=resolved_codex_mkt,
         )
-        state["hosts"][host] = dict(res)
+        entry_state = dict(res)
+        if entry_state.get("installed") and entry_state.get("verified"):
+            entry_state["verify_version"] = HOST_VERIFY_VERSION
+        state["hosts"][host] = entry_state
         _save_state(state_path, state)
         if not (res.get("installed") and res.get("verified")):
             return {
