@@ -61,6 +61,9 @@ SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,47}\Z")
 MAX_SKILLS_PER_SLOT = 3
 MAX_EXTRA_VERIFY = 10
 MAX_EXTRA_VERIFY_LEN = 256
+VALID_WORKTREE_MODES = ("on-conflict", "always", "off")
+DEFAULT_WORKTREE_MODE = "on-conflict"
+WORKTREE_KEYS = {"mode", "root"}
 
 _BASE_DEFAULT_SKILLS = {
     "intake": ["kb:ask"],
@@ -789,6 +792,123 @@ def resolve_trusted_skills(
     return {slot: list(head_gov["skills"][slot]) for slot in SKILL_SLOTS}, True
 
 
+def _resolve_main_repo_root(base: Path) -> Path | None:
+    is_linked = (base / ".git").is_file()
+    p_common = _git_cmd(base, "rev-parse", "--git-common-dir")
+    if p_common is not None and p_common.returncode == 0 and p_common.stdout.strip():
+        raw_common = Path(p_common.stdout.strip())
+        common_path = raw_common.resolve() if raw_common.is_absolute() else (base / raw_common).resolve()
+        if common_path.name == ".git":
+            return common_path.parent
+    if is_linked:
+        return None
+    p_top = _git_cmd(base, "rev-parse", "--show-toplevel")
+    if p_top is not None and p_top.returncode == 0 and p_top.stdout.strip():
+        return Path(p_top.stdout.strip()).resolve()
+    return base
+
+
+def _is_same_or_subpath(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        pass
+    if parent.exists():
+        for anc in (child, *child.parents):
+            try:
+                if anc.exists() and os.path.samefile(anc, parent):
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _worktree_fail_closed(msg: str) -> dict[str, Any]:
+    return {"worktreeMode": "off", "worktreeRoot": None, "worktreeError": msg}
+
+
+def resolve_worktree_config(
+    repo_dir: str | Path,
+    *,
+    state_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read host-local `worktree.{mode,root}` from `<state_dir>/config.json` fail-closed."""
+    try:
+        base = Path(repo_dir).resolve()
+        main_root = _resolve_main_repo_root(base)
+        if main_root is None:
+            return _worktree_fail_closed("无法从 linked worktree 解析主仓根目录")
+        default_root = (main_root.parent / ".worktrees").resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _worktree_fail_closed(f"解析仓库路径失败：{exc}")
+
+    cfg_path = _resolve_state_dir(state_dir) / "config.json"
+    if not cfg_path.is_file():
+        try:
+            if _is_same_or_subpath(default_root, main_root) or _is_same_or_subpath(default_root, base):
+                return _worktree_fail_closed("推导的默认 worktreeRoot 落在仓库内部")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _worktree_fail_closed(f"校验默认 worktreeRoot 失败：{exc}")
+        return {"worktreeMode": DEFAULT_WORKTREE_MODE, "worktreeRoot": str(default_root)}
+
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _worktree_fail_closed(f"读取或解析 config.json 失败：{exc}")
+    if not isinstance(data, dict):
+        return _worktree_fail_closed("config.json 根对象必须为 JSON 对象")
+
+    wt_raw = data.get("worktree")
+    if wt_raw is None:
+        try:
+            if _is_same_or_subpath(default_root, main_root) or _is_same_or_subpath(default_root, base):
+                return _worktree_fail_closed("推导的默认 worktreeRoot 落在仓库内部")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _worktree_fail_closed(f"校验默认 worktreeRoot 失败：{exc}")
+        return {"worktreeMode": DEFAULT_WORKTREE_MODE, "worktreeRoot": str(default_root)}
+    if not isinstance(wt_raw, dict):
+        return _worktree_fail_closed("worktree 配置必须为 JSON 对象")
+    unknown = sorted(set(wt_raw.keys()) - WORKTREE_KEYS)
+    if unknown:
+        return _worktree_fail_closed(f"worktree 存在未知字段：{', '.join(unknown)}")
+
+    mode = wt_raw.get("mode", DEFAULT_WORKTREE_MODE)
+    if not isinstance(mode, str) or mode not in VALID_WORKTREE_MODES:
+        return _worktree_fail_closed(f"worktree.mode 非法：{mode!r}，仅支持 {VALID_WORKTREE_MODES}")
+
+    root_raw = wt_raw.get("root")
+    if root_raw is None:
+        resolved_root = default_root
+    else:
+        if (
+            not isinstance(root_raw, str)
+            or not root_raw.strip()
+            or "\n" in root_raw
+            or "\r" in root_raw
+            or "\x00" in root_raw
+        ):
+            return _worktree_fail_closed("worktree.root 必须为非空单行有效路径字符串")
+        s_root = root_raw.strip()
+        if s_root.startswith("~") and s_root != "~" and not s_root.startswith("~/"):
+            return _worktree_fail_closed("worktree.root 不支持指定其他用户主目录（仅支持 ~/ 或绝对路径）")
+        try:
+            expanded = Path(s_root).expanduser()
+            if not expanded.is_absolute():
+                return _worktree_fail_closed("worktree.root 必须为绝对路径或以 ~/ 开头")
+            resolved_root = expanded.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _worktree_fail_closed(f"解析 worktree.root 失败：{exc}")
+
+    try:
+        if _is_same_or_subpath(resolved_root, main_root) or _is_same_or_subpath(resolved_root, base):
+            return _worktree_fail_closed("worktree.root 严禁指向仓库本身或仓库内部路径")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _worktree_fail_closed(f"校验 worktree.root 失败：{exc}")
+
+    return {"worktreeMode": mode, "worktreeRoot": str(resolved_root)}
+
+
 def resolve_status(
     root: str | Path,
     module: str | None = None,
@@ -802,6 +922,7 @@ def resolve_status(
     if not base.is_dir():
         raise ConfigError(f"仓库目录不存在：{base}")
 
+    wt_cfg = resolve_worktree_config(base, state_dir=state_dir)
     agent_data, agent_valid = load_local_agent_config(base)
     mod_map = agent_data.get("moduleTakeover") if agent_valid else None
     has_module_takeover = isinstance(mod_map, dict) and len(mod_map) > 0
@@ -818,6 +939,7 @@ def resolve_status(
             "enabled": False,
             "legacyCompat": False,
             "skillsTrusted": False,
+            **wt_cfg,
             "takeover": tk,
             "skills": {},
             "error": str(exc),
@@ -834,6 +956,7 @@ def resolve_status(
                 "enabled": False,
                 "legacyCompat": False,
                 "skillsTrusted": False,
+                **wt_cfg,
                 "forge": gov["forge"],
                 "template": gov["template"],
                 "profile": gov["profile"],
@@ -856,6 +979,7 @@ def resolve_status(
             "enabled": True,
             "legacyCompat": False,
             "skillsTrusted": skills_trusted,
+            **wt_cfg,
             "forge": gov["forge"],
             "template": gov["template"],
             "profile": gov["profile"],
@@ -880,6 +1004,7 @@ def resolve_status(
             "enabled": False,
             "legacyCompat": False,
             "skillsTrusted": False,
+            **wt_cfg,
             "takeover": tk,
             "skills": {},
             "summary": "autopilot status: unconfigured",
@@ -899,6 +1024,7 @@ def resolve_status(
         "enabled": False,
         "legacyCompat": True,
         "skillsTrusted": False,
+        **wt_cfg,
         "takeover": tk,
         "skills": {},
         "summary": (
