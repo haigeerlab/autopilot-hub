@@ -1,5 +1,7 @@
 # autopilot 插件全局策略
 
+autopilot-protocol: v2
+
 本策略由 `autopilot` 插件统一维护，取代在各个仓库手动复制冗长自动驾驶提示词的做法。
 
 ## 激活与权限优先级

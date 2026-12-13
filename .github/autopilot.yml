@@ -1,0 +1,23 @@
+version: 1
+enabled: true
+migration_mode: true
+profile: lite
+forge: github
+template: generic
+takeover:
+  design: reviewer
+  merge: auto
+  release: human
+t4_policy:
+  mode: anti-mistake
+  allowed_approvers: []
+checks:
+  full: "bash scripts/validate.sh"
+  quick: "bash scripts/validate.sh --quick"
+risk:
+  T4:
+    - "orchestrator/token.py"
+    - "risk/templates.json"
+release:
+  mode: none
+  driver: custom
