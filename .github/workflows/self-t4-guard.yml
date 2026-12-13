@@ -7,7 +7,8 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, auto_merge_enabled, auto_merge_disabled]
   pull_request_review:
     types: [submitted, edited, dismissed]
-  issue_comment:
+  # Only reads PR metadata/comments via trusted base_sha + pinned hub; never checks out or executes PR head code.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
     types: [created, edited, deleted]
 
 # plugin-standard C8: nothing at the top level; each job asks for what it needs.
@@ -20,6 +21,6 @@ jobs:
       pull-requests: read
       issues: read
       checks: write
-    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@e858c02c4281364b78ec528429ac0ec1aa85b015
+    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@438d41308fa75edac091f48e36af3c5b7ce388e9
     with:
-      hub_ref: e858c02c4281364b78ec528429ac0ec1aa85b015
+      hub_ref: 438d41308fa75edac091f48e36af3c5b7ce388e9
