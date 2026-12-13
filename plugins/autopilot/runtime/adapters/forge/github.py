@@ -26,6 +26,10 @@ class GitHubForgeAdapter:
         ".github/workflows/t4-guard.yml",
         ".github/workflows/autopilot-rules.yml",
     )
+    expected_workflow_targets = {
+        ".github/workflows/t4-guard.yml": "haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml",
+        ".github/workflows/autopilot-rules.yml": "haigeerlab/autopilot-hub/.github/workflows/rules.yml",
+    }
 
     def render_caller_workflows(self, hub_sha: str) -> dict[str, str]:
         t4_yml = (
@@ -138,9 +142,15 @@ class GitHubForgeAdapter:
             if errors:
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel}：{'; '.join(errors)}"})
                 continue
+            expected_wf = self.expected_workflow_targets.get(rel)
             if not hub_jobs:
-                checks.append({"id": cid, "status": "warn", "detail": f"{rel} 未调用 autopilot-hub reusable workflow"})
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未调用预期的 {expected_wf or 'autopilot-hub reusable workflow'}"})
                 continue
+            if expected_wf:
+                called_targets = {str(jobs[jid].get("uses") or "").split("@", 1)[0] for jid, _ in hub_jobs}
+                if expected_wf not in called_targets:
+                    checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未调用预期的 {expected_wf}（实际为 {sorted(called_targets)}）"})
+                    continue
             unique_refs = {ref for _, ref in hub_jobs}
             if len(unique_refs) > 1:
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel} 各 job SHA 不一致：{sorted(unique_refs)}"})

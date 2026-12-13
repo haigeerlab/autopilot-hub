@@ -356,11 +356,26 @@ def verify_migration_equivalence(
 ) -> None:
     """Assert 100% equivalence between new governance YAML and legacy `.github/autopr/*`."""
     if legacy_risk is not None:
-        legacy_ext = legacy_risk.get("extends")
-        if legacy_ext and legacy_ext != gov["template"]:
+        from risk import tiers as rt
+        tpl = rt.load_templates()
+        new_cfg = risk_config_from_governance(gov)
+        old_layer_list, old_cat, old_default = rt.layers(tpl, legacy_risk, [])
+        new_layer_list, new_cat, new_default = rt.layers(tpl, new_cfg, [])
+        if old_cat != new_cat or old_default != new_default:
             raise ConfigError(
-                f"migration_mode 等价校验失败：template={gov['template']!r} != 旧 extends={legacy_ext!r}"
+                f"migration_mode 等价校验失败：有效风险类别/默认档位变化 ({old_cat}/{old_default} -> {new_cat}/{new_default})"
             )
+        old_paths = rt.risk_paths(tpl, legacy_risk)
+        new_paths = rt.risk_paths(tpl, new_cfg)
+        for t in ("T3", "T4"):
+            if old_paths.get(t, []) != new_paths.get(t, []):
+                raise ConfigError(
+                    f"migration_mode 等价校验失败：有效 {t} 路径与旧配置不一致 ({new_paths.get(t)} != {old_paths.get(t)})"
+                )
+        old_cat_rules = tpl.get("categories", {}).get(old_cat) or {}
+        new_cat_rules = tpl.get("categories", {}).get(new_cat) or {}
+        if old_cat_rules != new_cat_rules:
+            raise ConfigError("migration_mode 等价校验失败：模板类别规则变化")
         old_tiers = _normalize_legacy_risk_tiers(legacy_risk)
         for tier in RISK_KEYS:
             if old_tiers.get(tier, []) != gov["risk"].get(tier, []):

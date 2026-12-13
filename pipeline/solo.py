@@ -180,6 +180,7 @@ def run_solo(
     confirm_file=None,
     resume=False,
     state_dir=None,
+    codex_marketplace=None,
     runner=None,
     push_tag=None,
     wait_release=None,
@@ -189,6 +190,7 @@ def run_solo(
     root = Path(repo_dir).resolve()
     if not root.is_dir():
         raise SoloReleaseError(f"仓库目录不存在：{root}")
+    confirmed_target = None
     from core.config import ConfigError, GOVERNANCE_FILES, effective_takeover, load_governance
     if any((root / rel).exists() for rel in GOVERNANCE_FILES.values()):
         from pipeline.drivers.plugin_driver import (
@@ -218,6 +220,7 @@ def run_solo(
                     confirm_file=confirm_file,
                     resume=resume,
                     state_dir=state_dir,
+                    codex_marketplace=codex_marketplace,
                     runner=runner,
                     push_tag=push_adapter,
                     wait_release=wait_release,
@@ -233,14 +236,16 @@ def run_solo(
                 raise SoloReleaseError(f"有效 takeover.release={rel_perm} 禁止在兼容路径执行完整发版")
             if rel_perm == "auto-confirm":
                 clean_ver, _ = normalize_version(version)
-                target_sha = _resolve_target_sha(root)
+                confirmed_target = _resolve_target_sha(root)
                 try:
-                    _verify_confirm_file(confirm_file, root, repo_slug or root.name, clean_ver, target_sha)
+                    _verify_confirm_file(confirm_file, root, repo_slug or root.name, clean_ver, confirmed_target)
                 except ReleaseDriverError as exc:
                     raise SoloReleaseError(str(exc)) from exc
     clean, tag = normalize_version(version)
     steps = load_steps(root, skip_check=skip_check)
     target = _resolve_target_sha(root)
+    if confirmed_target is not None and target != confirmed_target:
+        raise SoloReleaseError(f"检出 HEAD（{target}）已偏离授权凭证绑定的目标提交（{confirmed_target}）")
     if not execute:
         return {
             "ok": True,

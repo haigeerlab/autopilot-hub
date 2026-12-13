@@ -443,6 +443,7 @@ def publish_check_run(
     result: dict[str, Any],
     *,
     runner: Callable[[list[str], str], Any] | None = None,
+    allow_fork_readonly: bool = False,
 ) -> dict[str, Any]:
     """Publish `autopilot/t4-guard` check run directly onto PR head_sha."""
     if not SHA40_RE.match(head_sha or ""):
@@ -465,7 +466,10 @@ def publish_check_run(
         return payload
     proc = subprocess.run(cmd, input=raw_payload, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"gh api check-runs failed ({proc.returncode}): {proc.stderr.strip()}")
+        err = proc.stderr.strip()
+        if allow_fork_readonly and ("Resource not accessible by integration" in err or "403" in err):
+            return {"skipped_fork_readonly": True, **payload}
+        raise RuntimeError(f"gh api check-runs failed ({proc.returncode}): {err}")
     return payload
 
 
@@ -486,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
         repo = os.environ.get("REPO", "").strip()
         pr_str = os.environ.get("PR_NUMBER", "").strip()
         base_checkout = os.environ.get("BASE_CHECKOUT", "").strip()
+        event_name = os.environ.get("EVENT_NAME", "").strip()
         if not repo or not pr_str.isdigit() or not base_checkout:
             print("t4-guard: 缺少 REPO / PR_NUMBER / BASE_CHECKOUT 环境变量", file=sys.stderr)
             return 2
@@ -495,7 +500,12 @@ def main(argv: list[str] | None = None) -> int:
         if a.publish_check:
             head_sha = str((res.get("snapshot") or {}).get("head_sha") or "")
             if SHA40_RE.match(head_sha):
-                publish_check_run(repo, head_sha, res)
+                publish_check_run(
+                    repo,
+                    head_sha,
+                    res,
+                    allow_fork_readonly=event_name in ("pull_request", "pull_request_review"),
+                )
 
     status_icon = "✅" if res["ok"] else "❌"
     summary = f"{status_icon} t4-guard [{res['reason']}]: {res['message']}"

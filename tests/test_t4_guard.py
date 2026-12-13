@@ -319,6 +319,36 @@ class T4GuardTest(unittest.TestCase):
             self.assertFalse(res_drift["ok"])
             self.assertEqual(res_drift["reason"], "snapshot-drifted-before-publish")
 
+    def test_approval_deletion_supersedes_prior_check_run_with_failure(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            base = make_base_checkout(tmp)
+            head = "9" * 40
+            published = []
+
+            def rec_runner(cmd, raw):
+                published.append(_json.loads(raw))
+
+            snap1 = make_snapshot(
+                base,
+                head_sha=head,
+                comments=[{"id": 1, "user": "maintainer", "body": f"/t4-approve main:{head[:12]}", "created_at": "2026-12-13T10:01:00Z", "updated_at": "2026-12-13T10:01:00Z"}],
+            )
+            r1 = evaluate_t4_guard(snap1)
+            self.assertTrue(r1["ok"])
+            publish_check_run("haigeerlab/demo", head, r1, runner=rec_runner)
+
+            # Approval comment deleted -> re-evaluation publishes failure with same check name & head_sha
+            snap2 = make_snapshot(base, head_sha=head, comments=[])
+            r2 = evaluate_t4_guard(snap2)
+            self.assertFalse(r2["ok"])
+            publish_check_run("haigeerlab/demo", head, r2, runner=rec_runner)
+
+            self.assertEqual(published[0]["name"], published[1]["name"])
+            self.assertEqual(published[0]["head_sha"], published[1]["head_sha"])
+            self.assertEqual(published[0]["conclusion"], "success")
+            self.assertEqual(published[1]["conclusion"], "failure")
+
 
 if __name__ == "__main__":
     unittest.main()

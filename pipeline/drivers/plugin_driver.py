@@ -261,6 +261,49 @@ def refresh_codex_marketplace(
     return {"ok": True, "method": "git", "target": str(mkt_path)}
 
 
+def _resolve_codex_marketplace(
+    explicit: Any,
+    root: Path,
+    release_cfg: dict[str, Any],
+) -> dict[str, Any] | None:
+    raw = explicit
+    if not raw:
+        env_raw = os.environ.get("AUTOPILOT_CODEX_MARKETPLACE", "").strip()
+        if env_raw:
+            try:
+                raw = json.loads(env_raw) if env_raw.startswith("{") else env_raw
+            except json.JSONDecodeError:
+                raw = env_raw
+    if not raw:
+        cfg_file = Path.home() / ".autopilot" / "config.json"
+        if cfg_file.is_file():
+            try:
+                cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, dict):
+                    raw = cfg_data.get("codex_marketplace")
+            except (OSError, json.JSONDecodeError):
+                raw = None
+    if isinstance(raw, (str, Path)):
+        p = Path(str(raw)).expanduser()
+        source_type = "git" if (p / ".git").exists() else "local"
+        plugin_name = str(release_cfg.get("pluginName") or root.name)
+        plugin_src = str(root / str(release_cfg.get("pluginDir") or f"plugins/{plugin_name}"))
+        return {
+            "source_type": source_type,
+            "path": str(p),
+            "plugin_name": plugin_name,
+            "plugin_src": plugin_src,
+        }
+    if isinstance(raw, dict):
+        out = dict(raw)
+        if not out.get("plugin_name"):
+            out["plugin_name"] = str(release_cfg.get("pluginName") or root.name)
+        if not out.get("plugin_src"):
+            out["plugin_src"] = str(root / str(release_cfg.get("pluginDir") or f"plugins/{out['plugin_name']}"))
+        return out
+    return None
+
+
 def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
     """Verify/install plugin in the target host CLI fail-closed; never fabricates success."""
     root = Path(kwargs["repo_dir"])
@@ -302,7 +345,10 @@ def _default_host_installer(host: str, **kwargs: Any) -> dict[str, Any]:
         mkt_cfg = kwargs.get("codex_marketplace") or release_cfg.get("codex_marketplace")
         if isinstance(mkt_cfg, dict) and mkt_cfg.get("path"):
             refresh_res = refresh_codex_marketplace(mkt_cfg, runner=run_fn)
-            target_manifest = Path(refresh_res["target"]) / ".codex-plugin" / "plugin.json"
+            target_dir = Path(refresh_res["target"])
+            if refresh_res["method"] == "git":
+                target_dir = target_dir / "plugins" / str(mkt_cfg.get("plugin_name") or plugin_name)
+            target_manifest = target_dir / ".codex-plugin" / "plugin.json"
             if not target_manifest.is_file():
                 return {"installed": False, "verified": False, "detail": f"Codex 插件清单缺失：{target_manifest}"}
             data = json.loads(target_manifest.read_text(encoding="utf-8"))
@@ -432,6 +478,7 @@ def run_plugin_release(
     confirm_file: str | Path | None = None,
     resume: bool = False,
     state_dir: str | Path | None = None,
+    codex_marketplace: Any = None,
     runner: Callable[[Any, Path, dict[str, str]], Any] | None = None,
     push_tag: Callable[[Path, str, str], tuple[bool, str]] | None = None,
     wait_release: Callable[[Path, str, int], tuple[bool, str]] | None = None,
@@ -507,8 +554,12 @@ def run_plugin_release(
     # Preflight 2: strict-min permission boundaries
     if release_mode == "human":
         raise ReleaseDriverError("有效 takeover.release=human 仅允许人工发版，禁止自动执行")
+    resolved_codex_mkt = _resolve_codex_marketplace(codex_marketplace, root, release_cfg)
     if release_mode == "auto-confirm":
         _verify_confirm_file(confirm_file, root, slug, clean, target)
+        if host_installer is None:
+            if not resolved_codex_mkt or not Path(str(resolved_codex_mkt.get("path") or "")).exists():
+                raise ReleaseDriverError("默认 Codex 安装路径缺少有效 marketplace 配置（请传 --codex-marketplace 或设置 AUTOPILOT_CODEX_MARKETPLACE）")
 
     state_path = _state_file_path(state_dir, slug, clean)
     if resume and state_path.is_file():
@@ -670,7 +721,15 @@ def run_plugin_release(
         if resume and prev.get("installed") and prev.get("verified"):
             completed.append(f"install:{host}")
             continue
-        res = install_fn(host, repo_dir=root, repo=slug, version=clean, tag=tag, release_cfg=release_cfg)
+        res = install_fn(
+            host,
+            repo_dir=root,
+            repo=slug,
+            version=clean,
+            tag=tag,
+            release_cfg=release_cfg,
+            codex_marketplace=resolved_codex_mkt,
+        )
         state["hosts"][host] = dict(res)
         _save_state(state_path, state)
         if not (res.get("installed") and res.get("verified")):

@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle_teardown,
         lifecycle_upgrade,
     )
+    from pipeline.solo import SoloReleaseError, run_solo
 
     p = argparse.ArgumentParser(description="autopilot plugin CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -76,6 +77,18 @@ def main(argv: list[str] | None = None) -> int:
     sp_td.add_argument("--purge-agent-config", action="store_true")
     sp_td.add_argument("--json", action="store_true")
 
+    sp_rel = sub.add_parser("release", help="按仓内治理契约预演或执行插件发版链")
+    sp_rel.add_argument("--repo", default=".", help="目标仓库根目录")
+    sp_rel.add_argument("--repo-slug", help="owner/name（auto-confirm 凭证校验用）")
+    sp_rel.add_argument("--version", required=True, help="语义版本号 X.Y.Z 或 vX.Y.Z")
+    sp_rel.add_argument("--execute", action="store_true")
+    sp_rel.add_argument("--skip-check", action="store_true")
+    sp_rel.add_argument("--wait-sec", type=int, default=600)
+    sp_rel.add_argument("--confirm-file", help="auto-confirm 模式授权凭证文件")
+    sp_rel.add_argument("--resume", action="store_true")
+    sp_rel.add_argument("--codex-marketplace", help="Codex 本地或 git marketplace 目录路径")
+    sp_rel.add_argument("--json", action="store_true")
+
     sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover 与策略摘要")
     sp_st.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_st.add_argument("--json", action="store_true")
@@ -92,9 +105,21 @@ def main(argv: list[str] | None = None) -> int:
             res = lifecycle_sync_pin(a.repo, hub_sha=a.hub_sha)
         elif a.cmd == "teardown":
             res = lifecycle_teardown(a.repo, remove_workflows=not a.keep_workflows, purge_agent_config=a.purge_agent_config)
+        elif a.cmd == "release":
+            res = run_solo(
+                a.repo,
+                a.version,
+                repo_slug=a.repo_slug,
+                execute=a.execute,
+                skip_check=a.skip_check,
+                wait_release_sec=a.wait_sec,
+                confirm_file=a.confirm_file,
+                resume=a.resume,
+                codex_marketplace=a.codex_marketplace,
+            )
         else:
             res = {"ok": True, "command": "status", "takeover": effective_takeover(a.repo)}
-    except LifecycleError as exc:
+    except (LifecycleError, SoloReleaseError) as exc:
         print(f"autopilot: {exc}", file=sys.stderr)
         return 2
 

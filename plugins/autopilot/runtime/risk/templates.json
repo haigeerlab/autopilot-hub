@@ -1,0 +1,83 @@
+{
+  "schema": "autopilot.risk-templates/v1",
+  "$comment": "Hub auto-merge R4. Common rules apply to every repo. A repo may add paths and select a category with extends in .github/autopr/risk-tiers.json. The highest matching T3/T4 rule wins; otherwise the lowest matching T0/T1/T2 rule wins. Unmatched files get the category default (T2 when no category). Editing this file is a T4 change in the hub.",
+  "common": {
+    "T4": [
+      ".github/workflows/**",
+      ".github/autopilot.yml", ".gitlab/autopilot.yml",
+      ".claude-plugin/**", ".codex-plugin/**", ".antigravity-plugin/**", "package.json", "pyproject.toml", "RELEASING.md",
+      ".github/autopr/**", "*.pem", "**/*.pem", ".env*",
+      ".agent/config.json", "audit/baselines.json", "release-limits.json", "bot-identity.json", "standard-target.json"
+    ],
+    "T3": ["CLAUDE.md", "AGENTS.md", "**/CLAUDE.md", "**/AGENTS.md"],
+    "T0": ["README*.md", "**/README*.md", "CHANGELOG.md", "**/CHANGELOG.md"]
+  },
+  "dependency_files": [
+    "package.json", "**/package.json",
+    "pnpm-lock.yaml", "**/pnpm-lock.yaml",
+    "package-lock.json", "**/package-lock.json",
+    "yarn.lock", "**/yarn.lock",
+    "requirements*.txt", "**/requirements*.txt",
+    "pyproject.toml", "**/pyproject.toml",
+    "uv.lock", "**/uv.lock",
+    "poetry.lock", "**/poetry.lock",
+    "Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/Cargo.lock",
+    "go.mod", "**/go.mod", "go.sum", "**/go.sum"
+  ],
+  "test_files": [
+    "test/**", "tests/**", "**/test/**", "**/tests/**",
+    "**/test_*.py", "**/*_test.py", "test_*.py", "*_test.py",
+    "**/test-*.sh", "test-*.sh",
+    "**/*.test.*", "**/*.spec.*", "*.test.*", "*.spec.*"
+  ],
+  "spec_guard": {
+    "spec": ["spec/**"],
+    "tasks": ["tasks/**"]
+  },
+  "categories": {
+    "plugin": {
+      "default": "T2",
+      "T4": [".claude-plugin/**", "**/.claude-plugin/**", ".codex-plugin/**", "**/.codex-plugin/**",
+             ".antigravity-plugin/**", "**/.antigravity-plugin/**",
+             "hooks.json", "plugins/*/hooks.json", "mcp_config.json", "plugins/*/mcp_config.json",
+             "plugin.json", "**/plugin.json", "interface.json", "**/interface.json",
+             "RELEASING*.md", "**/RELEASING*.md", "scripts/validate.sh", "**/scripts/validate.sh"],
+      "T2": ["commands/**", "skills/**", "**/commands/**", "**/skills/**"],
+      "T1": ["test/**", "tests/**", "**/test-*.sh", "**/test_*.py", "docs/research/**"],
+      "T0": ["docs/**"]
+    },
+    "contract": {
+      "default": "T4"
+    },
+    "frontend": {
+      "default": "T2",
+      "T4": ["**/auth/**", "**/session/**", "**/token*/**", "**/migrations/**", "wrangler.*", "**/wrangler.*", ".env*", "**/.env*"],
+      "T3": ["packages/*/src/index.*", "**/sw.*", "**/service-worker*", "**/middleware.*", "tsconfig*.json", "**/tsconfig*.json", "**/browserslist*", ".browserslistrc"],
+      "T2": ["src/**", "packages/**", "apps/**"],
+      "T1": ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"],
+      "T0": ["docs/**", "apps/docs/**"]
+    },
+    "service": {
+      "default": "T2",
+      "T4": ["**/auth/**", "**/migrations/**", "**/secrets/**", ".env*", "**/.env*", "Dockerfile*", "**/Dockerfile*"],
+      "T3": ["api/**", "proto/**", "**/schema.*", "src/config/**"],
+      "T2": ["src/**", "cmd/**", "internal/**", "pkg/**"],
+      "T1": ["test/**", "tests/**", "**/*_test.*"],
+      "T0": ["docs/**"]
+    },
+    "content": {
+      "default": "T2",
+      "T4": ["REQUIREMENTS.md", "REVIEW_BRIEF.md", "_meta/**"],
+      "T3": ["maps/**", "site/**", "scripts/**"],
+      "T2": ["nodes/**", "part*/**", "appendix/**"],
+      "T1": ["research/**"]
+    }
+  },
+  "assertion_markers": ["assert", "expect(", "assertEqual", "assertTrue", "assertFalse", "assertIn", "assertRaises", ".should", "t.is(", "t.deepEqual(", "toBe(", "toEqual("],
+  "prose_files": ["*.md", "**/*.md", "*.txt", "**/*.txt", "*.rst", "**/*.rst"],
+  "suppression_markers": ["# noqa", "eslint-disable", "@ts-ignore", "@ts-expect-error", "# type: ignore", "shellcheck disable", "pylint: disable", "//nolint", "autopilot-allow"],
+  "bumps": {
+    "non_test_lines_over": 200,
+    "files_over": 8
+  }
+}

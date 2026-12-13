@@ -213,46 +213,100 @@ class AutopilotConfigV2Test(unittest.TestCase):
             self.assertEqual(t1, t2)
 
     def test_legacy_repo_samples_equivalence_across_four_active_repos(self):
-        samples = {
-            "autopilot-hub": ("service", ["rules/t4_guard.py"], "bash scripts/validate.sh"),
-            "kb-plugin": ("plugin", ["plugins/kb/scripts/kb.py"], "bash scripts/validate.sh"),
-            "delegate-plugin": ("plugin", ["plugins/delegate/scripts/delegate-exec.sh"], "PYTHONDONTWRITEBYTECODE=1 /bin/bash scripts/validate.sh"),
-            "spec-guard-plugin": ("plugin", ["plugins/spec-guard/hooks/verify-artifacts.sh"], "bash scripts/validate.sh"),
-        }
         tpl = r.load_templates()
-        for name, (ext, t3_paths, chk) in samples.items():
+        # 1. Legacy omitting `extends` (like autopr risk-tiers without category) cannot silently adopt `plugin` category rules
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopr/risk-tiers.json", '{"version": 1, "T4": ["orchestrator/token.py", "risk/templates.json"]}')
+            self._write(
+                tmp,
+                ".github/autopilot.yml",
+                "version: 1\nenabled: true\nmigration_mode: true\nprofile: lite\nforge: github\ntemplate: plugin\n"
+                "takeover:\n  design: reviewer\n  merge: auto\n  release: human\n"
+                "risk:\n  T4:\n    - 'orchestrator/token.py'\n    - 'risk/templates.json'\n",
+            )
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+        # 2. Structural fidelity samples matching all active haigeerlab repos
+        samples = {
+            "kb-plugin": {
+                "extends": "plugin",
+                "T4": ["scripts/check-manifests.py", "scripts/check_local_paths.py", "scripts/validate.sh", "plugins/kb/scripts/kblib/redaction.py"],
+                "T3": ["plugins/kb/hooks/**", "plugins/kb/scripts/vendor/**"],
+                "check": "bash scripts/validate.sh",
+                "plugin": "kb",
+            },
+            "delegate-plugin": {
+                "extends": "plugin",
+                "T4": [],
+                "T3": [],
+                "check": "PYTHONDONTWRITEBYTECODE=1 /bin/bash scripts/validate.sh",
+                "plugin": "delegate",
+            },
+            "spec-guard-plugin": {
+                "extends": "plugin",
+                "T4": ["scripts/validate.sh", "scripts/check-*.py", "scripts/release*.py", "scripts/autopilot_release.py"],
+                "T3": ["plugins/spec-guard/hooks/**"],
+                "check": "/bin/bash scripts/validate.sh",
+                "plugin": "spec-guard",
+            },
+            "autopilot-hub": {
+                "extends": "service",
+                "T4": ["orchestrator/token.py", "risk/templates.json"],
+                "T3": [],
+                "check": "bash scripts/validate.sh",
+                "plugin": None,
+            },
+        }
+        for name, cfg_data in samples.items():
             with tempfile.TemporaryDirectory() as tmp:
-                self._write(tmp, ".github/autopr/risk-tiers.yml", f"extends: {ext}\nT3:\n  - '{t3_paths[0]}'\n")
+                old_lines = [f"extends: {cfg_data['extends']}"]
+                if cfg_data["T4"]:
+                    old_lines.append("T4:")
+                    old_lines.extend(f"  - '{p}'" for p in cfg_data["T4"])
+                if cfg_data["T3"]:
+                    old_lines.append("T3:")
+                    old_lines.extend(f"  - '{p}'" for p in cfg_data["T3"])
+                self._write(tmp, ".github/autopr/risk-tiers.yml", "\n".join(old_lines) + "\n")
                 self._write(
                     tmp,
                     ".github/autopr/interface.yml",
-                    f"version: 1\nentries:\n  check:\n    run: '{chk}'\n"
-                    "  release_prepare:\n    run: 'p'\n  release_publish:\n    run: 'pub'\n"
-                    "  install_local:\n    run: 'in'\n  verify_install:\n    run: 'v'\n  release_record:\n    run: 'rec'\n",
+                    f"version: 1\nentries:\n  impact:\n    run: 'echo impact'\n  check:\n    run: '{cfg_data['check']}'\n"
+                    "  release_prepare:\n    run: 'python3 -B scripts/autopilot_release.py prepare'\n"
+                    "  release_publish:\n    run: 'python3 -B scripts/autopilot_release.py tag'\n"
+                    "  install_local:\n    run: 'python3 -B scripts/autopilot_release.py install'\n"
+                    "  verify_install:\n    run: 'python3 -B scripts/autopilot_release.py verify'\n"
+                    "  release_record:\n    run: 'python3 -B scripts/autopilot_release.py record'\n",
                 )
                 rel_blk = (
                     "release:\n  mode: solo\n  driver: plugin\n"
-                    f"  pluginDir: plugins/{name.split('-')[0]}\n"
-                    f"  pluginName: {name.split('-')[0]}\n"
-                    f"  manifests:\n    - plugins/{name.split('-')[0]}/.claude-plugin/plugin.json\n"
-                    if ext == "plugin"
+                    f"  pluginDir: plugins/{cfg_data['plugin']}\n"
+                    f"  pluginName: {cfg_data['plugin']}\n"
+                    f"  manifests:\n    - plugins/{cfg_data['plugin']}/.claude-plugin/plugin.json\n"
+                    if cfg_data["plugin"]
                     else "release:\n  mode: none\n  driver: custom\n"
                 )
+                risk_blk = ""
+                if cfg_data["T4"] or cfg_data["T3"]:
+                    risk_blk = "risk:\n"
+                    if cfg_data["T4"]:
+                        risk_blk += "  T4:\n" + "".join(f"    - '{p}'\n" for p in cfg_data["T4"])
+                    if cfg_data["T3"]:
+                        risk_blk += "  T3:\n" + "".join(f"    - '{p}'\n" for p in cfg_data["T3"])
                 self._write(
                     tmp,
                     ".github/autopilot.yml",
-                    f"version: 1\nenabled: true\nmigration_mode: true\nprofile: lite\nforge: github\ntemplate: {ext}\n"
+                    f"version: 1\nenabled: true\nmigration_mode: true\nprofile: lite\nforge: github\ntemplate: {cfg_data['extends']}\n"
                     "takeover:\n  design: reviewer\n  merge: auto\n  release: auto-confirm\n"
-                    f"checks:\n  full: '{chk}'\n"
-                    f"risk:\n  T3:\n    - '{t3_paths[0]}'\n"
+                    f"checks:\n  full: '{cfg_data['check']}'\n"
+                    + risk_blk
                     + rel_blk,
                 )
                 gov = load_governance(tmp)
                 self.assertTrue(gov["migration_mode"], name)
                 old_cfg = r.read_repo_config_yml(os.path.join(tmp, ".github/autopr/risk-tiers.yml"))
                 new_cfg = risk_config_from_governance(gov)
-                self.assertEqual(r.risk_paths(tpl, old_cfg)["T3"], r.risk_paths(tpl, new_cfg)["T3"], name)
-                self.assertEqual(r.risk_paths(tpl, old_cfg)["T4"], r.risk_paths(tpl, new_cfg)["T4"], name)
+                self.assertEqual(r.risk_paths(tpl, old_cfg), r.risk_paths(tpl, new_cfg), name)
 
 
 if __name__ == "__main__":

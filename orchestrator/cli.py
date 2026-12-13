@@ -2026,6 +2026,8 @@ def solo_release_command(args):
         extra["confirm_file"] = args.confirm_file
     if getattr(args, "resume", False):
         extra["resume"] = True
+    if getattr(args, "codex_marketplace", None):
+        extra["codex_marketplace"] = args.codex_marketplace
     try:
         result = solo.run_solo(
             checkout,
@@ -2252,6 +2254,7 @@ def main(argv=None):
     solo_p.add_argument("--wait-sec", type=int, default=600, help="发布 tag 后等待 GitHub Release 的最长秒数")
     solo_p.add_argument("--confirm-file", help="auto-confirm 模式所需授权凭证 JSON 文件")
     solo_p.add_argument("--resume", action="store_true", help="从 ~/.autopilot/releases 状态文件断点续跑")
+    solo_p.add_argument("--codex-marketplace", help="Codex 本地或 git marketplace 目录路径")
     solo_p.add_argument("--json", action="store_true", help="标准输出打印 JSON 结果")
 
     lc_init = sub.add_parser("init", help="在仓库初始化 autopilot v2 治理配置与 caller workflows")

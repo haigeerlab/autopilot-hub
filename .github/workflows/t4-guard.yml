@@ -20,6 +20,10 @@ on:
 # plugin-standard C8: nothing at the top level; the job asks for exactly what it needs.
 permissions: {}
 
+concurrency:
+  group: t4-guard-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
 jobs:
   t4-guard:
     if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) || github.event_name == 'pull_request_review'
