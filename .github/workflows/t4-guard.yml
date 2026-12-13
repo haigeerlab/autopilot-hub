@@ -1,0 +1,80 @@
+# Reusable workflow: T4 anti-self-escalation guard. Spec: spec/t4-guard.md
+#
+# Callers pin BOTH the `uses:` ref and `hub_ref` to the same 40-char commit SHA of autopilot-hub,
+# see examples/caller-t4-guard.yml.
+#
+# Safety:
+# - Triggered by the caller's `pull_request` / `pull_request_review` / `issue_comment` (never pull_request_target).
+# - Never checks out or runs PR head code: base config is read strictly from `base.sha`.
+# - All event values reach shell only through env vars, never inlined into `run:` scripts.
+name: t4-guard
+
+on:
+  workflow_call:
+    inputs:
+      hub_ref:
+        description: "40-char autopilot-hub commit SHA; must equal the SHA in the caller's `uses:` line"
+        required: true
+        type: string
+
+# plugin-standard C8: nothing at the top level; the job asks for exactly what it needs.
+permissions: {}
+
+jobs:
+  t4-guard:
+    if: github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) || github.event_name == 'pull_request_review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HUB_REF: ${{ inputs.hub_ref }}
+    steps:
+      - name: Check hub_ref is a full commit SHA
+        run: |
+          case "${HUB_REF}" in
+            *[!0-9a-f]*|"") echo "::error::hub_ref must be a 40-char lowercase commit SHA"; exit 2 ;;
+          esac
+          [ "${#HUB_REF}" -eq 40 ] || { echo "::error::hub_ref must be 40 chars"; exit 2; }
+
+      - name: Resolve PR number and base_sha when triggered from issue_comment
+        id: resolve_pr
+        run: |
+          if [ -z "${BASE_SHA}" ]; then
+            BASE_SHA="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.sha')"
+          fi
+          case "${BASE_SHA}" in
+            *[!0-9a-f]*|"") echo "::error::resolved base_sha must be a 40-char lowercase commit SHA"; exit 2 ;;
+          esac
+          [ "${#BASE_SHA}" -eq 40 ] || { echo "::error::resolved base_sha must be 40 chars"; exit 2; }
+          echo "base_sha=${BASE_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out autopilot-hub at the pinned SHA (scripts only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: haigeerlab/autopilot-hub
+          ref: ${{ inputs.hub_ref }}
+          path: .hub
+          persist-credentials: false
+
+      - name: Check out base_sha of this repo (never PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve_pr.outputs.base_sha }}
+          path: .base
+          persist-credentials: false
+
+      - name: Evaluate T4 guard (fail-closed + pre-publish recheck)
+        env:
+          BASE_CHECKOUT: .base
+        run: |
+          python3 -B .hub/rules/t4_guard.py --github-live --publish-check --out-md t4-guard.md
+          cat t4-guard.md >> "${GITHUB_STEP_SUMMARY}"

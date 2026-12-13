@@ -173,9 +173,13 @@ def run_solo(
     repo_dir,
     version,
     *,
+    repo_slug=None,
     execute=False,
     skip_check=False,
     wait_release_sec=600,
+    confirm_file=None,
+    resume=False,
+    state_dir=None,
     runner=None,
     push_tag=None,
     wait_release=None,
@@ -185,6 +189,34 @@ def run_solo(
     root = Path(repo_dir).resolve()
     if not root.is_dir():
         raise SoloReleaseError(f"仓库目录不存在：{root}")
+    from core.config import ConfigError, GOVERNANCE_FILES, load_governance
+    if any((root / rel).exists() for rel in GOVERNANCE_FILES.values()):
+        from pipeline.drivers.plugin_driver import ReleaseDriverError, run_plugin_release
+        try:
+            gov = load_governance(root)
+        except ConfigError as exc:
+            raise SoloReleaseError(str(exc)) from exc
+        rel_cfg = (gov or {}).get("release") or {}
+        if isinstance(gov, dict) and (gov.get("enabled") is False or rel_cfg.get("driver", "plugin") == "plugin"):
+            push_adapter = (lambda _r, tag, _sha: push_tag(_r, tag)) if push_tag else None
+            try:
+                return run_plugin_release(
+                    root,
+                    version,
+                    repo_slug=repo_slug,
+                    execute=execute,
+                    skip_check=skip_check,
+                    wait_release_sec=wait_release_sec,
+                    confirm_file=confirm_file,
+                    resume=resume,
+                    state_dir=state_dir,
+                    runner=runner,
+                    push_tag=push_adapter,
+                    wait_release=wait_release,
+                    notifier=notifier,
+                )
+            except ReleaseDriverError as exc:
+                raise SoloReleaseError(str(exc)) from exc
     clean, tag = normalize_version(version)
     steps = load_steps(root, skip_check=skip_check)
     target = _resolve_target_sha(root)

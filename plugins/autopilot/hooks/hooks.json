@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ROOT=\"${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-}}\"; SCRIPT=\"${ROOT}/hooks/session-protocol.py\"; if [ -z \"$ROOT\" ] || [ ! -f \"$SCRIPT\" ]; then exit 0; fi; python3 -B \"$SCRIPT\""
+          }
+        ]
+      }
+    ]
+  }
+}

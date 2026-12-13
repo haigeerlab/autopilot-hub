@@ -1,0 +1,26 @@
+# Copy to <repo>/.github/workflows/t4-guard.yml in a caller repo.
+# Replace BOTH <HUB_SHA> occurrences with the same 40-char autopilot-hub commit SHA.
+# Adding or updating this file is a T4 change: human merge required.
+name: t4-guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  issue_comment:
+    types: [created, edited]
+
+# plugin-standard C8: nothing at the top level; each job asks for what it needs.
+permissions: {}
+
+jobs:
+  t4-guard:
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: write
+    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@<HUB_SHA>
+    with:
+      hub_ref: <HUB_SHA>

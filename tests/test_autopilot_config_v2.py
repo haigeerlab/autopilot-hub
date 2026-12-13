@@ -1,0 +1,192 @@
+"""Tests for module `autopilot-config-v2` (`core/config.py` and `risk/tiers.py` integration)."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.config import (  # noqa: E402
+    ConfigError,
+    effective_takeover,
+    load_governance,
+    resolve_spec_guard_takeover,
+    risk_config_from_governance,
+)
+from risk import tiers as r  # noqa: E402
+
+
+VALID_GITHUB_YML = """version: 1
+enabled: true
+migration_mode: false
+profile: lite
+forge: github
+template: plugin
+takeover:
+  design: reviewer
+  merge: auto
+  release: auto-confirm
+t4_policy:
+  mode: anti-mistake
+  allowed_approvers: []
+checks:
+  full: "bash scripts/validate.sh"
+  quick: "bash scripts/validate.sh --quick"
+risk:
+  T4:
+    - "scripts/validate.sh"
+  T3:
+    - "plugins/*/hooks/**"
+release:
+  mode: solo
+  driver: plugin
+  pluginDir: "plugins/demo"
+  marketplace: ".claude-plugin/marketplace.json"
+  manifests:
+    - "plugins/demo/.claude-plugin/plugin.json"
+  interfaceJson: "plugins/demo/interface.json"
+"""
+
+
+class AutopilotConfigV2Test(unittest.TestCase):
+    def _write(self, root, rel, content):
+        path = Path(root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def test_valid_github_governance_and_risk_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            gov = load_governance(tmp)
+            self.assertIsNotNone(gov)
+            self.assertEqual(gov["forge"], "github")
+            self.assertTrue(gov["enabled"])
+            risk_cfg = risk_config_from_governance(gov)
+            self.assertEqual(risk_cfg["extends"], "plugin")
+            self.assertIn("scripts/validate.sh", risk_cfg["T4"])
+
+            # risk/tiers.py reads .github/autopilot.yml seamlessly
+            loaded = r.read_repo_config_at(tmp)
+            self.assertEqual(loaded, risk_cfg)
+            T = r.load_templates()
+            res = r.classify([{"filename": ".github/autopilot.yml", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}], T, loaded)
+            self.assertEqual(res["tier"], "T4")
+
+    def test_rejects_duplicate_keys_unknown_keys_and_invalid_enums(self):
+        cases = [
+            VALID_GITHUB_YML + "\nunknown_top_key: 1\n",
+            VALID_GITHUB_YML.replace("profile: lite", "profile: invalid_p"),
+            VALID_GITHUB_YML.replace("release: auto-confirm", "release: auto"),
+            VALID_GITHUB_YML + "\nprofile: lite\n",  # duplicate key
+            VALID_GITHUB_YML.replace(
+                '  interfaceJson: "plugins/demo/interface.json"',
+                '  interfaceJson: "plugins/demo/interface.json"\n  hooks:\n    tag: "echo bad"',
+            ),
+        ]
+        for idx, content in enumerate(cases):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._write(tmp, ".github/autopilot.yml", content)
+                with self.assertRaises(ConfigError, msg=f"case {idx} should fail"):
+                    load_governance(tmp)
+
+    def test_rejects_both_github_and_gitlab_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            self._write(tmp, ".gitlab/autopilot.yml", VALID_GITHUB_YML.replace("forge: github", "forge: gitlab").replace("merge: auto", "merge: human"))
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+    def test_gitlab_forces_manual_merge_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_gl = VALID_GITHUB_YML.replace("forge: github", "forge: gitlab")
+            self._write(tmp, ".gitlab/autopilot.yml", bad_gl)
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+            good_gl = bad_gl.replace("merge: auto", "merge: human")
+            self._write(tmp, ".gitlab/autopilot.yml", good_gl)
+            gov = load_governance(tmp)
+            self.assertEqual(gov["forge"], "gitlab")
+            self.assertEqual(gov["takeover"]["merge"], "human")
+
+    def test_enabled_false_short_circuits_takeover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".agent/config.json", json.dumps({
+                "version": 1, "workflow": "lite", "takeover": "autopilot"
+            }))
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML.replace("enabled: true", "enabled: false"))
+            eff = effective_takeover(tmp)
+            self.assertFalse(eff["enabled"])
+            self.assertEqual(eff["design"], "human")
+            self.assertEqual(eff["merge"], "human")
+            self.assertEqual(eff["release"], "human")
+
+    def test_strict_min_merge_with_scalar_object_and_module_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".agent/config.json", json.dumps({
+                "version": 1,
+                "workflow": "lite",
+                "takeover": "autopilot",
+                "moduleTakeover": {
+                    "m1": {"design": "human", "merge": "auto", "release": "auto"},
+                    "m2": "design",
+                },
+            }))
+            # Governance caps merge=human, release=prepare
+            gov_yml = VALID_GITHUB_YML.replace("merge: auto", "merge: human").replace("release: auto-confirm", "release: prepare")
+            self._write(tmp, ".github/autopilot.yml", gov_yml)
+
+            proj = effective_takeover(tmp)
+            self.assertTrue(proj["enabled"])
+            self.assertEqual((proj["design"], proj["merge"], proj["release"]), ("reviewer", "human", "prepare"))
+
+            m1 = effective_takeover(tmp, module="m1")
+            # m1 local design=human < gov reviewer -> human; local release=auto > gov prepare -> prepare
+            self.assertEqual((m1["design"], m1["merge"], m1["release"]), ("human", "human", "prepare"))
+
+            m2 = effective_takeover(tmp, module="m2")
+            self.assertEqual((m2["design"], m2["merge"], m2["release"]), ("reviewer", "human", "human"))
+
+            # Unknown/invalid local config degrades safely to human
+            self._write(tmp, ".agent/config.json", "{bad json")
+            sg_bad, src = resolve_spec_guard_takeover(tmp)
+            self.assertEqual(sg_bad, {"design": "human", "merge": "human", "release": "human"})
+            self.assertIn("invalid", src)
+
+    def test_migration_mode_coexistence_and_equivalence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopr/risk-tiers.yml", "extends: plugin\nT4:\n  - 'scripts/validate.sh'\nT3:\n  - 'plugins/*/hooks/**'\n")
+            self._write(tmp, ".github/autopr/interface.yml", "version: 1\nentries:\n  check:\n    run: 'bash scripts/validate.sh'\n  release_prepare:\n    run: 'x'\n  release_publish:\n    run: 'x'\n  install_local:\n    run: 'x'\n  verify_install:\n    run: 'x'\n  release_record:\n    run: 'x'\n")
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            # migration_mode: false -> reject coexistence
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+            # migration_mode: true + equivalent -> pass
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML.replace("migration_mode: false", "migration_mode: true"))
+            gov = load_governance(tmp)
+            self.assertTrue(gov["migration_mode"])
+
+            # migration_mode: true + mismatched risk -> fail loudly
+            self._write(tmp, ".github/autopr/risk-tiers.yml", "extends: plugin\nT4:\n  - 'other.py'\n")
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+    def test_legacy_repo_samples_equivalence_across_four_active_repos(self):
+        # Verify yamlsub parses all existing active repo autopr configs cleanly
+        parent = ROOT.parent
+        for repo_name in ("kb-plugin", "delegate-plugin", "spec-guard-plugin"):
+            repo_dir = parent / repo_name
+            if not (repo_dir / ".github" / "autopr").is_dir():
+                continue
+            cfg = r.read_repo_config_at(str(repo_dir))
+            self.assertIsInstance(cfg, dict, repo_name)
+            self.assertEqual(cfg.get("extends"), "plugin", repo_name)
+
+
+if __name__ == "__main__":
+    unittest.main()

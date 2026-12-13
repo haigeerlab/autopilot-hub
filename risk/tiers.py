@@ -321,7 +321,12 @@ def risk_paths_text(templates, config=None):
 
 
 def read_repo_config_at(root):
-    """The repo's risk config from a checkout: .yml first, then .json; None when neither exists."""
+    """The repo's risk config from a checkout: v2 governance YAML first, then autopr .yml/.json."""
+    if root:
+        from core.config import GOVERNANCE_FILES, load_governance, risk_config_from_governance
+        if any(os.path.exists(os.path.join(root, rel)) for rel in GOVERNANCE_FILES.values()):
+            gov = load_governance(root)
+            return risk_config_from_governance(gov) if gov is not None else None
     yml, js = (os.path.join(root, rel) for rel in REPO_CONFIGS)
     if os.path.exists(yml):
         return read_repo_config_yml(yml)
