@@ -1,6 +1,6 @@
 version: 1
 enabled: true
-migration_mode: true
+migration_mode: false
 profile: lite
 forge: github
 template: generic

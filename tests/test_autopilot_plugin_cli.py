@@ -375,8 +375,6 @@ class AutopilotPluginCliTest(unittest.TestCase):
             (fake_hub / "standard-target.json").write_text('{"hub_target": "' + hub_target + '"}\n', encoding="utf-8")
             (fake_hub / ".github" / "workflows").mkdir(parents=True)
             (fake_hub / ".github" / "autopilot.yml").write_text((ROOT / ".github" / "autopilot.yml").read_text(encoding="utf-8"), encoding="utf-8")
-            (fake_hub / ".github" / "autopr").mkdir(parents=True)
-            (fake_hub / ".github" / "autopr" / "risk-tiers.json").write_text((ROOT / ".github" / "autopr" / "risk-tiers.json").read_text(encoding="utf-8"), encoding="utf-8")
             (fake_hub / ".github" / "workflows" / "t4-guard.yml").write_text(
                 (ROOT / ".github" / "workflows" / "t4-guard.yml").read_text(encoding="utf-8"),
                 encoding="utf-8",
@@ -483,6 +481,102 @@ class AutopilotPluginCliTest(unittest.TestCase):
             ids = {c["id"]: c["status"] for c in hub_doc["checks"]}
             self.assertEqual(ids.get("forge:self-t4-guard"), "ok")
             self.assertEqual(ids.get("forge:self-rules"), "ok")
+
+            # Verify t4_guard evaluates ROOT's migration_mode=false .github/autopilot.yml cleanly after legacy removal
+            from rules import t4_guard
+            base_gov, base_risk_cfg = t4_guard._load_base_config(fake_hub)
+            self.assertIsNotNone(base_gov)
+            self.assertFalse(base_gov["migration_mode"])
+            self.assertEqual(base_risk_cfg["T4"], ["orchestrator/token.py", "risk/templates.json"])
+
+            subprocess.run(["git", "-C", str(fake_hub), "config", "user.email", "ci@example.com"], check=True)
+            subprocess.run(["git", "-C", str(fake_hub), "config", "user.name", "CI Bot"], check=True)
+            subprocess.run(["git", "-C", str(fake_hub), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(fake_hub), "commit", "-q", "-m", "init: hub"], check=True)
+            fake_base_sha = subprocess.check_output(["git", "-C", str(fake_hub), "rev-parse", "HEAD"], text=True).strip()
+
+            for t4_file in ("orchestrator/token.py", "risk/templates.json"):
+                res_t4 = t4_guard.evaluate_t4_guard({
+                    "repo": "haigeerlab/autopilot-hub",
+                    "pr_number": 999,
+                    "base_ref": "main",
+                    "base_sha": fake_base_sha,
+                    "head_sha": "b" * 40,
+                    "pr_author": "dev",
+                    "base_checkout": str(fake_hub),
+                    "files": [{"filename": t4_file, "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}],
+                    "reviews": [],
+                    "comments": [],
+                    "timeline_events": [],
+                    "permissions": {},
+                    "auto_merge": None,
+                })
+                self.assertFalse(res_t4["ok"], t4_file)
+                self.assertTrue(res_t4["t4"], t4_file)
+                self.assertEqual(res_t4["reason"], "t4-approval-required", t4_file)
+            res_low = t4_guard.evaluate_t4_guard({
+                "repo": "haigeerlab/autopilot-hub",
+                "pr_number": 999,
+                "base_ref": "main",
+                "base_sha": fake_base_sha,
+                "head_sha": "b" * 40,
+                "pr_author": "dev",
+                "base_checkout": str(fake_hub),
+                "files": [{"filename": "README.md", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}],
+                "reviews": [],
+                "comments": [],
+                "timeline_events": [],
+                "permissions": {},
+                "auto_merge": None,
+            })
+            self.assertTrue(res_low["ok"], res_low)
+            self.assertFalse(res_low["t4"], res_low)
+
+            # Paired control on a custom ordinary path: passes by default, blocked as T4 when declared in risk.T4
+            res_custom_default = t4_guard.evaluate_t4_guard({
+                "repo": "haigeerlab/autopilot-hub",
+                "pr_number": 999,
+                "base_ref": "main",
+                "base_sha": fake_base_sha,
+                "head_sha": "b" * 40,
+                "pr_author": "dev",
+                "base_checkout": str(fake_hub),
+                "files": [{"filename": "tools/custom_helper.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}],
+                "reviews": [],
+                "comments": [],
+                "timeline_events": [],
+                "permissions": {},
+                "auto_merge": None,
+            })
+            self.assertTrue(res_custom_default["ok"])
+            self.assertFalse(res_custom_default["t4"])
+
+            orig_yml = (fake_hub / ".github" / "autopilot.yml").read_text(encoding="utf-8")
+            (fake_hub / ".github" / "autopilot.yml").write_text(
+                orig_yml.replace('    - "risk/templates.json"', '    - "risk/templates.json"\n    - "tools/custom_helper.py"'),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(fake_hub), "add", ".github/autopilot.yml"], check=True)
+            subprocess.run(["git", "-C", str(fake_hub), "commit", "-q", "-m", "feat: protect custom helper"], check=True)
+            fake_base_sha_2 = subprocess.check_output(["git", "-C", str(fake_hub), "rev-parse", "HEAD"], text=True).strip()
+            res_custom_t4 = t4_guard.evaluate_t4_guard({
+                "repo": "haigeerlab/autopilot-hub",
+                "pr_number": 999,
+                "base_ref": "main",
+                "base_sha": fake_base_sha_2,
+                "head_sha": "b" * 40,
+                "pr_author": "dev",
+                "base_checkout": str(fake_hub),
+                "files": [{"filename": "tools/custom_helper.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}],
+                "reviews": [],
+                "comments": [],
+                "timeline_events": [],
+                "permissions": {},
+                "auto_merge": None,
+            })
+            self.assertFalse(res_custom_t4["ok"])
+            self.assertTrue(res_custom_t4["t4"])
+            self.assertEqual(res_custom_t4["reason"], "t4-approval-required")
 
             # 3. Codex hook states (never false-green `ok`):
             #    quoted/commented keys, multiline TOML strings containing `enabled = true`, invalid TOML, disabled, unknown record
