@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from checkup import yamlsub
 
@@ -13,6 +15,98 @@ HUB_USES_RE = re.compile(
 )
 HUB_REF_RE = re.compile(r"(\bhub_ref:\s*)([0-9a-f]{40}|<HUB_SHA>)")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SSH_REMOTE_RE = re.compile(r"^(?:[^@]+@)?([^:]+):(.+)$")
+
+
+def _parse_github_repo_slug(remote_url: str) -> tuple[str, str] | None:
+    """Return `(host_lower, owner/repo_lower)` for an exact Git remote URL, or None."""
+    raw = remote_url.strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        try:
+            parsed = urlparse(raw)
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("https", "http", "ssh", "git"):
+                return None
+            _ = parsed.port  # triggers ValueError on non-numeric or out-of-range ports
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return None
+        path = parsed.path.lstrip("/")
+    else:
+        m = _SSH_REMOTE_RE.fullmatch(raw)
+        if not m:
+            return None
+        host = m.group(1).lower()
+        path = m.group(2).lstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2 or not host:
+        return None
+    return host, f"{parts[0].lower()}/{parts[1].lower()}"
+
+
+def _is_static_false_if(val: Any) -> bool:
+    if val is False:
+        return True
+    s = str(val or "").strip().lower()
+    if s == "false":
+        return True
+    return bool(re.fullmatch(r"\$\{\{\s*false\s*\}\}", s))
+
+
+def _has_pr_trigger(on_blk: Any) -> bool:
+    if on_blk == "pull_request":
+        return True
+    if isinstance(on_blk, list):
+        return "pull_request" in on_blk
+    if isinstance(on_blk, dict) and "pull_request" in on_blk:
+        pr_cfg = on_blk["pull_request"]
+        if pr_cfg is None or pr_cfg == {}:
+            return True
+        if not isinstance(pr_cfg, dict):
+            return False
+        if any(k in pr_cfg for k in ("branches", "branches-ignore", "paths", "paths-ignore", "tags", "tags-ignore")):
+            return False
+        if "types" in pr_cfg:
+            types = pr_cfg["types"]
+            if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+                return False
+            return {"opened", "synchronize"}.issubset(set(types))
+        return True
+    return False
+
+
+def _is_hub_self_repo(root: Path) -> bool:
+    """Identify autopilot-hub itself via exact git origin host+slug + hub markers."""
+    if not (root / "rules" / "t4_guard.py").is_file() or not (root / "standard-target.json").is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    parsed = _parse_github_repo_slug(proc.stdout)
+    if parsed != ("github.com", "haigeerlab/autopilot-hub"):
+        return False
+    wf = root / ".github" / "workflows" / "t4-guard.yml"
+    if not wf.is_file():
+        return False
+    try:
+        doc = yamlsub.load(wf)
+    except (OSError, ValueError):
+        return False
+    on_blk = doc.get("on") if isinstance(doc, dict) else None
+    return isinstance(on_blk, dict) and "workflow_call" in on_blk
 
 
 class GitHubForgeAdapter:
@@ -99,7 +193,16 @@ class GitHubForgeAdapter:
         expected_hub_sha: str | None = None,
     ) -> list[dict[str, str]]:
         checks: list[dict[str, str]] = []
-        for rel in self.managed_workflow_relpaths:
+        is_hub_self = _is_hub_self_repo(root)
+        workflow_pairs = (
+            (
+                (".github/workflows/self-t4-guard.yml", "t4-guard"),
+                (".github/workflows/self-rules.yml", "autopilot-rules"),
+            )
+            if is_hub_self
+            else tuple((rel, rel) for rel in self.managed_workflow_relpaths)
+        )
+        for rel, logical_role in workflow_pairs:
             cid = f"forge:{Path(rel).stem}"
             p = root / rel
             if not p.is_file():
@@ -114,6 +217,44 @@ class GitHubForgeAdapter:
             jobs = doc.get("jobs") if isinstance(doc, dict) else None
             if not isinstance(jobs, dict):
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少 jobs 定义"})
+                continue
+            if is_hub_self and logical_role == "autopilot-rules":
+                if not _has_pr_trigger(doc.get("on") if isinstance(doc, dict) else None):
+                    checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少 pull_request 触发器"})
+                    continue
+                rules_wf = root / ".github" / "workflows" / "rules.yml"
+                rules_valid = False
+                if rules_wf.is_file():
+                    try:
+                        rules_doc = yamlsub.load(rules_wf)
+                        rules_on = rules_doc.get("on") if isinstance(rules_doc, dict) else None
+                        rules_jobs = rules_doc.get("jobs") if isinstance(rules_doc, dict) else None
+                        active_callee_jobs = (
+                            [
+                                rjid
+                                for rjid, rjcfg in rules_jobs.items()
+                                if isinstance(rjcfg, dict) and not _is_static_false_if(rjcfg.get("if"))
+                            ]
+                            if isinstance(rules_jobs, dict)
+                            else []
+                        )
+                        rules_valid = isinstance(rules_on, dict) and "workflow_call" in rules_on and bool(active_callee_jobs)
+                    except (OSError, ValueError):
+                        rules_valid = False
+                if not rules_valid:
+                    checks.append({"id": cid, "status": "fail", "detail": f"{rel} 引用的本地 .github/workflows/rules.yml 不存在或未声明 workflow_call"})
+                    continue
+                active_local_rules = [
+                    jid
+                    for jid, jcfg in jobs.items()
+                    if isinstance(jcfg, dict)
+                    and str(jcfg.get("uses") or "").strip() == "./.github/workflows/rules.yml"
+                    and not _is_static_false_if(jcfg.get("if"))
+                ]
+                if active_local_rules:
+                    checks.append({"id": cid, "status": "ok", "detail": f"{rel} 已接入本地 rules.yml 自检"})
+                    continue
+                checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未启用有效的本地 rules.yml 自检 job"})
                 continue
             hub_jobs: list[tuple[str, str]] = []
             errors: list[str] = []
@@ -142,7 +283,14 @@ class GitHubForgeAdapter:
             if errors:
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel}：{'; '.join(errors)}"})
                 continue
-            expected_wf = self.expected_workflow_targets.get(rel)
+            target_key = (
+                ".github/workflows/t4-guard.yml"
+                if logical_role == "t4-guard"
+                else ".github/workflows/autopilot-rules.yml"
+                if logical_role == "autopilot-rules"
+                else rel
+            )
+            expected_wf = self.expected_workflow_targets.get(target_key)
             if not hub_jobs:
                 checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未调用预期的 {expected_wf or 'autopilot-hub reusable workflow'}"})
                 continue
@@ -151,7 +299,7 @@ class GitHubForgeAdapter:
                 if expected_wf not in called_targets:
                     checks.append({"id": cid, "status": "fail", "detail": f"{rel} 未调用预期的 {expected_wf}（实际为 {sorted(called_targets)}）"})
                     continue
-                if rel == ".github/workflows/t4-guard.yml":
+                if logical_role in (".github/workflows/t4-guard.yml", "t4-guard"):
                     on_blk = doc.get("on") if isinstance(doc, dict) else None
                     if not isinstance(on_blk, dict):
                         checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少有效 on: 触发器配置"})
@@ -170,12 +318,16 @@ class GitHubForgeAdapter:
                             ev_types = set(ev_cfg.get("types") or []) if isinstance(ev_cfg.get("types"), list) else set()
                             if not req_types.issubset(ev_types):
                                 missing_ev.append(f"{ev_name}({','.join(sorted(req_types - ev_types))})")
+                            elif ev_name == "pull_request" and any(
+                                k in ev_cfg for k in ("branches", "branches-ignore", "paths", "paths-ignore", "tags", "tags-ignore")
+                            ):
+                                missing_ev.append("pull_request(forbidden-filter)")
                     if missing_ev:
                         checks.append({"id": cid, "status": "fail", "detail": f"{rel} 缺少关键 T4 触发器：{', '.join(missing_ev)}"})
                         continue
                     disabled_jobs = [
                         jid for jid, _ in hub_jobs
-                        if jobs[jid].get("if") is False or str(jobs[jid].get("if") or "").strip().lower() == "false"
+                        if _is_static_false_if(jobs[jid].get("if"))
                     ]
                     if disabled_jobs:
                         checks.append({"id": cid, "status": "fail", "detail": f"{rel} 中调用 job 被条件禁用：{', '.join(disabled_jobs)}"})

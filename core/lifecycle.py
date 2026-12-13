@@ -4,7 +4,9 @@ Spec: `spec/autopilot-plugin-cli.md`. Stdlib only; Python 3.9+ compatible.
 """
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -143,10 +145,392 @@ def lifecycle_init(
     }
 
 
+def _strip_toml_comment_outside_quotes(line: str) -> str:
+    """Strip `#` comments outside quoted strings; raise ValueError on unclosed quotes."""
+    in_q: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_q == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "#":
+                return line[:idx].strip()
+    if in_q is not None:
+        raise ValueError("unclosed TOML string")
+    return line.strip()
+
+
+def _parse_toml_scalar_py39(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty TOML value")
+    if s in ("true", "false"):
+        return s == "true"
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        inner = s[1:-1]
+        if s[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
+    return s
+
+
+def _split_toml_kv_py39(line: str) -> tuple[str, str]:
+    in_q: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_q == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "=":
+                return line[:idx].strip(), line[idx + 1:].strip()
+    raise ValueError("missing '=' in TOML assignment")
+
+
+def _parse_inline_toml_dict_py39(raw: str) -> dict[str, Any]:
+    inner = raw.strip()[1:-1].strip()
+    if not inner:
+        return {}
+    out: dict[str, Any] = {}
+    parts: list[str] = []
+    cur: list[str] = []
+    in_q: str | None = None
+    escaped = False
+    depth = 0
+    for ch in inner:
+        if in_q == '"':
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_q = None
+            continue
+        if in_q == "'":
+            cur.append(ch)
+            if ch == "'":
+                in_q = None
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            cur.append(ch)
+        elif ch in "{[":
+            depth += 1
+            cur.append(ch)
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unbalanced inline TOML brackets")
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if in_q is not None or depth != 0:
+        raise ValueError("unclosed inline TOML value")
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    for item in parts:
+        k, v = _split_toml_kv_py39(item)
+        pk = _parse_toml_scalar_py39(k)
+        out[pk] = _parse_inline_toml_dict_py39(v) if v.startswith("{") and v.endswith("}") else _parse_toml_scalar_py39(v)
+    return out
+
+
+def _split_toml_table_path_py39(sec: str) -> list[str]:
+    """Split a TOML table path like `plugins . \"autopilot@mkt\"` into unquoted segments."""
+    segs: list[str] = []
+    cur: list[str] = []
+    in_q: str | None = None
+    escaped = False
+    for ch in sec:
+        if in_q == '"':
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_q = None
+            continue
+        if in_q == "'":
+            cur.append(ch)
+            if ch == "'":
+                in_q = None
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            cur.append(ch)
+        elif ch == ".":
+            part = "".join(cur).strip()
+            if not part:
+                raise ValueError("empty TOML table path segment")
+            segs.append(_parse_toml_scalar_py39(part))
+            cur = []
+        else:
+            cur.append(ch)
+    if in_q is not None:
+        raise ValueError("unclosed quote in TOML table header")
+    tail = "".join(cur).strip()
+    if not tail:
+        raise ValueError("trailing dot in TOML table header")
+    segs.append(_parse_toml_scalar_py39(tail))
+    return segs
+
+
+def _set_nested_toml_value(root: dict[str, Any], path: list[str], val: Any) -> None:
+    cur = root
+    for seg in path[:-1]:
+        nxt = cur.get(seg)
+        if nxt is None:
+            nxt = {}
+            cur[seg] = nxt
+        elif not isinstance(nxt, dict):
+            raise ValueError(f"conflicting non-table segment {seg!r}")
+        cur = nxt
+    cur[path[-1]] = val
+
+
+def _toml_bracket_delta(fragment: str) -> int:
+    """Count `[` minus `]` outside quotes/comments in a TOML line fragment."""
+    delta = 0
+    in_q: str | None = None
+    escaped = False
+    for ch in fragment:
+        if in_q == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_q = None
+        elif in_q == "'":
+            if ch == "'":
+                in_q = None
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+            elif ch == "#":
+                break
+            elif ch == "[":
+                delta += 1
+            elif ch == "]":
+                delta -= 1
+    return delta
+
+
+def _parse_codex_tables(text: str, *, force_fallback: bool = False) -> dict[str, dict[str, Any]]:
+    """Parse Codex config.toml into `(plugins, hooks_state)` using stdlib tomllib on 3.11+ or strict fallback."""
+    if not force_fallback:
+        try:
+            tomllib_mod = importlib.import_module("tomllib")
+            doc = tomllib_mod.loads(text)
+            if not isinstance(doc, dict):
+                raise ValueError("TOML root must be table")
+            plugins = doc.get("plugins") or {}
+            hooks = doc.get("hooks") or {}
+            if not isinstance(plugins, dict) or (hooks and not isinstance(hooks, dict)):
+                raise ValueError("invalid plugins/hooks table")
+            state = hooks.get("state") or {} if isinstance(hooks, dict) else {}
+            if not isinstance(state, dict):
+                raise ValueError("invalid hooks.state table")
+            return {"plugins": plugins, "hooks_state": state}
+        except ModuleNotFoundError:
+            pass
+
+    root_doc: dict[str, Any] = {}
+    current_path: list[str] = []
+    in_ml_delim: str | None = None
+    array_depth = 0
+
+    for raw_line in text.splitlines():
+        if array_depth > 0:
+            array_depth += _toml_bracket_delta(raw_line)
+            if array_depth < 0:
+                raise ValueError("unbalanced TOML array brackets")
+            continue
+
+        if in_ml_delim is not None:
+            pos = 0
+            while pos < len(raw_line):
+                idx = raw_line.find(in_ml_delim, pos)
+                if idx == -1:
+                    break
+                if in_ml_delim == '"""':
+                    bs = 0
+                    k = idx - 1
+                    while k >= 0 and raw_line[k] == "\\":
+                        bs += 1
+                        k -= 1
+                    if bs % 2 == 1:
+                        pos = idx + 3
+                        continue
+                in_ml_delim = None
+                rest = _strip_toml_comment_outside_quotes(raw_line[idx + 3:])
+                if rest:
+                    raise ValueError("unexpected trailing tokens after multiline string")
+                break
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            cleaned = _strip_toml_comment_outside_quotes(stripped)
+            if not cleaned.endswith("]"):
+                raise ValueError("unclosed TOML table header")
+            is_array = cleaned.startswith("[[") and cleaned.endswith("]]")
+            sec = (cleaned[2:-2] if is_array else cleaned[1:-1]).strip()
+            current_path = _split_toml_table_path_py39(sec)
+            if not is_array and current_path:
+                cur = root_doc
+                for seg in current_path:
+                    nxt = cur.get(seg)
+                    if nxt is None:
+                        nxt = {}
+                        cur[seg] = nxt
+                    elif not isinstance(nxt, dict):
+                        raise ValueError(f"conflicting table header {seg!r}")
+                    cur = nxt
+            continue
+
+        raw_key, raw_rhs = _split_toml_kv_py39(stripped)
+        key_path = _split_toml_table_path_py39(raw_key)
+        for ml in ('"""', "'''"):
+            if raw_rhs.startswith(ml):
+                tail = raw_rhs[3:]
+                close_idx = tail.find(ml)
+                if close_idx == -1:
+                    in_ml_delim = ml
+                    val: Any = ""
+                else:
+                    after = _strip_toml_comment_outside_quotes(tail[close_idx + 3:])
+                    if after:
+                        raise ValueError("unexpected tokens after multiline string")
+                    val = tail[:close_idx]
+                break
+        else:
+            if raw_rhs.lstrip().startswith("["):
+                delta = _toml_bracket_delta(raw_rhs)
+                if delta > 0:
+                    array_depth = delta
+                    val = "[]"
+                else:
+                    val = _strip_toml_comment_outside_quotes(raw_rhs)
+            else:
+                rhs_clean = _strip_toml_comment_outside_quotes(raw_rhs)
+                if rhs_clean.startswith("{"):
+                    if not rhs_clean.endswith("}"):
+                        raise ValueError("unsupported multiline/incomplete inline TOML table")
+                    val = _parse_inline_toml_dict_py39(rhs_clean)
+                else:
+                    val = _parse_toml_scalar_py39(rhs_clean)
+
+        if current_path and current_path[0] not in ("plugins", "hooks") and key_path[0] not in ("plugins", "hooks"):
+            continue
+        _set_nested_toml_value(root_doc, current_path + key_path, val)
+
+    if in_ml_delim is not None or array_depth != 0:
+        raise ValueError("unclosed multiline TOML value")
+    plugins = root_doc.get("plugins") or {}
+    hooks = root_doc.get("hooks") or {}
+    if not isinstance(plugins, dict) or (hooks and not isinstance(hooks, dict)):
+        raise ValueError("invalid plugins/hooks table")
+    state = hooks.get("state") or {} if isinstance(hooks, dict) else {}
+    if not isinstance(state, dict):
+        raise ValueError("invalid hooks.state table")
+    return {"plugins": plugins, "hooks_state": state}
+
+
+def _resolve_default_codex_config_path() -> Path:
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    base = Path(codex_home).expanduser() if codex_home else (Path.home() / ".codex")
+    return base / "config.toml"
+
+
+def _check_codex_hook_status(codex_config_path: Path | None = None) -> dict[str, str] | None:
+    """Inspect Codex config.toml hook state fail-closed without guessing private Codex trusted_hash digests."""
+    try:
+        cfg = codex_config_path if codex_config_path is not None else _resolve_default_codex_config_path()
+        if not cfg.is_file():
+            return None
+        text = cfg.read_text(encoding="utf-8")
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        return {"id": "host:codex-hook", "status": "warn", "detail": "Codex hook 状态 unknown（无法解析用户目录、读取或解码 config.toml）"}
+
+    try:
+        tables = _parse_codex_tables(text)
+    except ValueError as exc:
+        return {"id": "host:codex-hook", "status": "warn", "detail": f"Codex hook 状态 unknown（config.toml 解析失败：{exc}）"}
+
+    plugins_tbl = tables["plugins"]
+    state_tbl = tables["hooks_state"]
+    enabled_plugin_ids = [
+        pid for pid, kv in plugins_tbl.items()
+        if isinstance(pid, str) and pid.startswith("autopilot@") and isinstance(kv, dict) and kv.get("enabled") is True
+    ]
+    if not enabled_plugin_ids:
+        return None
+
+    for pid in sorted(enabled_plugin_ids):
+        prefix = f"{pid}:hooks/hooks.json:session_start:"
+        matches = [(k, v) for k, v in state_tbl.items() if isinstance(k, str) and k.startswith(prefix) and isinstance(v, dict)]
+        if not matches:
+            return {
+                "id": "host:codex-hook",
+                "status": "warn",
+                "detail": f"Codex SessionStart hook 处于 pending-approval（{pid} 待终端 /hooks 批准并重启 Codex 桌面端，绝不假报绿）",
+            }
+        for _, kv in matches:
+            if kv.get("enabled") is False:
+                return {
+                    "id": "host:codex-hook",
+                    "status": "warn",
+                    "detail": f"Codex SessionStart hook 已禁用（disabled：{pid}）",
+                }
+            if not str(kv.get("trusted_hash") or "").strip():
+                return {
+                    "id": "host:codex-hook",
+                    "status": "warn",
+                    "detail": f"Codex SessionStart hook 处于 pending-approval（缺少 trusted_hash：{pid}）",
+                }
+    return {
+        "id": "host:codex-hook",
+        "status": "warn",
+        "detail": (
+            f"Codex hook 状态 unknown（已检测到 {', '.join(sorted(enabled_plugin_ids))} 存在 hooks.state 历史记录，"
+            "Codex 未公开外部指纹复算接口，升级/首次安装后请以终端 /hooks 核验并重启 Codex 桌面端确认，绝不假报绿）"
+        ),
+    }
+
+
 def lifecycle_doctor(
     repo_dir: str | Path,
     *,
     expected_hub_sha: str | None = None,
+    codex_config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     root = Path(repo_dir).resolve()
     if not root.is_dir():
@@ -185,16 +569,31 @@ def lifecycle_doctor(
     else:
         checks.extend(f_adapter.doctor_checks(root, gov, expected_hub_sha))
 
-    ok = all(c["status"] not in {"fail", "missing"} for c in checks)
+    codex_check = _check_codex_hook_status(Path(codex_config_path) if codex_config_path is not None else None)
+    host_ready = True
+    if codex_check is not None:
+        checks.append(codex_check)
+        host_ready = codex_check.get("status") == "ok"
+
+    repo_ok = all(c["status"] not in {"fail", "missing"} for c in checks)
+    ok = repo_ok
+    if not repo_ok:
+        summary = "doctor 检查发现待修复项"
+    elif codex_check is not None and not host_ready:
+        summary = f"仓库配置检查通过；宿主提醒：{codex_check['detail']}"
+    else:
+        summary = "doctor 检查通过"
     return {
         "ok": ok,
+        "repo_ok": repo_ok,
+        "host_ready": host_ready,
         "command": "doctor",
         "forge": gov["forge"],
         "template": gov["template"],
         "enabled": gov["enabled"],
         "takeover": takeover,
         "checks": checks,
-        "summary": "doctor 检查通过" if ok else "doctor 检查发现待修复项",
+        "summary": summary,
     }
 
 

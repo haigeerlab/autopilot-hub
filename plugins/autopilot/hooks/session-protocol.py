@@ -59,7 +59,7 @@ def build_session_context(project_dir: Path) -> str | None:
         else ""
     )
     return (
-        f"autopilot v2 已激活（forge={gov['forge']}, profile={gov['profile']}, template={gov['template']}）"
+        f"autopilot-protocol: v2 | 已激活（forge={gov['forge']}, profile={gov['profile']}, template={gov['template']}）"
         f" | effective takeover(design={eff['design']}, merge={eff['merge']}, release={eff['release']}){cap_note}"
         f" | t4_policy={t4['mode']}"
         f" | release={rel['mode']}/{rel['driver']}"
