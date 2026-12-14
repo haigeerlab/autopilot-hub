@@ -195,9 +195,33 @@ class BumpTest(unittest.TestCase):
         res = tier_of([f(f"skills/s{i}.md") for i in range(9)], self.cfg)
         self.assertEqual(res["tier"], "T3")
 
-    def test_both_bumps_add_up_but_cap_at_T4(self):
+    def test_both_bumps_cap_at_T3_never_escalate_to_T4(self):
         res = tier_of([f(f"skills/s{i}.md", additions=30) for i in range(9)], self.cfg)
+        self.assertEqual(res["tier"], "T3")
+        self.assertFalse(res["stop"])
+
+    def test_T3_file_with_both_bumps_stays_T3(self):
+        cfg = {"extends": "plugin", "T3": ["plugins/spec-guard/hooks/**"]}
+        files = [f("plugins/spec-guard/hooks/module_stage.py", additions=220)] + [f(f"skills/s{i}.md") for i in range(9)]
+        res = tier_of(files, cfg)
+        self.assertEqual(res["tier"], "T3")
+        self.assertFalse(res["stop"])
+
+    def test_spec_tasks_docs_excluded_from_scale_bumps(self):
+        files = (
+            [f("skills/a.md", additions=10)]
+            + [f(f"spec/s{i}.md", additions=120) for i in range(5)]
+            + [f(f"tasks/t{i}/design.md", additions=120) for i in range(5)]
+            + [f(f"docs/d{i}.md", additions=120) for i in range(5)]
+        )
+        res = tier_of(files, self.cfg)
+        self.assertEqual(res["tier"], "T2")
+
+    def test_explicit_T4_file_stays_T4_with_bumps(self):
+        files = [f(".github/workflows/ci.yml", additions=5)] + [f(f"skills/s{i}.md", additions=30) for i in range(9)]
+        res = tier_of(files, self.cfg)
         self.assertEqual(res["tier"], "T4")
+        self.assertTrue(res["stop"])
 
     def test_dependency_file_at_least_T3(self):
         # R4：The package manifest is common T4, so use a lockfile to test the dependency floor.
