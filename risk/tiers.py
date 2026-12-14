@@ -11,8 +11,9 @@ Per file:
 - No rule at all -> the category default (T2 when the repo declares no category).
 - spec-guard artifacts: tasks/** whose change is only checkbox ticks, and spec/** whose change is
   only `<!-- spec-guard: ... -->` marker lines, are T1; content changes use ordinary rules.
-PR tier = highest file tier, then bumps: >N non-test lines +1, >M files +1, dependency files at
-least T3. Capability map changes, unverified spec-guard content changes, net assertion deletions,
+PR tier = highest file tier, then scale bumps (>N non-test lines +1, >M files +1,
+excluding spec/tasks/docs artifacts and capped at T3 — scale bumps never escalate
+non-T4 paths into T4); dependency files are at least T3. Capability map changes, unverified spec-guard content changes, net assertion deletions,
 net new suppressions, and unreadable patches that prevent these checks require a human without
 changing the tier.
 T0-T2 are eligible for auto-merge when no human approval is required; T4 sets stop.
@@ -244,15 +245,28 @@ def classify(files, templates, config=None, verified=()):
     def is_test(name):
         return any_match(tests, name) is not None
 
-    non_test = [f for f in files if not is_test(f["filename"])]
+    doc_artifacts = tuple(spec_guard.get("spec", ())) + tuple(spec_guard.get("tasks", ())) + ("docs/**",)
+
+    def is_doc_artifact(name):
+        return any_match(doc_artifacts, name) is not None
+
+    non_test = [f for f in files if not is_test(f["filename"]) and not is_doc_artifact(f["filename"])]
+    counted_files = [f for f in files if not is_doc_artifact(f["filename"])]
     lines = sum((f.get("additions") or 0) + (f.get("deletions") or 0) for f in non_test)
     b = templates["bumps"]
+
+    def apply_scale_bump(label):
+        nonlocal tier
+        if rank(tier) < rank("T3"):
+            tier = bump(tier, 1)
+            reasons.append(f"{label}，升一档 → {tier}")
+        else:
+            reasons.append(f"{label}（规模升档封顶 T3，保持 {tier}）")
+
     if lines > b["non_test_lines_over"]:
-        tier = bump(tier, 1)
-        reasons.append(f"非测试改动 {lines} 行，超过 {b['non_test_lines_over']}，升一档 → {tier}")
-    if len(files) > b["files_over"]:
-        tier = bump(tier, 1)
-        reasons.append(f"改动 {len(files)} 个文件，超过 {b['files_over']}，升一档 → {tier}")
+        apply_scale_bump(f"非测试改动 {lines} 行，超过 {b['non_test_lines_over']}")
+    if len(counted_files) > b["files_over"]:
+        apply_scale_bump(f"改动 {len(counted_files)} 个文件，超过 {b['files_over']}")
 
     deps = [f["filename"] for f in files if any_match(templates["dependency_files"], f["filename"])]
     if deps and rank(tier) < 3:

@@ -572,6 +572,30 @@ class T4GuardTest(unittest.TestCase):
         self.assertEqual(captured[3][1]["output"]["title"], "t4-guard [t4-approved]")
         self.assertEqual(captured[4][1]["output"]["title"], "t4-guard [non-t4]")
 
+    def test_t3_with_large_docs_and_files_passes_t4_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = BASE_YML_ANTI + "risk:\n  T3:\n    - 'plugins/spec-guard/hooks/**'\n"
+            base = make_base_checkout(tmp, yml_text=yml)
+            files = (
+                [{"filename": "plugins/spec-guard/hooks/module_stage.py", "status": "modified",
+                  "additions": 250, "deletions": 10, "patch": "@@ -1 +1 @@\n+x\n"}]
+                + [{"filename": f"plugins/spec-guard/references/r{i}.md", "status": "modified",
+                    "additions": 30, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"} for i in range(5)]
+                + [{"filename": f"spec/m{i}.md", "status": "added",
+                    "additions": 60, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x\n"} for i in range(4)]
+                + [{"filename": f"tasks/m/d{i}.md", "status": "added",
+                    "additions": 60, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x\n"} for i in range(4)]
+                + [{"filename": "docs/design.md", "status": "modified",
+                    "additions": 5, "deletions": 0, "patch": "@@ -1 +1 @@\n+x\n"}]
+                + [{"filename": f"tests/test_{i}.py", "status": "modified",
+                    "additions": 30, "deletions": 0, "patch": "@@ -1 +1 @@\n+assert True\n"} for i in range(3)]
+            )
+            snap = make_snapshot(base, files=files, auto_merge={"enabled_by": {"login": "maintainer"}})
+            res = evaluate_t4_guard(snap)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["t4"])
+            self.assertEqual(res["reason"], "non-t4")
+
 
 if __name__ == "__main__":
     unittest.main()
