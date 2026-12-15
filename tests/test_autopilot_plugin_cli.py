@@ -244,7 +244,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
 
             # Init from standalone plugin bundle
             p_init = subprocess.run(
-                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(proj), "--template", "service", "--hub-sha", SHA_A, "--json"],
+                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(proj), "--template", "service", "--hub-sha", SHA_A, "--confirm", "--json"],
                 capture_output=True,
                 text=True,
                 env=iso_env,
@@ -296,7 +296,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(plugin_proj), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(plugin_proj), "commit", "-q", "-m", "init: sample"], check=True)
             subprocess.run(
-                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(plugin_proj), "--template", "plugin", "--hub-sha", SHA_A, "--json"],
+                [sys.executable, "-B", str(plugin_cli), "init", "--repo", str(plugin_proj), "--template", "plugin", "--hub-sha", SHA_A, "--confirm", "--json"],
                 check=True,
                 capture_output=True,
                 env=iso_env,
@@ -350,7 +350,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc2 = plugin_cli.main(["init", "--repo", tmp, "--template", "service", "--hub-sha", SHA_A, "--json"])
+                rc2 = plugin_cli.main(["init", "--repo", tmp, "--template", "service", "--hub-sha", SHA_A, "--confirm", "--json"])
             self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(out.getvalue())["ok"])
 
@@ -1298,6 +1298,79 @@ class AutopilotPluginCliTest(unittest.TestCase):
                 with self.assertRaises(LifecycleError):
                     lifecycle_upgrade(repo, hub_sha=SHA_B, dry_run=dr)
             self.assertEqual((ext_wf_dir / "t4-guard.yml").read_text(encoding="utf-8"), t4_snap)
+
+    def test_cli_mutating_commands_require_confirm_or_execute_and_help_text(self):
+        cli_path = ROOT / "plugins" / "autopilot" / "scripts" / "cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            state_dir = Path(tmp) / "state"
+            metrics_path = state_dir / "metrics.jsonl"
+            env = dict(os.environ, AUTOPILOT_STATE_DIR=str(state_dir))
+
+            # 1) init without --confirm -> exit 2, no repo files written, no metrics
+            p_init = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "init", "--repo", str(root), "--template", "service", "--hub-sha", SHA_A, "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_init.returncode, 2)
+            self.assertIn("--confirm", p_init.stderr)
+            self.assertFalse((root / ".github" / "autopilot.yml").exists())
+            self.assertFalse(metrics_path.exists())
+
+            # Seed repo via confirmed init, then verify sync-pin & teardown reject without flag
+            p_init_ok = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "init", "--repo", str(root), "--template", "service", "--hub-sha", SHA_A, "--confirm", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_init_ok.returncode, 0, p_init_ok.stderr)
+            metrics_before = metrics_path.read_text(encoding="utf-8")
+            t4_wf = root / ".github" / "workflows" / "t4-guard.yml"
+            t4_before = t4_wf.read_text(encoding="utf-8")
+
+            # 2) sync-pin without --execute -> exit 2, workflow untouched, no extra metric
+            p_pin = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "sync-pin", "--repo", str(root), "--hub-sha", SHA_B, "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_pin.returncode, 2)
+            self.assertIn("--execute", p_pin.stderr)
+            self.assertEqual(t4_wf.read_text(encoding="utf-8"), t4_before)
+            self.assertEqual(metrics_path.read_text(encoding="utf-8"), metrics_before)
+
+            # 3) teardown without --confirm -> exit 2, governance/workflow preserved, no extra metric
+            p_td = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "teardown", "--repo", str(root), "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_td.returncode, 2)
+            self.assertIn("--confirm", p_td.stderr)
+            self.assertTrue((root / ".github" / "autopilot.yml").is_file())
+            self.assertTrue(t4_wf.is_file())
+            self.assertEqual(metrics_path.read_text(encoding="utf-8"), metrics_before)
+
+            # 4) solo-release --help clarifies --codex-marketplace is a marketplace name, not a directory path
+            p_help = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "solo-release", "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_help.returncode, 0, p_help.stderr)
+            self.assertIn("Codex marketplace 名称（不含路径分隔符）", p_help.stdout)
 
 
 if __name__ == "__main__":
