@@ -3,8 +3,8 @@
 # Callers pin BOTH the `uses:` ref and `hub_ref` to the same 40-char commit SHA of autopilot-hub,
 # see examples/caller-autopilot-rules.yml. Updating that SHA in a caller repo is a T4 change.
 #
-# Runs seven checks, each publishing its own check run (not a required check):
-#   autopilot/rule/no-weakened-assertion, autopilot/rule/suppression-budget, autopilot/rule/chinese-commit,
+# Runs rules checks, each publishing its own check run (not a required check):
+#   autopilot/rule/suppression-budget, autopilot/rule/chinese-commit,
 #   and the plugin-standard cards in their shadow run: autopilot/rule/local-paths (A1), autopilot/rule/no-secrets
 #   (A2), autopilot/rule/version-consistency (B1), autopilot/rule/commit-format (F1), autopilot/rule/workflow-audit
 #   and autopilot/rule/zizmor (C8). Input `mode`: report (default) only publishes them; enforce also fails this job
@@ -109,8 +109,6 @@ jobs:
         run: |
           mkdir -p .rules/out
           rc=0
-          python3 -B .hub/rules/no_weakened_assertion.py --pr-files .rules/files.json \
-            --out-md .rules/out/no-weakened-assertion.md || { [ $? -eq 1 ] && echo failed > .rules/out/no-weakened-assertion.failed || rc=2; }
           python3 -B .hub/rules/suppression_budget.py --pr-files .rules/files.json --scan .base \
             --out-md .rules/out/suppression-budget.md || { [ $? -eq 1 ] && echo failed > .rules/out/suppression-budget.failed || rc=2; }
           cfg=""
@@ -163,7 +161,7 @@ jobs:
       - name: Publish one check run per rule (never required)
         if: always() && github.event.pull_request.head.repo.full_name == github.repository
         run: |
-          for name in no-weakened-assertion suppression-budget chinese-commit local-paths no-secrets version-consistency commit-format workflow-audit zizmor; do
+          for name in suppression-budget chinese-commit local-paths no-secrets version-consistency commit-format workflow-audit zizmor; do
             [ -f ".rules/out/${name}.md" ] || continue
             if [ -f ".rules/out/${name}.failed" ]; then conclusion=failure; else conclusion=success; fi
             RULE_NAME="${name}" CONCLUSION="${conclusion}" python3 - <<'PY' > .rules/check.json

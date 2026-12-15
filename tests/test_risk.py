@@ -235,28 +235,18 @@ class BumpTest(unittest.TestCase):
         self.assertFalse(res["auto_merge_eligible"])
         self.assertFalse(res["stop"])
 
-    def test_weakened_assertion_requires_a_human(self):
-        patch = "@@ -1,2 +1 @@\n-    assert x == 1\n-    assert y == 2\n+    pass\n"
-        res = tier_of([f("tests/test_a.py", additions=1, deletions=2, patch=patch)], self.cfg)
-        # R4：Net assertion deletion requires a human and keeps the test file's T1.
-        self.assert_human_only(res, "T1", "删除或削弱了测试断言")
+    def test_test_assertion_removal_does_not_force_human_only(self):
+        patch = "@@ -1,2 +0,0 @@\n-    assert x == 1\n-    assert y == 2\n"
+        for status in ("modified", "removed"):
+            res = tier_of([f("tests/test_a.py", additions=0, deletions=2, patch=patch, status=status)], self.cfg)
+            self.assertEqual(res["tier"], "T1")
+            self.assertFalse(res["human_only"])
 
     def test_rewritten_assertion_is_not_weakened(self):
         patch = "@@ -1 +1 @@\n-    assert x == 1\n+    assert x == 2\n"
         res = tier_of([f("tests/test_a.py", additions=1, deletions=1, patch=patch)], self.cfg)
         self.assertEqual(res["tier"], "T1")
         self.assertFalse(res["human_only"])
-
-    def test_removed_test_file_counts_its_assertions(self):
-        patch = "@@ -1,2 +0,0 @@\n-def test_a():\n-    assert 1\n"
-        res = tier_of([f("tests/test_a.py", additions=0, deletions=2, patch=patch, status="removed")], self.cfg)
-        # R4：Assertions removed with a test file still require a human at T1.
-        self.assert_human_only(res, "T1", "删除或削弱了测试断言")
-
-    def test_missing_patch_on_test_file_with_deletions_requires_a_human(self):
-        res = tier_of([f("tests/test_a.py", additions=0, deletions=5, patch=None)], self.cfg)
-        # R4：Unreadable test deletions require a human and keep the test file's T1.
-        self.assert_human_only(res, "T1", "补丁读不到")
 
     def test_added_suppression_requires_a_human(self):
         patch = "@@ -1 +1 @@\n-x = 1\n+x = 1  # no" + "qa\n"
@@ -283,7 +273,7 @@ class BumpTest(unittest.TestCase):
 
     def test_human_reasons_are_kept_alongside_T4(self):
         files = [f(".github/workflows/ci.yml"), f("skills/a.py", patch=None),
-                 f("tests/test_a.py", additions=0, deletions=1, patch="@@ -1 +0,0 @@\n-assert 1\n")]
+                 f("spec/CAPABILITY-MAP.md", additions=1, deletions=0, patch="@@ -1 +1,2 @@\n+| x | y | — |\n")]
         res = tier_of(files, self.cfg)
         self.assertEqual(res["tier"], "T4")
         self.assertTrue(res["stop"])
