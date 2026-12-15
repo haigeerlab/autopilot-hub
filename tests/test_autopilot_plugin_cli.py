@@ -252,7 +252,20 @@ class AutopilotPluginCliTest(unittest.TestCase):
             )
             self.assertEqual(p_init.returncode, 0, p_init.stderr)
 
-            # SessionStart outputs effective takeover context
+            # SessionStart single-file cold start (before creating .agent/config.json)
+            p_single = subprocess.run(
+                [sys.executable, "-B", str(hook_script), "--project-dir", str(proj)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_single.returncode, 0, p_single.stderr)
+            ctx_single = json.loads(p_single.stdout)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("autopilot-protocol: v2", ctx_single)
+            self.assertIn("merge=auto", ctx_single)
+            self.assertNotIn("tightened", ctx_single)
+
+            # SessionStart outputs tightened takeover context when .agent/config.json is present
             (proj / ".agent").mkdir()
             (proj / ".agent" / "config.json").write_text('{"takeover": {"preset": "design"}}', encoding="utf-8")
             p_active = subprocess.run(
@@ -343,6 +356,9 @@ class AutopilotPluginCliTest(unittest.TestCase):
 
         self.assertEqual(version_consistency.check(str(ROOT)), [])
         self.assertEqual(frontmatter.check(str(ROOT)), [])
+        exposed_skills = {p.name for p in (ROOT / "plugins" / "autopilot" / "skills").iterdir() if p.is_dir()}
+        self.assertEqual(exposed_skills, {"autopilot-doctor", "autopilot-init", "autopilot-teardown"})
+        self.assertTrue((ROOT / "plugins" / "autopilot" / "references" / "maintainer-ops.md").is_file())
 
     def test_hub_self_doctor_and_codex_hook_approval_states(self):
         hub_target = json.loads((ROOT / "standard-target.json").read_text(encoding="utf-8"))["hub_target"]
