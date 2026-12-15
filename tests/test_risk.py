@@ -287,7 +287,6 @@ class SpecGuardArtifactTest(unittest.TestCase):
     def test_todo_ticks_only_are_T1(self):
         patch = "@@ -3 +3 @@\n- - [ ] T1 do it\n+ - [x] T1 do it\n"
         res = tier_of([f("tasks/m/todo.md", additions=1, deletions=1, patch=patch)], self.cfg)
-        # The slice 12 approval guard exempts checkbox-only changes.
         self.assertEqual(res["tier"], "T1")
         self.assertFalse(res["human_only"])
         self.assertTrue(res["auto_merge_eligible"])
@@ -295,30 +294,28 @@ class SpecGuardArtifactTest(unittest.TestCase):
     def test_todo_text_change_uses_ordinary_rules(self):
         patch = "@@ -3 +3 @@\n- - [ ] T1 do it\n+ - [ ] T1 do something else\n"
         res = tier_of([f("tasks/m/todo.md", additions=1, deletions=1, patch=patch)], self.cfg)
-        # R4 keeps the ordinary tier, and the slice 12 guard requires human approval for content changes.
         self.assertEqual(res["tier"], "T2")
-        self.assertTrue(res["human_only"])
-        self.assertFalse(res["auto_merge_eligible"])
-        self.assertIn("spec-guard 产物没核对到有效的批准：tasks/m/todo.md", res["human_reasons"])
+        self.assertFalse(res["human_only"])
+        self.assertTrue(res["auto_merge_eligible"])
+        self.assertEqual(res["human_reasons"], [])
 
-    def test_spec_review_mark_only_is_T1(self):
+    def test_spec_comment_change_uses_ordinary_rules(self):
         patch = ("@@ -1 +1 @@\n-<!-- spec-guard: review pending -->\n"
                  "+<!-- spec-guard: review approved abc123 -->\n")
         res = tier_of([f("spec/m.md", additions=1, deletions=1, patch=patch)], self.cfg)
-        # The slice 12 approval guard exempts approval marker-only changes.
-        self.assertEqual(res["tier"], "T1")
+        self.assertEqual(res["tier"], "T2")
         self.assertFalse(res["human_only"])
         self.assertTrue(res["auto_merge_eligible"])
+        self.assertEqual(res["human_reasons"], [])
 
     def test_spec_content_change_uses_ordinary_rules(self):
         patch = "@@ -9 +9 @@\n-- must do A\n+- must do B\n"
         res = tier_of([f("spec/m.md", additions=1, deletions=1, patch=patch)], self.cfg)
-        # R4 keeps the ordinary tier, and the slice 12 guard blocks auto-merge through human_only.
         self.assertEqual(res["tier"], "T2")
         self.assertFalse(res["stop"])
-        self.assertTrue(res["human_only"])
-        self.assertFalse(res["auto_merge_eligible"])
-        self.assertIn("spec-guard 产物没核对到有效的批准：spec/m.md", res["human_reasons"])
+        self.assertFalse(res["human_only"])
+        self.assertTrue(res["auto_merge_eligible"])
+        self.assertEqual(res["human_reasons"], [])
 
     def test_content_changes_use_repo_rules(self):
         cfg = {"extends": "plugin", "T0": ["spec/**", "tasks/**"]}
@@ -339,27 +336,28 @@ class SpecGuardArtifactTest(unittest.TestCase):
 
 
 class VerifiedArtifactTest(unittest.TestCase):
-    """Verification evidence satisfies the slice 12 approval guard for module artifacts."""
+    """`verified` remains an accepted no-op argument after retiring spec-guard review-mark."""
     cfg = {"extends": "plugin"}
     patch = "@@ -9 +9 @@\n-- must do A\n+- must do B\n"
 
     def test_verified_spec_and_tasks_use_ordinary_rules_without_human_only(self):
         files = [f("spec/m.md", patch=self.patch), f("tasks/m/plan.md", patch=self.patch)]
         res = r.classify(files, T, self.cfg, verified={"spec/m.md", "tasks/m/plan.md"})
-        # R4 uses the ordinary tier, and verified paths satisfy the slice 12 approval guard.
         self.assertEqual(res["tier"], "T2", res["reasons"])
         self.assertFalse(res["stop"])
         self.assertFalse(res["human_only"])
         self.assertEqual(res["human_reasons"], [])
         self.assertTrue(res["auto_merge_eligible"])
 
-    def test_partial_verification_only_exempts_the_verified_path(self):
+    def test_unverified_spec_and_tasks_no_longer_blocked_by_retired_approval(self):
         files = [f("spec/m.md", patch=self.patch), f("tasks/m/plan.md", patch=self.patch)]
-        res = r.classify(files, T, self.cfg, verified={"spec/m.md"})
-        # The slice 12 guard checks approval for each artifact separately.
-        self.assertTrue(res["human_only"])
-        self.assertEqual(res["human_reasons"], ["spec-guard 产物没核对到有效的批准：tasks/m/plan.md"])
-        self.assertFalse(res["auto_merge_eligible"])
+        for verified in ({"spec/m.md"}, set()):
+            with self.subTest(verified=verified):
+                res = r.classify(files, T, self.cfg, verified=verified)
+                self.assertEqual(res["tier"], "T2")
+                self.assertFalse(res["human_only"])
+                self.assertEqual(res["human_reasons"], [])
+                self.assertTrue(res["auto_merge_eligible"])
 
     def test_agent_config_is_always_T4(self):
         res = r.classify([f(".agent/config.json")], T, self.cfg, verified={".agent/config.json"})

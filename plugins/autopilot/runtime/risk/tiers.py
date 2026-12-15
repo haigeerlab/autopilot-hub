@@ -9,11 +9,11 @@ Per file:
 - Otherwise the lowest matching T0-T2 rule applies (the most specific ordinary area, e.g. a test
   file under src/ is T1, not T2).
 - No rule at all -> the category default (T2 when the repo declares no category).
-- spec-guard artifacts: tasks/** whose change is only checkbox ticks, and spec/** whose change is
-  only `<!-- spec-guard: ... -->` marker lines, are T1; content changes use ordinary rules.
+- spec-guard artifacts: tasks/** whose change is only checkbox ticks are T1; other tasks/** and
+  spec/** content changes use ordinary rules.
 PR tier = highest file tier, then scale bumps (>N non-test lines +1, >M files +1,
 excluding spec/tasks/docs artifacts and capped at T3 — scale bumps never escalate
-non-T4 paths into T4); dependency files are at least T3. Capability map changes, unverified spec-guard content changes,
+non-T4 paths into T4); dependency files are at least T3. Capability map changes,
 net new suppressions, and unreadable patches that prevent these checks require a human without
 changing the tier.
 T0-T2 are eligible for auto-merge when no human approval is required; T4 sets stop.
@@ -28,7 +28,6 @@ from admission.decide import glob_match
 TIERS = ("T0", "T1", "T2", "T3", "T4")
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.json")
 CHECKBOX = re.compile(r"\[[xX ]\]")
-SPEC_GUARD_MARK = re.compile(r"^\s*<!--\s*spec-guard:.*-->\s*$")
 VERSION_MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
                      ".antigravity-plugin/plugin.json", ".claude-plugin/marketplace.json")
 SEMVER = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
@@ -110,15 +109,13 @@ def changed_lines(patch):
 
 
 def spec_guard_tier(kind, patch):
-    """T1 for mechanical spec-guard changes, or None to use ordinary rules."""
+    """T1 for checkbox-only tasks/** changes, or None to use ordinary rules."""
     removed, added = changed_lines(patch)
     if not (removed or added):
         return None
     if kind == "tasks":
         ticks_only = sorted(CHECKBOX.sub("[ ]", x) for x in removed) == sorted(CHECKBOX.sub("[ ]", x) for x in added)
         return ("T1", "tasks/** 只勾选 todo") if ticks_only else None
-    if kind == "spec" and all(SPEC_GUARD_MARK.match(x) for x in removed + added):
-        return "T1", "spec/** 只改批准标记"
     return None
 
 
@@ -216,8 +213,8 @@ def count_markers(lines, markers):
 
 
 def classify(files, templates, config=None, verified=()):
-    """Classify a PR under R4. `verified` contains paths with still-valid approval under slice 12."""
-    verified = set(verified or ())
+    """Classify a PR under R4. `verified` is kept as a no-op for caller compatibility."""
+    del verified
     notes, reasons, human_reasons, per_file = [], [], [], []
     layer_list, category, default = layers(templates, config, notes)
     if not files:
@@ -234,8 +231,6 @@ def classify(files, templates, config=None, verified=()):
         per_file.append({"file": path, "tier": t, "rule": why})
         if path == CAPABILITY_MAP:
             human_reasons.append("能力图改动要用户批")
-        elif kind and not mechanical and path not in verified:
-            human_reasons.append(f"spec-guard 产物没核对到有效的批准：{path}")
     top = max(per_file, key=lambda x: rank(x["tier"]))
     tier = top["tier"]
     reasons.append(f"最高的文件档 {tier}（{top['file']}：{top['rule']}）")
