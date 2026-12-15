@@ -1,10 +1,11 @@
-"""Orthogonal two-file configuration parser and takeover resolver for autopilot v2.
+"""Configuration parser and takeover resolver for autopilot v2.
 
 Stdlib only; supports Python 3.9+.
 Parses `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) exclusively through
 `checkup.yamlsub` (fail-loud on duplicate keys, anchors, tabs, or invalid syntax),
-enforces `enabled: false` precedence, strict-min takeover merging with `.agent/config.json`,
-`migration_mode` equivalence verification, and seamless legacy `.github/autopr/*` fallback.
+enforces `enabled: false` precedence, supports single-file governance cold start when
+`.agent/config.json` is absent while preserving strict-min takeover merging when `.agent/config.json`
+exists, `migration_mode` equivalence verification, and legacy `.github/autopr/*` fallback.
 """
 from __future__ import annotations
 
@@ -542,6 +543,10 @@ def _hub_repo_cap(repo_slug: str | None, limits_path: Path | None) -> str | None
     return data.get("authorized_cap")
 
 
+def _has_local_agent_config(root: str | Path) -> bool:
+    return (Path(root) / ".agent" / "config.json").is_file()
+
+
 def effective_takeover(
     root: str | Path,
     module: str | None = None,
@@ -549,8 +554,7 @@ def effective_takeover(
     repo_slug: str | None = None,
     hub_limits_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Compute effective takeover dimensions by strictly taking min(SG(m), GOV)."""
-    sg, sg_source = resolve_spec_guard_takeover(root, module=module)
+    """Compute effective takeover dimensions (`governance` directly if no `.agent/config.json`, else strict `min`)."""
     try:
         gov = load_governance(root)
     except ConfigError as exc:
@@ -564,6 +568,16 @@ def effective_takeover(
             out.update(enabled=False, source="governance-disabled", forge=gov["forge"])
             return out
         gtk = gov["takeover"]
+        if not _has_local_agent_config(root):
+            return {
+                "enabled": True,
+                "source": "governance",
+                "forge": gov["forge"],
+                "design": gtk["design"],
+                "merge": gtk["merge"],
+                "release": gtk["release"],
+            }
+        sg, sg_source = resolve_spec_guard_takeover(root, module=module)
         return {
             "enabled": True,
             "source": f"min({sg_source}, governance)",
@@ -574,6 +588,7 @@ def effective_takeover(
         }
 
     # Legacy fallback when no governance YAML exists
+    sg, sg_source = resolve_spec_guard_takeover(root, module=module)
     limits_file = (
         Path(hub_limits_path)
         if hub_limits_path

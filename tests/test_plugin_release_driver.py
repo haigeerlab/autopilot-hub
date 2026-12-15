@@ -251,10 +251,29 @@ class PluginReleaseDriverTest(unittest.TestCase):
             with self.assertRaisesRegex(ReleaseDriverError, "confirmed_by"):
                 run_plugin_release(repo_ac, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=no_auth, host_installer=stub_installer, state_dir=Path(tmp) / "s3")
 
-            repo_strict, sha_strict = init_plugin_repo(tmp + "/strict", yml_text=YML_AUTO_CONFIRM, agent_preset=None)
+            repo_strict, sha_strict = init_plugin_repo(tmp + "/strict", yml_text=YML_AUTO_CONFIRM, agent_preset="merge")
             strict_cf = _write_confirm(Path(tmp) / "strict.json", "haigeerlab/demo", "1.0.1", sha_strict)
             with self.assertRaisesRegex(ReleaseDriverError, "human"):
                 run_plugin_release(repo_strict, "1.0.1", repo_slug="haigeerlab/demo", execute=True, confirm_file=strict_cf, host_installer=stub_installer, state_dir=Path(tmp) / "s3")
+
+            # Single-file cold start (no .agent/config.json) with YML auto-confirm + confirm_file succeeds
+            repo_single, sha_single = init_plugin_repo(tmp + "/single", yml_text=YML_AUTO_CONFIRM, agent_preset=None)
+            single_cf = _write_confirm(Path(tmp) / "single.json", "haigeerlab/demo", "1.0.1", sha_single)
+            ok_single = run_plugin_release(
+                repo_single,
+                "1.0.1",
+                repo_slug="haigeerlab/demo",
+                execute=True,
+                confirm_file=single_cf,
+                runner=lambda c, d, e: SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+                push_tag=lambda r, t, sha: (True, "pushed"),
+                wait_release=lambda r, t, s: (True, "ready"),
+                host_installer=stub_installer,
+                notifier=lambda t, m: None,
+                state_dir=Path(tmp) / "s3_single",
+            )
+            self.assertTrue(ok_single["ok"])
+            self.assertIn("record", ok_single["completed_steps"])
 
             good_cf = _write_confirm(Path(tmp) / "good.json", "haigeerlab/demo", "1.0.1", sha_ac)
             _git(repo_ac, "remote", "add", "origin", "https://github.com/other/wrong.git")

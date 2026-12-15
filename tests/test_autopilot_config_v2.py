@@ -14,17 +14,19 @@ ConfigError = None
 effective_takeover = None
 load_governance = None
 resolve_spec_guard_takeover = None
+resolve_status = None
 risk_config_from_governance = None
 r = None
 
 
 def setUpModule():
-    global ConfigError, effective_takeover, load_governance, resolve_spec_guard_takeover, risk_config_from_governance, r
+    global ConfigError, effective_takeover, load_governance, resolve_spec_guard_takeover, resolve_status, risk_config_from_governance, r
     from core.config import (
         ConfigError as _CE,
         effective_takeover as _et,
         load_governance as _lg,
         resolve_spec_guard_takeover as _rst,
+        resolve_status as _rs,
         risk_config_from_governance as _rcg,
     )
     from risk import tiers as _r
@@ -32,6 +34,7 @@ def setUpModule():
     effective_takeover = _et
     load_governance = _lg
     resolve_spec_guard_takeover = _rst
+    resolve_status = _rs
     risk_config_from_governance = _rcg
     r = _r
 
@@ -320,6 +323,45 @@ class AutopilotConfigV2Test(unittest.TestCase):
                 old_cfg = r.read_repo_config_yml(os.path.join(tmp, ".github/autopr/risk-tiers.yml"))
                 new_cfg = risk_config_from_governance(gov)
                 self.assertEqual(r.risk_paths(tpl, old_cfg), r.risk_paths(tpl, new_cfg), name)
+
+    def test_single_file_governance_without_agent_config_takes_full_effect(self):
+        # 1. Pure GitHub single-file cold start (no .agent/config.json) -> full governance effect
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            eff = effective_takeover(tmp)
+            self.assertTrue(eff["enabled"])
+            self.assertEqual(eff["source"], "governance")
+            self.assertEqual(eff["forge"], "github")
+            self.assertEqual((eff["design"], eff["merge"], eff["release"]), ("reviewer", "auto", "auto-confirm"))
+            st = resolve_status(tmp)
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["enabled"])
+            self.assertEqual(st["takeover"], eff)
+
+        # 2. Pure GitLab single-file cold start -> merge locked to human
+        with tempfile.TemporaryDirectory() as tmp:
+            gl_yml = VALID_GITHUB_YML.replace("forge: github", "forge: gitlab").replace("merge: auto", "merge: human")
+            self._write(tmp, ".gitlab/autopilot.yml", gl_yml)
+            eff_gl = effective_takeover(tmp)
+            self.assertEqual(eff_gl["source"], "governance")
+            self.assertEqual(eff_gl["forge"], "gitlab")
+            self.assertEqual((eff_gl["design"], eff_gl["merge"], eff_gl["release"]), ("reviewer", "human", "auto-confirm"))
+
+        # 3. Corrupt .agent/config.json -> fail-closed all human
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            self._write(tmp, ".agent/config.json", "{bad json")
+            eff_bad = effective_takeover(tmp)
+            self.assertIn("invalid", eff_bad["source"])
+            self.assertEqual((eff_bad["design"], eff_bad["merge"], eff_bad["release"]), ("human", "human", "human"))
+
+        # 4. Empty {} .agent/config.json without takeover key -> preserve strict-min human defaults
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            self._write(tmp, ".agent/config.json", "{}")
+            eff_empty = effective_takeover(tmp)
+            self.assertEqual(eff_empty["source"], "min(default, governance)")
+            self.assertEqual((eff_empty["design"], eff_empty["merge"], eff_empty["release"]), ("human", "human", "human"))
 
 
 if __name__ == "__main__":
