@@ -1,8 +1,8 @@
 # Copy to <repo>/.github/workflows/autopilot-rules.yml in a caller repo.
 # Replace BOTH <HUB_SHA> occurrences with the same 40-char autopilot-hub commit SHA.
 # Adding or updating this file is a T4 change: the repo owner commits it, a human merges it.
-# The three checks only report (check runs autopilot/rule/*); do not make them required until the
-# owner decides so after two weeks without false positives.
+# Each rule publishes a check run under autopilot/rule/*; do not make individual rule checks required
+# (use `mode: enforce` with `CI required` when ready to block on plugin-standard cards).
 # An open-source repo that writes English commits opts out of chinese-commit with
 # .github/autopr/rules.json: {"chinese_commit": false}
 name: autopilot-rules

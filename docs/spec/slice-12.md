@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`、`5872250`）**：本规格对应的 `orchestrator/` 与 `spec-guard` 审签标记改档逻辑已在 `autopilot v2` 收敛中移除。本文档仅作历史参考。
+
 # Spec：切片 12，模块产物改档（第二批）
 
 > 2026-11-22，autopr-design。总账 `research/2026-11-18-自动PR系统设计/batch-2-auto-merge-spec.md`（第二批规格，用户已批准，原话"批准"）的切片 12，对应假设 B13。

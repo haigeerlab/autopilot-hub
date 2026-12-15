@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `pipeline/cli.py` 与 `pipeline.yml` 差异合并引擎已在 `autopilot v2` 收敛中移除，现行插件发版由 `.github/autopilot.yml` 的 `release` 段与 `pipeline/drivers/plugin_driver.py` 驱动。本文档仅作历史参考。
+
 # Spec：切片 13，流程文件（第三批）
 
 > 第三批规格（用户已批准，原话'批准'）的切片 13，对应假设 C2–C4。

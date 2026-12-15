@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `checkup/cli.py` 与 `checkup/standard.py` 已在 `autopilot v2` 收敛中移除，现行仓库自检请使用插件命令 `autopilot doctor`（`core/lifecycle.py`）。本文档仅作历史参考。
+
 # Spec：切片 5，体检命令（第一批）
 
 > 2026-11-21，autopr-design。用户选定第一批下一块做体检命令（原话"做体检命令"）。用户已批准本规格与 A1–A7（原话"批准"）。

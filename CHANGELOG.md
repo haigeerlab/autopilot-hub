@@ -6,6 +6,14 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 
 ## [Unreleased]
 
+### Changed (v2 / v2.1 主线收敛)
+- **移除审签标记与未批准产物拦截**（`5872250`）：`risk/tiers.py`（及 `plugins/autopilot/runtime/risk/tiers.py`）移除已退役的 `spec-guard` 审签标记与未批准产物拦截逻辑。
+- **彻底退役 `no-weakened-assertion`**（`6670ce8`）：移除高误报的机械断言计数脚本 `rules/no_weakened_assertion.py` 及 `.github/workflows/rules.yml` 中对应步骤，改由槽位 3 `code-reviewer` 语义审查把关。
+- **单文件冷启动与隐藏元开发 Skill**（`6c7b514`）：`core/config.py` 支持无 `.agent/config.json` 时单文件 `.github/autopilot.yml` 冷启动；收敛常驻暴露技能并新增维护者操作参考 `plugins/autopilot/references/maintainer-ops.md`。
+- **清理 v1 不可达死引擎**（`aac7b97`）：移除 `orchestrator/`、`audit/`、`verify/`、`checkup/`（保留 `checkup/yamlsub.py`）、`pipeline/cli.py`、`pipeline/engine.py`、`pipeline/entry.py`、`pipeline/limits.py`、`pipeline/model.py`、`pipeline/release_gate.py`、`risk/cli.py` 与配套旧单测，全面收敛为 `autopilot v2` 插件与 CI 硬门禁架构。
+- **v2.1 极简无侵入扩展与 Worktree 隔离 Phase 1**（`81d20d8`、`094d8c5`）：扩展 `core/config.py` 5 槽位 `skills` 指针表与 `checks.extra_verify[]`，新增 `core/verify.py`（`autopilot verify`）与 `core/metrics.py`（`metrics.jsonl` 原子计数），在 `plugins/autopilot/rules/AGENTS.md` 统一三宿主纪律与 linked worktree 防踩踏规则并由 `session-protocol.py` 注入 `<=320` 纯 ASCII 上下文。
+- **v2 架构收敛**：新增 `core/config.py`、`core/lifecycle.py`、`adapters/forge/`、`adapters/project/`、`rules/t4_guard.py`（`.github/workflows/t4-guard.yml`）、`pipeline/drivers/plugin_driver.py` 与三宿主插件 `plugins/autopilot/`，确立「Policy in Plugin, Config in Repo, Guard in GitHub/GitLab」。
+
 ### Documentation
 - README「现状」补充 Antigravity（AGY）原生插件支持说明（B1 版本一致、D2 清单检查、T4 路径与本机 `~/.gemini/config/plugins/` 发现）；同步更新中英两份 README。不需要升钉。
 - README「打开自动路之前」清单按检查点 5 沙盒实测补四项：本机 `config.json` 配 `appId`；watch 的发件身份在 agent-relay 登记；主干规则用规则集（旧版分支保护需 App 有 Administration 只读权限）；新流程模块的开发会话先登记作者。不需要升钉。

@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `orchestrator/` 收窄与计数命令已在 `autopilot v2` 收敛中移除（降级可复用 workflow `.github/workflows/degrade.yml` 保留）。本文档仅作历史参考。
+
 # Spec：切片 11，收窄与计数（第二批）
 
 > 2026-11-22，autopr-design。总账 `research/2026-11-18-自动PR系统设计/batch-2-auto-merge-spec.md`（第二批规格，用户已批准，原话"批准"）的切片 11，对应假设 B10–B12。

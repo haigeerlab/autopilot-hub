@@ -56,7 +56,7 @@ python3 -B <hub>/correction/cli.py record --repo <owner/name> --class <类名> -
    ```
 
    如果这种写法在仓库里已经很普遍，检查器只拦新增的行。仓库约定了一正一反测试的，照约定补测试；仓库有变异测试的，给新断言补上变异体。
-   豁免只能写在出错的那一行，必须带过期日和审批人；旧写法 `autopr-allow` 仍被识别。hub 里已有三个现成检查（`rules/`：`no-weakened-assertion`、`suppression-budget`、`chinese-commit`），可照它们的结构写。
+   豁免只能写在出错的那一行，必须带过期日和审批人；旧写法 `autopr-allow` 仍被识别。hub 里已有现成规则检查（`rules/`：`suppression-budget`、`chinese-commit` 及规范卡检查脚本），可照它们的结构写。
 5. **证明检查器会失败。** 在至少一个真实的历史出错提交上跑新检查，贴出失败输出；再在当前 main 上跑一遍，贴出通过输出。本地和 CI 要跑同一条命令。没有失败证明，就不算完成。
 6. **清理存量。** 存量少，就在同一个 PR 里分两个提交：先加检查，再迁移存量。存量多，另开 issue。
 7. **更新规则表。** 按下面的格式加一行：
@@ -66,7 +66,7 @@ python3 -B <hub>/correction/cli.py record --repo <owner/name> --class <类名> -
    | … | `scripts/check-xxx.py` | #N | #M |
 
    如果执行者已经让这个错误不可能再发生，就删掉 prose 里的对应规则。
-8. **开 PR，然后交审。** 一个错误类对应一个 PR，标题写 `fix(guard): <类名>`，正文写清错误类、证据和选的层。风险档按仓库的 `risk-tiers.json` 计算：新增检查器通常是 T2，改到 `validate.sh` 或 CI 的是 T4。**晋升 PR 先交 Codex 审，审过之后由用户合并**；AI 不自己合并。晋升候选 issue 在 PR 合并后关闭。
+8. **开 PR，然后交审。** 一个错误类对应一个 PR，标题写 `fix(guard): <类名>`，正文写清错误类、证据和选的层。风险档按仓库的 `.github/autopilot.yml`（或兼容期的 `.github/autopr/risk-tiers.yml`）与 `risk/templates.json` 计算：新增检查器通常是 T2，改到 `validate.sh` 或 CI 的是 T4。**晋升 PR 先交 Codex 审，审过之后由用户合并**；AI 不自己合并。晋升候选 issue 在 PR 合并后关闭。
 
 ## 回复
 

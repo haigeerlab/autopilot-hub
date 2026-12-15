@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `pipeline/entry.py`、旧流程体检 C14 与 `orchestrator/` 合并前流程已在 `autopilot v2` 收敛中移除，现行发版驱动请参见 `spec/plugin-release-driver.md`。本文档仅作历史参考。
+
 # Spec：切片 16，模板与体检（第三批）
 
 > 第三批规格（用户已批准，原话'批准'）的切片 16，对应假设 C3、C9–C11。
