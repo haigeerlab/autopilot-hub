@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from checkup import standard
+from rules import check_bash32
 
 
 class ValidateSelectionTest(unittest.TestCase):
@@ -38,8 +38,8 @@ class ValidateSelectionTest(unittest.TestCase):
         self.assertIn("rules/local_paths.py", output)
 
     def test_from_import_with_alias_selects_test(self):
-        selected, _ = self.select("audit/plan_check.py")
-        self.assertIn("tests/test_audit_plan.py", selected)
+        selected, _ = self.select("rules/commit_format.py")
+        self.assertIn("tests/test_rules_standard_b.py", selected)
         self.assertLess(len(selected), len(self.all_tests()))
 
     def test_changed_test_selects_itself(self):
@@ -88,11 +88,9 @@ class ValidateSelectionTest(unittest.TestCase):
 
     def test_script_is_executable_and_passes_c5(self):
         self.assertTrue(os.access(ROOT / "scripts/validate.sh", os.X_OK))
-        with tempfile.TemporaryDirectory() as directory:
-            scripts = Path(directory) / "scripts"
-            scripts.mkdir()
-            (scripts / "validate.sh").write_bytes((ROOT / "scripts/validate.sh").read_bytes())
-            self.assertEqual(standard.c5(directory)["status"], "ok")
+        syntax = subprocess.run(["/bin/bash", "-n", str(ROOT / "scripts/validate.sh")], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        self.assertEqual(check_bash32.check(str(ROOT)), [])
 
 
 class ValidateRuntimeTest(unittest.TestCase):

@@ -140,7 +140,7 @@ class FileTierTest(unittest.TestCase):
 
     def test_hub_repo_declares_its_own_T4_paths(self):
         cfg = r.read_repo_config_at(ROOT)
-        for path in ("orchestrator/token.py", "risk/templates.json"):
+        for path in ("risk/templates.json",):
             with self.subTest(path=path):
                 self.assertEqual(self.one(path), "T2")
                 self.assertEqual(self.one(path, cfg), "T4")
@@ -417,18 +417,15 @@ class PathsCliTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
-    def run_paths(self):
-        proc = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "risk", "cli.py"), "paths", "--repo", self.tmp, "--json"],
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
-        return proc
+    def export_paths_text(self):
+        config = r.read_repo_config_at(self.tmp)
+        return r.risk_paths_text(T, config)
 
     def test_paths_for_plugin_repo(self):
         os.makedirs(os.path.join(self.tmp, ".github", "autopr"))
         with open(os.path.join(self.tmp, ".github", "autopr", "risk-tiers.json"), "w") as fh:
             json.dump({"extends": "plugin", "T4": ["bridge/**"]}, fh)
-        proc = self.run_paths()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
+        out = json.loads(self.export_paths_text())
         self.assertEqual(out["schema"], "autopilot.risk-paths/v1")
         self.assertEqual(out["category"], "plugin")
         # R4：Export workflow protection and omit the former broad GitHub and artifact globs.
@@ -445,15 +442,12 @@ class PathsCliTest(unittest.TestCase):
             fh.write("extends: plugin\nT4:\n  - from-yml/**\n")
         with open(os.path.join(self.tmp, ".github", "autopr", "risk-tiers.json"), "w") as fh:
             json.dump({"extends": "plugin", "T4": ["from-json/**"]}, fh)
-        proc = self.run_paths()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout, r.risk_paths_text(T, {"extends": "plugin", "T4": ["from-yml/**"]}))
-        self.assertIn("from-yml/**", json.loads(proc.stdout)["T4"])
+        text = self.export_paths_text()
+        self.assertEqual(text, r.risk_paths_text(T, {"extends": "plugin", "T4": ["from-yml/**"]}))
+        self.assertIn("from-yml/**", json.loads(text)["T4"])
 
     def test_paths_without_config_is_generic(self):
-        proc = self.run_paths()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
+        out = json.loads(self.export_paths_text())
         self.assertIsNone(out["category"])
         # R4：The exported default without a category is T2.
         self.assertEqual(out["default"], "T2")

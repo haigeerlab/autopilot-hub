@@ -460,7 +460,14 @@ class PluginReleaseDriverTest(unittest.TestCase):
                 run_solo(repo_none, "1.0.1", execute=False)
 
     def test_local_tag_leftover_still_pushes_to_remote_and_prepare_cli_text_safe(self):
-        from orchestrator import cli as hub_cli
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "autopilot_plugin_cli_rel_driver",
+            Path(__file__).resolve().parents[1] / "plugins" / "autopilot" / "scripts" / "cli.py",
+        )
+        assert spec is not None and spec.loader is not None
+        plugin_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin_cli)
 
         with tempfile.TemporaryDirectory() as tmp:
             repo, head_sha = init_plugin_repo(tmp + "/bare_case", yml_text=YML_AUTO_CONFIRM)
@@ -494,7 +501,7 @@ class PluginReleaseDriverTest(unittest.TestCase):
             repo_prep, _ = init_plugin_repo(tmp + "/prep_cli", yml_text=YML_AUTO_CONFIRM.replace("release: auto-confirm", "release: prepare"))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = hub_cli.main(["solo-release", "--repo", "haigeerlab/demo", "--version", "1.0.1", "--checkout", str(repo_prep), "--execute"])
+                rc = plugin_cli.main(["solo-release", "--repo", str(repo_prep), "--repo-slug", "haigeerlab/demo", "--version", "1.0.1", "--execute", "--json"])
             self.assertEqual(rc, 1)
             self.assertIn("prepare-only", out.getvalue())
 

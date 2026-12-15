@@ -1,7 +1,8 @@
-"""Tests for module `autopilot-plugin-cli` (`adapters/`, `core/lifecycle.py`, `plugins/autopilot/`, `orchestrator/cli.py`)."""
+"""Tests for module `autopilot-plugin-cli` (`adapters/`, `core/lifecycle.py`, `plugins/autopilot/`)."""
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -28,15 +29,26 @@ lifecycle_init = None
 lifecycle_sync_pin = None
 lifecycle_teardown = None
 lifecycle_upgrade = None
-hub_cli = None
+plugin_cli = None
 frontmatter = None
 version_consistency = None
+
+
+def _load_plugin_cli():
+    spec = importlib.util.spec_from_file_location(
+        "autopilot_plugin_cli_under_test",
+        ROOT / "plugins" / "autopilot" / "scripts" / "cli.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def setUpModule():
     global get_forge_adapter, get_project_adapter, LifecycleError
     global lifecycle_doctor, lifecycle_init, lifecycle_sync_pin, lifecycle_teardown, lifecycle_upgrade
-    global hub_cli, frontmatter, version_consistency
+    global plugin_cli, frontmatter, version_consistency
     from adapters.forge import get_forge_adapter as _gfa
     from adapters.project import get_project_adapter as _gpa
     from core.lifecycle import (
@@ -47,7 +59,6 @@ def setUpModule():
         lifecycle_teardown as _lt,
         lifecycle_upgrade as _lu,
     )
-    from orchestrator import cli as _hc
     from rules import frontmatter as _fm, version_consistency as _vc
     get_forge_adapter = _gfa
     get_project_adapter = _gpa
@@ -57,7 +68,7 @@ def setUpModule():
     lifecycle_sync_pin = _lsp
     lifecycle_teardown = _lt
     lifecycle_upgrade = _lu
-    hub_cli = _hc
+    plugin_cli = _load_plugin_cli()
     frontmatter = _fm
     version_consistency = _vc
 
@@ -316,17 +327,17 @@ class AutopilotPluginCliTest(unittest.TestCase):
         ):
             self.assertEqual((rt / rel).read_bytes(), (ROOT / rel).read_bytes(), f"runtime drift: {rel}")
 
-        # 2. orchestrator/cli explicit --repo lookup failure must NOT fall back to CWD
+        # 2. plugin CLI explicit --repo lookup failure must fail closed without falling back to CWD
         with tempfile.TemporaryDirectory() as tmp:
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
-                rc = hub_cli.main(["doctor", "--repo", "unknown/missing-repo"])
+                rc = plugin_cli.main(["doctor", "--repo", str(Path(tmp) / "missing-repo")])
             self.assertEqual(rc, 2)
-            self.assertIn("找不到", err.getvalue())
+            self.assertIn("不存在", err.getvalue())
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc2 = hub_cli.main(["init", "--checkout", tmp, "--template", "service", "--hub-sha", SHA_A, "--json"])
+                rc2 = plugin_cli.main(["init", "--repo", tmp, "--template", "service", "--hub-sha", SHA_A, "--json"])
             self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(out.getvalue())["ok"])
 
@@ -494,7 +505,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
             base_gov, base_risk_cfg = t4_guard._load_base_config(fake_hub)
             self.assertIsNotNone(base_gov)
             self.assertFalse(base_gov["migration_mode"])
-            self.assertEqual(base_risk_cfg["T4"], ["orchestrator/token.py", "risk/templates.json"])
+            self.assertEqual(base_risk_cfg["T4"], ["risk/templates.json"])
 
             subprocess.run(["git", "-C", str(fake_hub), "config", "user.email", "ci@example.com"], check=True)
             subprocess.run(["git", "-C", str(fake_hub), "config", "user.name", "CI Bot"], check=True)
@@ -502,7 +513,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(fake_hub), "commit", "-q", "-m", "init: hub"], check=True)
             fake_base_sha = subprocess.check_output(["git", "-C", str(fake_hub), "rev-parse", "HEAD"], text=True).strip()
 
-            for t4_file in ("orchestrator/token.py", "risk/templates.json"):
+            for t4_file in ("risk/templates.json",):
                 res_t4 = t4_guard.evaluate_t4_guard({
                     "repo": "haigeerlab/autopilot-hub",
                     "pr_number": 999,

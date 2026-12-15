@@ -16,7 +16,6 @@ checks:
   quick: "bash scripts/validate.sh --quick"
 risk:
   T4:
-    - "orchestrator/token.py"
     - "risk/templates.json"
 release:
   mode: none
