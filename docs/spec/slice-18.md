@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `audit/` 合规监测模块已在 `autopilot v2` 收敛中移除。本文档仅作历史参考。
+
 # Spec：切片 18，合规监测（autopilot audit）
 
 > 2026-11-23，autopr-design。总账 `research/2026-11-18-自动PR系统设计/audit-spec.md`（用户已批准，原话"批准"；M1–M6 原话"按这样定"）。本文件随切片逐步补全。

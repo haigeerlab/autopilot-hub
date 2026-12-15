@@ -5,7 +5,7 @@
 ## 现行轻量流口径（WORKFLOW-LITE，2026-12-09 生效）
 
 - **低风险 PR 原生自动合并**：主干 Ruleset 仅要求 `CI required`（含必须 PR 合并）。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号或 hub T4 配置文件、且无需人工 UI 感官验收的常规 PR，开完 PR 后直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），不要求 `autopilot/verified` 必需检查。
-- **单人确定性发版**：插件发版优先使用 `orchestrator/cli.py solo-release`（模板 `plugin-solo`），经主干升版 PR 合入后本地执行全检、推 `v*` tag（由 `release-tag.yml` 建 Release）、三宿主安装验证与记录落盘。
+- **单人确定性发版**：插件发版通过 `plugins/autopilot/scripts/cli.py solo-release`（通用驱动为 `pipeline/drivers/plugin_driver.py`，兼容旧 `.github/autopr/interface.yml` 5+1 入口）执行，经主干升版 PR 合入后本地执行全检、推 `v*` tag（由 `release-tag.yml` 建 Release）、三宿主安装验证与记录落盘。
 - **下节历史长期授权**：仅适用于仍显式配置重型 `autopilot` 接管及 `autopilot/verified` 必需检查的旧仓库路线。
 
 ## 自动驾驶长期授权（用户 2026-11-26 批准）
@@ -47,44 +47,35 @@
 ## 职责边界
 
 ### 1. 只做的那一件事
-- 按批准的接管档位和非作者证据，替各插件仓库自动合并与发布。
-- 第二职责：插件开发规范的检查与体检。`rules/` 里的规范卡、`checkup/standard.py`、`docs/plugin-standard.md` 视为一个整体，不和自动接管的代码互相调用。出现下面任一情况就拆成单独仓库：有不走自动接管、只要规范检查的仓库要接入；一个月里因为规范改动单独升钉超过两次。
+- **治理配置、插件生命周期与 T4 硬门禁**：基于仓库 `.github/autopilot.yml`（或 `.gitlab/autopilot.yml`）及可选 `.agent/config.json`（`strict-min`），通过三宿主插件 `plugins/autopilot/`、T4 防自放权门禁（`rules/t4_guard.py`）、准入/降级护栏（`admission/`、`degrade/`、`risk/`）与通用发版驱动（`pipeline/drivers/plugin_driver.py`），统一管理仓库治理、本地校验与单人确定性发版。
+- **第二职责：插件开发规范的共享检查**：`rules/` 里的共享规则脚本与 `docs/plugin-standard.md` 视为一个整体，供各插件仓库 CI 调用；原 v1 本机编排引擎（`orchestrator/`）、合规审计（`audit/`）与独立体检命令（`checkup/cli.py`、`checkup/standard.py`）已在 v2 收敛（`aac7b97`）中退役。
 
 ### 2. 做什么
-自动合并与发布：
-- 风险分级：给每个 PR 定风险档并说明原因，T4 永远不由机器人合并。服务「AI 改了什么、能不能不经人合」的判断（已批自动接管方案）。
-- 准入判定：综合风险档、机器人接管评论、硬卡证据和降级状态，在 PR 上报告能否自动合并。服务各仓库在 GitHub 侧看清每个 PR 为什么合或不合。
-- 本机编排：以机器人身份在一次性克隆里跑检查、核对 spec-guard 的产物和验收，写证据评论，满足条件才合并。派给 delegate 的事由本插件定：老流程模块的最终验收审查，以及回归测试文档里要 AI 操作的用例。执行器不可用或任务失败时的处置也由本插件定：审查不可用或失败就停下、不合并；AI 操作用例不可用或解析不到结果就转成人工用例交你；不自动换执行器重试。结果记账：停顿写本机事件日志，用例结果写进验证报告和证据评论。服务「接管到合并」的模块不用你逐个点合并。
-- 合并前验证：新流程模块按回归测试文档执行用例（命令、脚本由本插件在一次性克隆里跑；人工用例在跟踪 issue 收你的原话；AI 操作用例交 delegate），意见合并后转成跟进 issue。「合并：自动」和人批的模块都照样跑：过风险预判、跑完仓库检查和合并前验证、写验证状态 `autopilot/verified`；人批的模块（模块合并不是 auto，或项目里一个 auto 模块都没有）到这一步交你合并（`orchestrator/flow.py:1277-1285`、:1341-1347、:1429-1437）。例外是 module-crew 合并第一段（batch）：人批模块仍在风险预判和仓库检查之前就停下交人（:1282、:1343），这时回归用例本插件不执行，由人或另一个会话按回归测试文档执行（module-crew 本地队列只跑项目的检查命令，见对照表 :76、:89）。本插件只写自己这一侧；本机合并队列跑什么检查归 module-crew。服务「按回归验收再合并」（开发流程改版需求）。
-- module-crew 合并第一段的远端合并：「合并：自动」的模块，由本插件把 module-crew 已在本机做好的合并提交推到远端分支、开 PR、打 PR 标签（`autopilot:authored`、`autopilot:auto-merged`）、合并。代码提交本身由开发会话和 module-crew 产生，本插件不做代码提交；版本 tag：自动发版（提前授权有效，或用户在发版跟踪 issue 里确认）由本插件用 App 身份推；人批发版仍由 module-crew 推版本标签后交本插件发布（C4a）。服务 module-crew 批量开发后的自动合入。
-- 降级与收窄：主干撤回、变红或标了回归时开降级 issue，并在一次性克隆里调 spec-guard 生成收窄变更、开 PR；PR 由你合并后才在 spec-guard 生效（改 `.agent/config.json` 是 T4）。打开了 `watchMainRed` 的仓库，主干测试失败由本机 watch 处理：先在本机记下「这个仓库已收紧」，开 PR 之前就停止为它打开自动合并（`orchestrator/watch.py:586-592`）；没打开的仓库照旧由降级 workflow 处理。非 spec-guard 仓库只在降级 issue 里提示人改 takeover.yml，本插件不改文件。服务「出了事自动收紧」。
-- 发布引擎与流水线模板：按仓库的流水线逐步发布，遇到要人的步骤停下等原话；hub 的上限文件强制压档。人批发版由 module-crew 或 spec-guard 的会话推版本标签后交给本插件；自动发版由本插件在授权核对后自己推版本标签。服务合并之后的发版、验证、安装、上线（已批方案 r3），以及别人接入时能插入或删掉自己的步骤。
-- 接管就绪体检：检查一个仓库能否安全打开自动接管（检查命令、分支保护、主干 CI、密钥扫描、令牌权限等），生成补丁草稿但不应用。服务开接管之前的准备。
-- 规则检查：不许净删测试断言、压制注释只减不增、提交说明用中文。它和规范卡同在 `rules/` 目录，但它是自动接管的护栏，拆仓时留在 hub。服务「AI 不能靠削弱检查让自己通过」。
-- 合规监测：对照登记的基线，查接管放宽、升钉变化、体检退化、流程审批是否由你本人，开违规 issue。服务「自动接管后有人回头看」。
-- 计数：自动合并次数、其中被撤回或返修的次数、执行器不可用造成的停顿。服务判断自动合并到底靠不靠谱。
-- 风险路径导出：把仓库的高风险路径交给 spec-guard 判定重要需求。服务 spec-guard 在开工前知道哪些路径高风险。
+治理内核与安全门禁：
+- **正交配置与严格取小**：`core/config.py` 解析 `.github/autopilot.yml` / `.gitlab/autopilot.yml`（支持单文件冷启动），存在 `.agent/config.json` 时按 `strict-min` 合并 `takeover`，并支持 5 槽位 `skills` 软路由与 `worktree` 隔离策略透出。
+- **三宿主插件与本地校验**：`plugins/autopilot/scripts/cli.py` 提供 `init` / `doctor` / `upgrade` / `sync-pin` / `teardown` / `verify` / `solo-release`（别名 `release`）/ `status`，由 `SessionStart` 钩子向 Claude Code、Codex 与 Antigravity 注入统一纪律（`plugins/autopilot/rules/AGENTS.md`）。
+- **风险分级与 T4 硬门禁**：`risk/tiers.py` 结合 `risk/templates.json` 与仓库配置判定 PR 风险档 T0–T4；`rules/t4_guard.py`（`.github/workflows/t4-guard.yml`）严格读取 `base_sha` 处配置，阻断未获有效人工审批或挂载 `auto-merge` 的 T4 PR。
+- **准入报告与降级开单**：`admission/decide.py` / `admission/gate.py`（`.github/workflows/admission.yml`）与 `degrade/run.py`（`.github/workflows/degrade.yml`）为接入方提供 PR 准入状态评估与事故降级 `autopilot:degrade` issue 管理。
+- **单人确定性插件发版**：`pipeline/solo.py` 路由至通用驱动 `pipeline/drivers/plugin_driver.py`，按仓库 `release` 契约串行执行校验、准备、推附注 tag、等待 Release、三宿主 CLI 安装验证与提醒，并兼容旧 `.github/autopr/interface.yml` 5+1 入口。
+- **纠错记录**：`correction/cli.py` 将同类错误记为仓库 `correction` issue，并在第 2 次出现时开晋升候选 issue。
 
 插件开发规范（第二职责）：
-- 规范卡检查：本机路径、密钥、版本一致、清单与元信息、workflow 权限、提交格式等，可选只报告或拦截。服务各插件仓库按同一份规范自查。
-- 规范体检项：对照规范逐项提醒，并核对各仓库钉的 hub 是否为目标版本。服务规范升版后各仓库知道差在哪。
-- 纠错沉淀：每次纠正记成一个 GitHub issue，同一类出现第二次时开「要不要变成规则」的候选 issue；产物是这些 issue，决定升级后另开 PR 把规则加进 `rules/`。归第二职责：拆仓时随规范一侧走。服务把反复出现的 AI 错误沉淀成规范或规则检查。
+- **规则与规范卡检查**：`rules/` 提供本机路径（`local_paths.py`）、密钥扫描（`no_secrets.py`）、版本一致（`version_consistency.py`）、标签规则（`release_tag.py`）、元信息 YAML 解析（`frontmatter.py`）、workflow 审计（`workflow_audit.py`）、Bash 3.2 兼容（`check_bash32.py`）、提交格式与中文（`commit_format.py`、`chinese_commit.py`）及压制注释预算（`suppression_budget.py`）。原机械断言计数脚本 `no_weakened_assertion.py` 已退役，改由槽位 3 `code-reviewer` 语义审查把关。
 
 ### 3. 不做什么
-- Spec、Plan、需求确认和技术方案批准的记录、回归测试文档的格式与解析、接管档位的存储与收窄规则：归 spec-guard。本插件只读它的输出，不自己算档位。批准本身永远是用户本人。
-- 本机合并队列、集成分支、人批模块的远端推送：归 module-crew。本插件只接「合并：自动」的那部分。
-- 审查者的自动选择与执行本身、执行器的报告格式：归 delegate。本插件只读结果、决定停或合。
-- 会话之间的消息与回复：归 agent-relay。
-- 经验与知识的沉淀和检索：归 kb。纠错沉淀只管「同类错误要不要变成规则」，不做知识库。
-- 规范正文的拍板：归用户（ecosystem-lead 起草）。本插件只实现检查，不自己改规范内容。
-- 非 spec-guard 仓库的自动合并：没有回归测试文档的仓库一律交人合并，本插件不另造一套验收标准。
+- Spec、Plan、需求确认、回归文档格式与多模块任务调度：归 `spec-guard` 与各自宿主工作流。本插件只读可选 `.agent/config.json` 权限上限，不反向侵入其它插件代码。
+- 代码审查执行本身与多后端调度：归 `delegate`（槽位 3 只读终检）。
+- 会话之间的消息与回复：归 `agent-relay`。
+- 经验与知识的沉淀和检索：归 `kb`。
+- 规范正文的拍板：归用户本人；本仓库只实现共享检查与文档同步。
 
 ### 4. 冻结的功能
-- npm、网站发布模板：被单用户、单台 Mac、组织名写死挡着；冻结期间只修缺陷；第一个外部仓库接入时解冻。
+- `pipeline/templates/` 中的 `npm.yml`、`site.yml` 等历史发布模板继续冻结，仅作历史兼容参考，不作为活跃发版入口。
 
 ### 5. 和邻居的接口
-- 提供给各插件仓库：三个可复用 workflow：`admission.yml`（准入）、`degrade.yml`（降级）、`rules.yml`（规则检查与规范卡检查都在这一个里）；CI 模板 `examples/caller-ci-standard.yml`，它按各仓库钉的 hub 提交检出 hub，直接运行 `rules/frontmatter.py`（规范 C7），所以这个脚本的命令行也算对外接口，改它按 H1 发升钉通知；规范体检命令（`checkup`，本机运行，按规范逐项体检并核对钉的 hub 是否为目标版本；各家说的「规范体检」就是它）；评论里的机器块（接管、证据、验证跟踪、跟进、降级）。
-- 提供给 spec-guard：风险路径清单文件；本机检查证据（`~/.autopilot/evidence/…`，格式版本见接口清单）。
-- 使用 spec-guard 的：模块进度视图（map_view）、回归测试文档视图（regressionView）、合并前验证报告的校验与记录、接管收窄入口（narrow）、最终验收记录与 reviewMark（batch 补验收时）、范围检查（scopeCheck，只用来写清停下的原因）。
-- 使用 module-crew 的：合并第一段出口 firstStage（`module-crew merge first-stage --json`）。
-- 使用 delegate 的：老流程模块的最终验收审查报告（由 spec-guard 记录）；执行通道 run（`--write --authorized-by`，授权文件由 hub 用 `cli.py authorize` 记录用户打开该仓库自动路时的原话），只用于合并前验证里执行方式为 ai-operate 的用例：每条用例一个一次性克隆、只跑一轮；delegate 不可用、要人回答或结果解析不到时，该用例转人工。
+- **提供给各插件仓库**：
+  - 四个可复用 workflow：`t4-guard.yml`（T4 防自放权护栏）、`rules.yml`（规则与规范卡检查）、`admission.yml`（准入报告）、`degrade.yml`（事故降级）；
+  - 调用示例模板：`examples/caller-t4-guard.yml`、`examples/caller-autopilot-rules.yml`、`examples/caller-ci-standard.yml`、`examples/caller-release-tag.yml`、`examples/caller-autopilot-degrade.yml`、`examples/caller-autopilot-admission.yml`；
+  - 插件 CLI 与共享检查脚本：`plugins/autopilot/scripts/cli.py`（`init` / `doctor` / `upgrade` / `sync-pin` / `teardown` / `verify` / `solo-release` / `status`）与 `rules/frontmatter.py`、`rules/release_tag.py` 等（改动上述接口须按规范 H1 通知升钉）；
+  - 发版契约：`release.mode: solo` / `release.driver: plugin`（由 `pipeline/drivers/plugin_driver.py` 驱动），兼容旧 `.github/autopr/interface.yml` 的 **5+1 入口**（`check` + `release_prepare`、`release_publish`、`install_local`、`verify_install`、`release_record`）。
+- **读取的外部输入**：可选读取 `.agent/config.json`（`takeover` 与 `moduleTakeover`），严格按 `strict-min` 只紧不松；不在任何环节写入或改写 `.agent/config.json`（除非显式执行 `teardown --purge-agent-config`）。

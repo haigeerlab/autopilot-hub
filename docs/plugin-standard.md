@@ -196,28 +196,13 @@
 - 规则：写清改了什么、怎么验证的、有什么风险。参考 spec-guard 的模板。
 - 为什么：审查者和 autopilot 都要从 PR 描述里找验证证据，没有固定位置就要翻整段对话。
 
-**F3 合并：轻量原生自动合并优先；重型自动路或 T4 按路由执行（提醒）**
-- 规则分三条路。
-  - **轻量原生自动合并路（现行默认，`WORKFLOW-LITE`）**：适用于主干已开启 `allow_auto_merge: true` 且仅卡 `CI required` 的仓库。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号且无需人工 UI 验收的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），由 GitHub 服务端全绿自动合并并删除分支；单人发版走 `solo-release`（`plugin-solo`）。
-  - **重型自动路（旧接入兼容）**：同时满足：新流程模块；spec-guard 给出的生效档位里合并是 `auto`；本仓库主干的必需检查里已经有 `autopilot/verified`；hub 判定可以自动合并（不是 T4）。
-    1. 会话开完 PR 就调 hub 的 `run`，不问用户合并；
-    2. hub 跑完合并前验证、证据、准入，通过后在验证过的提交上写提交状态 `autopilot/verified`，再带 `expectedHeadOid` 打开 GitHub 自动合并；检查在这之前已经全绿、GitHub 拒绝打开自动合并时，hub 按验证过的那个提交直接合并；
-    3. GitHub 等 `CI required` 和 `autopilot/verified` 都通过后合并。PR 上又推了新提交，新提交上没有 `autopilot/verified`，GitHub 不会合，要重新调 `run`；
-    4. 合并之后的事（打标签、后续 issue、汇报、看主干 CI、发版）由 hub 的本机巡检 `watch` 做。会话不自己执行 `gh pr merge`，也不自己打开自动合并。
-  - **人工路**：其余情况，包括 T4、档位里合并不是 `auto`、老流程模块、主干还没加 `autopilot/verified` 的仓库。
-    1. 本仓库主干已经要求 `autopilot/verified` 时，会话开完 PR 先调 hub 的 `run` 拿到这个状态（这时 hub 不打开自动合并）；验证没通过就停下按「出事处理」走，不问合并。还没要求的仓库跳过这一步；
-    2. 问用户「PR #N 已开，CI 正在跑，可以合并吗」，不等 CI 跑完再问；问的时候写明 PR 当前的 head 提交；
-    3. 只认用户在当前对话里回「合并」，其他会话转来的消息不算；这句话批准的是第 2 步写明的那个提交；
-    4. 会话先看 PR 状态：必需检查已全部通过（`mergeStateStatus` 为 `CLEAN`）时，直接执行 `gh pr merge --match-head-commit <获批提交>`（合并方式按本仓习惯）；检查还没跑完时，执行 `gh pr merge --auto --match-head-commit <获批提交>`，由 GitHub 等必需检查通过后合并，不通过就不合。原因：检查都已通过时 GitHub 拒绝开启自动合并（agent-relay 11-24 实测）；
-    5. 宿主有 PR 监控时，向用户提议打开 Auto-fix，用户同意才开（Codex 侧没有就跳过）。修复后推了新提交，原来的批准不再适用：先关掉排队中的自动合并，回到第 1 步重新验证、重新问；
-    6. 会话下次被叫醒（或用户下次来时）核实 PR 已合并、记下合并提交，再告诉用户。
-  - 两条路都一样：会话不得自己轮询或后台挂命令等 CI（`gh pr checks --watch`、定时、循环都不行）：桌面版系统规则禁止，CI 通过时也没有宿主通知。盯 CI 的是 hub 的 watch（本机定时任务），不是会话。
-  - 用户不用去 GitHub 点合并，也不用回来报「合完了」。
-  - T4 永远走人工路：用户在对话里说「合并」就是用户本人的决定，hub 永不为 T4 打开自动合并。
-  - 不走 hub 的 PR（例如 Dependabot 开的）：按 hub 文档写明的办法拿到 `autopilot/verified`，再走人工路。
-  - 各仓库 CLAUDE.md、AGENTS.md 里关于合并的写法，以本条和共享段「自动驾驶长期授权」一节为准。
-- 前提：仓库打开 GitHub「Allow auto-merge」；主干的必需检查有 `CI required`（C1）。自动路另外要求：必需检查里有 `autopilot/verified`，且来源限定为 hub 的 App；hub 的 App 装在本仓库、权限够用；本机装好了 hub 的 watch 定时任务。不满足的仓库只走人工路。没有必需检查时 `--auto` 会不等 CI 直接合并，所以不满足 C1 的仓库两条路都不开自动合并。
-- 为什么：用户已定「CI 和合并前验证都通过就自动合并，只有 T4 由用户合」（自动驾驶需求 R4）。合并在 GitHub 服务端完成，本机休眠、会话关掉都不影响；`autopilot/verified` 绑在具体提交上，保证合进去的就是验证过的那一版。
+**F3 合并：轻量原生自动合并优先；T4 由 `t4-guard` 硬阻断并走人工路（提醒）**
+- 规则分两条现行路线：
+  - **轻量原生自动合并路（现行默认，`WORKFLOW-LITE`）**：适用于主干已开启 `allow_auto_merge: true` 且仅卡 `CI required`（及 `t4-guard`）的仓库。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号或 T4 配置、且无需人工 UI 验收的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），由 GitHub 服务端全绿自动合并并删除分支；单人发版走 `plugins/autopilot/scripts/cli.py solo-release`（驱动为 `pipeline/drivers/plugin_driver.py`）。
+  - **T4 防自放权人工路（`t4-guard` 硬门禁）**：触及 `.github/workflows/`、发布/版本配置、权限令牌或仓库声明的 `risk.T4` 路径时，由 `.github/workflows/t4-guard.yml`（`rules/t4_guard.py`）发布 `action_required` / `failure` 门禁检查，禁止挂载 `auto-merge`。须由具备 `write`/`maintain`/`admin` 权限的维护者提交 `APPROVED` Review 或评论 `/t4-approve <base_ref>:<head_sha12>` 放行后，由用户在对话里确认合并（`strict-separation` 模式下仅认白名单非作者 `APPROVED` Review）。
+  - **注（v1 重型编排退役说明）**：v1.8 曾定义的 `orchestrator` + `watch` + `autopilot/verified` 自动路已随 v2 收敛（`aac7b97`）退役；仍保留 `admission.yml` 仅作可选 PR 状态报告，不再由本机巡检自动合并。
+- 前提：仓库打开 GitHub「Allow auto-merge」；主干保护设置 `CI required`（C1）及 `t4-guard`（建议设为必需检查）；不满足 C1 的仓库不开自动合并。
+- 为什么：低风险 PR 由原生 `CI required` 与槽位 3 只读终检保障，高风险 T4 改动由 `t4-guard` 与人工批准兜底，无需长期运行的本机 `watch` 轮询进程。
 
 ## G. 文档
 
@@ -233,17 +218,16 @@
 
 **H1 引用 hub 的版本统一升级（提醒）**
 - 规则：各仓库调用 hub 的地方，钉同一个目标基线提交。
-  - 目标基线记在 hub 根目录的 `standard-target.json`（字段 `hub_target`）。改它要走 hub PR，由用户合并。当前是 `b34560f`（2026-11-25 起）。
+  - 目标基线以 hub 根目录 [standard-target.json](../standard-target.json)（字段 `hub_target`）为准。改它要走 hub PR，由用户合并。
   - 以后升基线只改这个文件，规范正文不跟着改。
 - 只有 hub 改到以下几处时，才发「需要升钉」的通知，各仓库统一升级：
-  - `.github/workflows/`、`admission/`、`degrade/`、`rules/`；
-  - 共享检查代码；
-  - 体检项的配置格式。
+  - `.github/workflows/`、`admission/`、`degrade/`、`rules/`、`core/`、`adapters/`、`plugins/autopilot/`、`risk/`；
+  - 共享检查代码。
 - 为什么：各仓库钉在不同的 hub 版本上，同一条规则在不同仓库会得出不同结果。
 
-**H2 风险配置统一用 `.github/autopr/risk-tiers.yml`（提醒）**
-- 规则：`.json` 仍然兼容读取，但新仓库不要再用。
-- 为什么：两种格式并存，改风险规则要改两处，容易漏。kb-plugin 目前还是 `.json`。
+**H2 治理与风险配置统一用 `.github/autopilot.yml`（提醒）**
+- 规则：新仓库与迁移完成的仓库统一使用 `.github/autopilot.yml`（GitLab 仓库使用 `.gitlab/autopilot.yml`）；旧版 `.github/autopr/risk-tiers.{yml,json}` 仅作兼容回退，不应用于新接入。
+- 为什么：单文件正交配置同时承载 `takeover`、`t4_policy`、`checks`、`risk`、`release` 与 `skills`，避免旧多文件配置漂移。
 
 **H3 CI workflow 统一叫 `CI`（提醒）**
 - 为什么：autopilot 的降级流程按 workflow 名字触发，名字不统一就接不上。spec-guard 目前叫 `Validate`，autopilot-hub 叫小写的 `ci`。C1 升为卡后，这一条随 C1 一起检查。
@@ -297,41 +281,41 @@
 
 ## 附：条目与 hub 检查的对应表
 
-> 注意：hub 体检（`checkup/cli.py`）的检查项编号 C1–C14 和本规范的条目编号是两套编号，互不对应。下表左列是规范条目，右列是 hub 里执行它的代码。状态随 hub 的 PR 更新。
+> 注意：原 v1 体检命令（`checkup/cli.py` 与 `checkup/standard.py`）已在 v2 收敛（`aac7b97`）中退役，现行自动检查由 `rules/*.py`、`core/lifecycle.py`（`autopilot doctor`）及调用方 CI 模板承担。下表左列是规范条目，右列是 hub 里当前实际对应的实现或退役状态。
 
 | 条目 | 等级 | hub 里怎么查 | 状态 |
 | --- | --- | --- | --- |
-| A1 本机路径和用户名 | 卡 | `rules/local_paths.py`（PR 新增或改动的行，新文件查全文；本机运行时另查登录名） | 已写，影子运行中（检查 `autopilot/rule/local-paths`，不设为必需） |
-| A2 密钥 | 卡 | `rules/no_secrets.py`（模式清单第 1 版，只放行精确假值；不叫 `secrets.py`，免得作为脚本运行时遮住标准库的同名模块） | 已写，影子运行中（检查 `autopilot/rule/no-secrets`，不设为必需） |
-| A3 LICENSE 统一 MIT | 卡 | 体检项「规范A3」（`checkup/standard.py`：LICENSE 存在、MIT 全文、版权行，清单 license 字段） | 体检项已写；hub 自己已满足 |
-| B1 版本号一致 | 卡 | `rules/version_consistency.py`（PR 改到版本声明时，读 PR head 稀疏检出的清单，只当数据读） | 已写，影子运行中（检查 `autopilot/rule/version-consistency`） |
-| B5 标签规则 | 卡 | `rules/release_tag.py`（读标签所指提交里的版本声明，查附注标签、是否在远端默认分支上；发版命令调用，推送标签时由 `examples/caller-release-tag.yml` 调用） | 脚本与模板已写 |
-| C1 有 CI 且汇总检查 `CI required` 为必需 | 卡 | 各仓 CI 模板 `examples/caller-ci-standard.yml`（带汇总任务，无路径过滤）；体检新项（`CI` workflow 存在、主干保护要求 `CI required`） | 模板与体检项「规范C1」已写（读规则集与旧版保护两处的必需检查，要求只有 `CI required`）；hub 自己已满足 |
-| C7 插件清单与元信息 | 卡 | `claude plugin validate --strict`（模板钉 claude-code 版本；插件在仓库根目录的，对去掉根目录 CLAUDE.md、AGENTS.md 的 git archive 导出副本运行）＋ hub 脚本真正解析 frontmatter YAML：skill、agent 要 `name`、`description`，command 只要 `description`（名字取自文件名） | 模板与 `rules/frontmatter.py` 已写（hub 严格 YAML 子集解析器，只用标准库；`claude plugin validate --strict` 在 CI 模板里，钉 2.1.321） |
-| C8 workflow 安全审计 | 卡 | 本次 PR 新增或改动的 workflow：`rules/workflow_audit.py` 查顶层 `permissions: {}`、checkout `persist-credentials: false`（`true` 须同行注明原因）；zizmor 1.32.0（按哈希安装、离线、只报高危） | 已写，影子运行中（检查 `autopilot/rule/workflow-audit`、`autopilot/rule/zizmor`） |
-| F1 提交说明中文加类型前缀 | 卡 | `rules/commit_format.py`（只看第一行；两个以上父提交和标准 `Revert "…"` 放行；另有 `--message-file` 供 commit-msg 钩子用）。PR 标题和正文仍由 `rules/chinese_commit.py` 查，不算卡 | 已写，影子运行中（检查 `autopilot/rule/commit-format`） |
-| B2 统一发版命令 | 提醒 | 体检项「规范B2」统一发版命令 | 已写 |
-| B3 发版证据统一放 | 提醒 | 体检项「规范B3」发版证据统一放 | 已写 |
-| B4 CHANGELOG 统一格式 | 提醒 | 体检项「规范B4」CHANGELOG 统一格式 | 已写 |
-| C2 统一本地检查入口 | 提醒 | 体检项「规范C2」统一本地检查入口 | 已写 |
-| C3 临时 git 仓库关闭后台维护 | 提醒 | 体检项「规范C3」临时 git 仓库关闭后台维护 | 已写 |
-| C4 Python 3.9 兼容 | 提醒 | 体检项「规范C4」Python 3.9 与新版本兼容 | 已写 |
-| C5 Bash 3.2 兼容 | 提醒 | 体检项「规范C5」Bash 3.2 兼容（扫描 .sh，不扫描 workflow 的 run） | 已写 |
-| C6 Actions 引用钉完整 SHA | 提醒 | 体检项「规范C6」Actions 引用钉完整 SHA | 已写 |
-| C9 Dependabot 冷却 | 提醒 | 体检项「规范C9」Dependabot 只升级 Actions、冷却 7 天 | 已写 |
-| C10 CI 检查工作区干净 | 提醒 | 体检项「规范C10」CI 最后检查工作区干净 | 已写 |
-| D1 插件目录 | 提醒 | 体检项「规范D1」插件放在 plugins/<名>/（module-crew 为规范例外） | 已写 |
-| D2 插件清单 | 提醒 | 体检项「规范D2」Claude 和 Codex 必需清单（可选提示 `.antigravity-plugin/plugin.json`） | 已写 |
-| D3 统一命名 | 提醒 | 体检项「规范D3」测试文件统一命名 | 已写 |
-| E1 interface.json | 提醒 | 体检项「规范E1」interface.json 两段版本 | 已写 |
-| E2 按接口版本判断依赖 | 提醒 | — | 不做成体检项（行为规则） |
-| F2 PR 模板 | 提醒 | 体检项「规范F2」PR 模板 | 已写 |
-| F3 合并方式 | 提醒 | — | 不做成体检项（行为规则） |
-| G1 必备文档 | 提醒 | 体检项「规范G1」必备文档 | 已写 |
-| G2 共享段一致 | 提醒 | 体检项「规范G2」共享段一致 | 已写 |
-| H1 hub 引用统一 | 提醒 | 体检项「规范H1」引用 hub 的版本统一（目标取 hub 根目录 standard-target.json） | 已写 |
-| H2 风险配置用 yml | 提醒 | 体检项「规范H2」风险配置使用 yml | 已写 |
-| H3 CI workflow 名称 | 提醒 | 随体检项「规范C1」检查 CI workflow 名称 | 已写 |
-| H4 rules.json | 提醒 | 体检项「规范H4」rules.json 合法对象 | 已写 |
+| A1 本机路径和用户名 | 卡 | `rules/local_paths.py`（PR 新增或改动的行，新文件查全文；本机运行时另查登录名） | 已启用（`rules.yml` 发布 `autopilot/rule/local-paths`） |
+| A2 密钥 | 卡 | `rules/no_secrets.py`（模式清单固定且带版本，只放行精确假值；不叫 `secrets.py`） | 已启用（`rules.yml` 发布 `autopilot/rule/no-secrets`） |
+| A3 LICENSE 统一 MIT | 卡 | — | 原 `checkup/standard.py`「规范A3」已退役（各仓由仓库维护者与 CI 保持 MIT + `haigeerlab` 署名） |
+| B1 版本号一致 | 卡 | `rules/version_consistency.py`（PR 改到版本声明时，读 PR head 稀疏检出的 `.claude-plugin`/`.codex-plugin`/`.antigravity-plugin` 清单与 marketplace） | 已启用（`rules.yml` 发布 `autopilot/rule/version-consistency`） |
+| B5 标签规则 | 卡 | `rules/release_tag.py`（查附注标签、版本匹配与是否在远端默认分支上；`solo-release` 与 `examples/caller-release-tag.yml` 调用） | 已启用 |
+| C1 有 CI 且汇总检查 `CI required` 为必需 | 卡 | 各仓 CI 模板 `examples/caller-ci-standard.yml`（带汇总任务 `CI required`，无路径过滤） | 模板已提供；原 `checkup/standard.py`「规范C1」已退役 |
+| C7 插件清单与元信息 | 卡 | `claude plugin validate --strict`（`examples/caller-ci-standard.yml`）＋ `rules/frontmatter.py`（严格 YAML 子集解析器检查 skill/command/agent） | 已启用 |
+| C8 workflow 安全审计 | 卡 | `rules/workflow_audit.py`（顶层 `permissions: {}`、checkout `persist-credentials: false`）＋ zizmor 1.32.0（只报高危） | 已启用（`rules.yml` 发布 `autopilot/rule/workflow-audit`、`autopilot/rule/zizmor`） |
+| F1 提交说明中文加类型前缀 | 卡 | `rules/commit_format.py`（首行 `type(scope)!: 说明` 且含中文；另有 `rules/chinese_commit.py` 查 PR 标题/正文/提交） | 已启用（`rules.yml` 发布 `autopilot/rule/commit-format`、`autopilot/rule/chinese-commit`） |
+| B2 统一发版命令 | 提醒 | `pipeline/drivers/plugin_driver.py` 与 `pipeline/solo.py`（`.github/autopilot.yml` `release` 契约，兼容 `interface.yml` 5+1 入口） | 已迁移至 `solo-release`；原 `checkup/standard.py`「规范B2」已退役 |
+| B3 发版证据统一放 | 提醒 | — | 原 `checkup/standard.py`「规范B3」已退役（遵循文档约定） |
+| B4 CHANGELOG 统一格式 | 提醒 | — | 原 `checkup/standard.py`「规范B4」已退役（遵循 Keep a Changelog 约定） |
+| C2 统一本地检查入口 | 提醒 | `core/verify.py`（读取 `.github/autopilot.yml` `checks.full`/`quick`/`extra_verify` 串行校验） | `autopilot verify` 已启用；原 `checkup/standard.py`「规范C2」已退役 |
+| C3 临时 git 仓库关闭后台维护 | 提醒 | — | 原 `checkup/standard.py`「规范C3」已退役（遵循测试规范约定） |
+| C4 Python 3.9 兼容 | 提醒 | `examples/caller-ci-standard.yml`（macOS 系统 Python 3.9 + 3.13 矩阵） | CI 模板已覆盖；原 `checkup/standard.py`「规范C4」已退役 |
+| C5 Bash 3.2 兼容 | 提醒 | `rules/check_bash32.py`（静态扫描仓库 `.sh` 脚本与 Bash 4+ 语法） | 脚本已启用；原 `checkup/standard.py`「规范C5」已退役 |
+| C6 Actions 引用钉完整 SHA | 提醒 | `core/lifecycle.py`（`autopilot doctor` / `upgrade` / `sync-pin` 校验并升级 hub 调用方 40 位 SHA 钉刺） | Hub 钉刺由 `autopilot doctor` 检查；原 `checkup/standard.py`「规范C6」已退役 |
+| C9 Dependabot 冷却 | 提醒 | — | 原 `checkup/standard.py`「规范C9」已退役 |
+| C10 CI 检查工作区干净 | 提醒 | `examples/caller-ci-standard.yml`（测试后执行 `git diff --exit-code`） | CI 模板已覆盖；原 `checkup/standard.py`「规范C10」已退役 |
+| D1 插件目录 | 提醒 | `adapters/project/plugin.py`（`plugin` 模板适配 `plugins/<name>/`） | 原 `checkup/standard.py`「规范D1」已退役 |
+| D2 插件清单 | 提醒 | `rules/version_consistency.py` ＋ `pipeline/drivers/plugin_driver.py`（核对 `.claude-plugin`/`.codex-plugin`/`.antigravity-plugin` 清单） | 原 `checkup/standard.py`「规范D2」已退役 |
+| D3 统一命名 | 提醒 | — | 原 `checkup/standard.py`「规范D3」已退役 |
+| E1 interface.json | 提醒 | — | 原 `checkup/standard.py`「规范E1」已退役 |
+| E2 按接口版本判断依赖 | 提醒 | — | 行为规则，不设自动检查 |
+| F2 PR 模板 | 提醒 | — | 原 `checkup/standard.py`「规范F2」已退役 |
+| F3 合并方式 | 提醒 | `rules/t4_guard.py`（`.github/workflows/t4-guard.yml` 强制拦截未批或挂 `auto-merge` 的 T4 PR） | 已由 `WORKFLOW-LITE` + `t4-guard` 落地 |
+| G1 必备文档 | 提醒 | — | 原 `checkup/standard.py`「规范G1」已退役 |
+| G2 共享段一致 | 提醒 | `tests/test_shared_sections.py`（hub 本仓单测校验 `CLAUDE.md` 与 `AGENTS.md`） | 原 `checkup/standard.py`「规范G2」已退役 |
+| H1 hub 引用统一 | 提醒 | `core/lifecycle.py`（`autopilot doctor` 对照根目录 `standard-target.json` 检查调用方 40 位 SHA 钉刺） | 已由 `autopilot doctor` 承担 |
+| H2 治理与风险配置用 yml | 提醒 | `core/config.py` ＋ `core/lifecycle.py`（校验 `.github/autopilot.yml` / `.gitlab/autopilot.yml` 与遗留冲突） | 已由 `core/config.py` 与 `autopilot doctor` 承担 |
+| H3 CI workflow 名称 | 提醒 | — | 原 `checkup/standard.py`「规范C1/H3」已退役 |
+| H4 rules.json | 提醒 | `rules/chinese_commit.py`（可选读取 `.github/autopr/rules.json`） | 原 `checkup/standard.py`「规范H4」已退役 |
 
-各仓库接入方式：照 `examples/caller-ci-standard.yml` 写自己的 `CI` workflow（其中 `rules` 任务调用 hub 的规则 workflow，影子运行期 `mode: report`，开拦后改 `enforce`），由汇总任务 `CI required` 依赖全部任务；照 `examples/caller-release-tag.yml` 加推送标签检查；按 H1 钉 hub 的目标基线提交；用 `.github/autopr/rules.json` 声明启用哪些规则（H4）。落地先经过影子运行（只报告、不拦），用户看过结果后再逐仓开拦。
+各仓库接入方式：使用 `autopilot init`（`plugins/autopilot/scripts/cli.py init --confirm`）初始化 `.github/autopilot.yml` 与调用方 workflow（`t4-guard.yml`、`autopilot-rules.yml` 等），并参考 `examples/caller-ci-standard.yml`、`examples/caller-release-tag.yml`、`examples/caller-t4-guard.yml` 配置 `CI required` 与 `t4-guard`；日常用 `autopilot doctor` 对照 `standard-target.json` 核验钉刺与配置一致性。

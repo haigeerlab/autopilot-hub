@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `orchestrator/cli.py batch` 与 `orchestrator/batch.py` 已在 `autopilot v2` 收敛中移除。本文档仅作历史参考。
+
 # module-crew 合并第一段对接
 
 > 2026-11-22。来源：合并方案 Q9、mc-coord #22078/#22085、sg-coord #22088/#22098；用户原话「按这个做法派」。

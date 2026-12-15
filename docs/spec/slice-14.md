@@ -1,3 +1,6 @@
+> [!CAUTION]
+> **已退役 / 历史归档（v2 收敛 `aac7b97`）**：本规格对应的 `orchestrator/cli.py release` 与 `pipeline/engine.py` 已在 `autopilot v2` 收敛中移除，现行单人确定性发版请使用 `plugins/autopilot/scripts/cli.py solo-release`。本文档仅作历史参考。
+
 # Spec：切片 14，执行引擎（第三批）
 
 > 第三批规格（用户已批准，原话'批准'）的切片 14，对应假设 C1、C5、C7、C8。
