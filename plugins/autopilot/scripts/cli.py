@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_rel.add_argument("--wait-sec", type=int, default=600)
     sp_rel.add_argument("--confirm-file", help="auto-confirm 模式授权凭证文件")
     sp_rel.add_argument("--resume", action="store_true")
-    sp_rel.add_argument("--codex-marketplace", help="Codex 本地或 git marketplace 目录路径")
+    sp_rel.add_argument("--codex-marketplace", help="Codex marketplace 名称（不含路径分隔符）")
     sp_rel.add_argument("--json", action="store_true")
 
     sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover、skills 与策略摘要")
@@ -110,6 +110,16 @@ def main(argv: list[str] | None = None) -> int:
 
     a = p.parse_args(argv)
     t0 = time.monotonic()
+
+    confirm_guards = {
+        "init": ("confirm", "autopilot init: 写入配置与 workflow 需显式传入 --confirm"),
+        "sync-pin": ("execute", "autopilot sync-pin: 修改 workflow 钉刺需显式传入 --execute"),
+        "teardown": ("confirm", "autopilot teardown: 移除治理配置与 workflow 需显式传入 --confirm"),
+    }
+    guard = confirm_guards.get(a.cmd)
+    if guard is not None and not getattr(a, guard[0]):
+        print(guard[1], file=sys.stderr)
+        return 2
 
     if a.cmd == "verify":
         res, rc = run_verify(a.repo, quick=a.quick, execute=a.execute, capture_output=a.json)
