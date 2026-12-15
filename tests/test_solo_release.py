@@ -1,5 +1,6 @@
 """Tests for deterministic single-user `solo-release` runner and CLI integration."""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -11,7 +12,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from orchestrator import cli
 from pipeline.solo import (
     RELOAD_NOTICE,
     SoloReleaseError,
@@ -200,13 +200,20 @@ class SoloReleaseTest(unittest.TestCase):
                 load_steps(partial_root)
 
     def test_cli_solo_release_dry_run_json(self):
+        spec = importlib.util.spec_from_file_location(
+            "autopilot_plugin_cli_solo",
+            Path(__file__).resolve().parents[1] / "plugins" / "autopilot" / "scripts" / "cli.py",
+        )
+        assert spec is not None and spec.loader is not None
+        plugin_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin_cli)
         with tempfile.TemporaryDirectory() as tmp:
             root = make_repo(tmp)
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
-                code = cli.main([
-                    "solo-release", "--repo", "haigeerlab/example",
-                    "--version", "1.2.3", "--checkout", str(root), "--json",
+                code = plugin_cli.main([
+                    "solo-release", "--repo", str(root), "--repo-slug", "haigeerlab/example",
+                    "--version", "1.2.3", "--json",
                 ])
             self.assertEqual(code, 0)
             payload = json.loads(stdout.getvalue())
