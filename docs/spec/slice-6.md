@@ -38,11 +38,11 @@ python3 -B <hub>/correction/cli.py classes --repo <owner/name> [--json]
 
 | 规则 | 检查什么 | 只拦新增 | 报错里的"改成" |
 | --- | --- | --- | --- |
-| `no-weakened-assertion` | PR 的测试文件里，删除行中的断言标记多于新增行（复用切片 4 的判定） | 是（只看本 PR 补丁） | 保留原断言；行为确实要变，在 PR 写明原因并转交人审 |
+| `no-weakened-assertion`（已退役） | 曾用于统计测试补丁删增断言标记行数；因代码精简/退场高误报且已由槽位 3 `code-reviewer` 语义审查承担，已停止运行 | — | — |
 | `suppression-budget` | ① PR 里压制注释净增加；② 每个 `autopilot-allow` 豁免格式完整、没过期 | ① 是；② 全仓扫（过期就该失败） | `# autopilot-allow <规则>: <理由> until <YYYY-MM-DD> approved-by <人>` |
 | `chinese-commit` | PR 标题、正文和每个提交说明里有中文（`fix:`、`feat:` 这类前缀、路径、命令、代码标识符除外）；仓库显式声明对外开源英文的跳过 | 是（只看本 PR） | 用中文写清改了什么、为什么 |
 
-每条规则一个检查脚本，放在 hub 的 `rules/`；可复用 workflow `rules.yml` 依次跑三个，各出一条检查结果。
+`rules/` 中的规则检查经可复用 workflow `rules.yml` 依次运行，各自输出一条检查结果（`no-weakened-assertion` 已退役）。
 
 ## 4. 放在哪里
 

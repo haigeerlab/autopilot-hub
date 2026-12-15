@@ -13,7 +13,7 @@ Per file:
   only `<!-- spec-guard: ... -->` marker lines, are T1; content changes use ordinary rules.
 PR tier = highest file tier, then scale bumps (>N non-test lines +1, >M files +1,
 excluding spec/tasks/docs artifacts and capped at T3 — scale bumps never escalate
-non-T4 paths into T4); dependency files are at least T3. Capability map changes, unverified spec-guard content changes, net assertion deletions,
+non-T4 paths into T4); dependency files are at least T3. Capability map changes, unverified spec-guard content changes,
 net new suppressions, and unreadable patches that prevent these checks require a human without
 changing the tier.
 T0-T2 are eligible for auto-merge when no human approval is required; T4 sets stop.
@@ -273,22 +273,12 @@ def classify(files, templates, config=None, verified=()):
         tier = "T3"
         reasons.append(f"改了依赖文件 {', '.join(deps)}，至少 T3")
 
-    weakened, missing_patches = [], []
-    for f in files:
-        patch = f.get("patch")
-        if is_test(f["filename"]):
-            if patch is None:
-                if (f.get("deletions") or 0) > 0:
-                    missing_patches.append(f["filename"])
-                continue
-            removed, added = changed_lines(patch)
-            mk = templates["assertion_markers"]
-            if count_markers(removed, mk) > count_markers(added, mk):
-                weakened.append(f["filename"])
-        elif patch is None and ((f.get("additions") or 0) > 0):
-            missing_patches.append(f["filename"])
-    if weakened:
-        human_reasons.append("删除或削弱了测试断言：" + "、".join(weakened))
+    missing_patches = [
+        f["filename"]
+        for f in files
+        if not is_test(f["filename"]) and not is_prose(templates, f["filename"])
+        and f.get("patch") is None and ((f.get("additions") or 0) > 0)
+    ]
 
     removed_all, added_all = [], []
     for f in files:
