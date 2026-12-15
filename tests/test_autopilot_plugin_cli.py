@@ -357,7 +357,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
         self.assertEqual(version_consistency.check(str(ROOT)), [])
         self.assertEqual(frontmatter.check(str(ROOT)), [])
         exposed_skills = {p.name for p in (ROOT / "plugins" / "autopilot" / "skills").iterdir() if p.is_dir()}
-        self.assertEqual(exposed_skills, {"autopilot-doctor", "autopilot-init", "autopilot-teardown"})
+        self.assertEqual(exposed_skills, {"autopilot-ops"})
         self.assertTrue((ROOT / "plugins" / "autopilot" / "references" / "maintainer-ops.md").is_file())
 
     def test_hub_self_doctor_and_codex_hook_approval_states(self):
