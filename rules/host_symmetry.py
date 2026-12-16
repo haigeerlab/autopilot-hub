@@ -72,6 +72,7 @@ def _check_manifests(root: str, changed_norm: set[str] | None) -> list[str]:
         return []
 
     errors: list[str] = []
+    scoped_keys: set[str] = set(plugins)
     for name in plugins:
         pdir = os.path.join(root, "plugins", name)
         missing = [rel for rel in MANIFESTS if not os.path.isfile(os.path.join(pdir, rel))]
@@ -90,13 +91,24 @@ def _check_manifests(root: str, changed_norm: set[str] | None) -> list[str]:
                 continue
             if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"].strip():
                 names_seen[rel] = data["name"].strip()
+        scoped_keys.update(names_seen.values())
         if len(set(names_seen.values())) > 1:
             detail = "；".join(f"{k}={v}" for k, v in sorted(names_seen.items()))
             errors.append(f"插件 {name} 三宿主清单 name 不一致：{detail}")
 
     found_versions, problems = vc.collect(root)
-    errors.extend(problems)
-    for plugin_key, places in sorted(found_versions.items()):
+    if check_all:
+        errors.extend(problems)
+        items = sorted(found_versions.items())
+    else:
+        prefixes = tuple(f"plugins/{d}/" for d in plugins)
+        errors.extend(prob for prob in problems if prob.startswith(prefixes))
+        items = [
+            (plugin_key, places)
+            for plugin_key, places in sorted(found_versions.items())
+            if plugin_key in scoped_keys or any(w.startswith(prefixes) for w, _ in places)
+        ]
+    for plugin_key, places in items:
         if len({json.dumps(v) for _, v in places}) > 1:
             errors.append(f"插件 {plugin_key} 的版本号不一致：" + "；".join(f"{w} = {v}" for w, v in places))
     return errors

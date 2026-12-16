@@ -399,6 +399,23 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
             self.assertEqual(hs.check(str(r_miss), changed=["README.md"]), [])
             self.assertTrue(hs.check(str(r_miss), changed=["plugins/demo/scripts/cli.py"]))
 
+            # 4b) --changed-files scopes version/problem checks to touched plugins unless marketplace/full
+            r_multi = t / "multi"
+            _write_three_manifests(r_multi, "alpha", version="0.1.0")
+            _write_three_manifests(r_multi, "beta", version="0.1.0")
+            _write(r_multi, "plugins/beta/.codex-plugin/plugin.json", '{"name": "beta", "version": "0.2.0"}')
+            _write(r_multi, "plugins/gamma/.codex-plugin/plugin.json", "{bad")
+            self.assertEqual(hs.check(str(r_multi), changed=["plugins/alpha/scripts/cli.py"]), [])
+            errs_beta = hs.check(str(r_multi), changed=["plugins/beta/scripts/cli.py"])
+            self.assertTrue(any("beta" in e and "版本" in e for e in errs_beta), errs_beta)
+            self.assertFalse(any("gamma" in e for e in errs_beta), errs_beta)
+            errs_mkt = hs.check(str(r_multi), changed=[".claude-plugin/marketplace.json"])
+            self.assertTrue(any("beta" in e for e in errs_mkt), errs_mkt)
+            self.assertTrue(any("gamma" in e for e in errs_mkt), errs_mkt)
+            errs_full = hs.check(str(r_multi))
+            self.assertTrue(any("beta" in e for e in errs_full), errs_full)
+            self.assertTrue(any("gamma" in e for e in errs_full), errs_full)
+
             # 5) Host-specific backticked tool token without multi-host routing + degradation -> fail
             r_tok_bad = t / "tok_bad"
             _write_three_manifests(r_tok_bad, "demo")
