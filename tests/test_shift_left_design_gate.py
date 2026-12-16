@@ -451,6 +451,12 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
             "kb:save",
             "禁止自动",
             "仅限本地对话",
+            "调试熔断",
+            "连修 2 次失败",
+            "底层前提",
+            "提交前去油",
+            "复核本次 Diff",
+            "严禁借去油删减",
         ):
             self.assertIn(token, rules_text)
 
@@ -476,6 +482,13 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
             "有干货态",
             "干净默认态",
             "KB 联动",
+            "调试二连败熔断",
+            "提交前去油",
+            "Deslop",
+            "最小只读验证",
+            "孤儿包装抽象",
+            "正常业务防御",
+            "重跑对应校验",
         ):
             self.assertIn(token, ops_text)
 
