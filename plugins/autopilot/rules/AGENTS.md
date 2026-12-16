@@ -11,10 +11,11 @@ autopilot-protocol: v2
 5. **多会话 Worktree 防踩踏**：优先使用宿主原生 worktree（已在 linked worktree 内直接开发，严禁套娃）；无原生能力的宿主按本机仓外 `.worktrees/<repo>/<branch>` 隔离；合入后 `pull` 与 `solo-release` 回主目录 `main` 并清理已合 worktree（`git worktree remove` + `prune`）。
 6. **PR 后 CI 闭环观测与自愈**：新建 PR 或向 PR 分支追加推送后（含 `--auto` 与 T4），具备会话内非阻塞观测工具的宿主（AGY `schedule` / Claude `CronCreate`·`Monitor`）须立即建有限次定时观测（严禁 `sleep` / `gh pr checks --watch` 阻塞轮询），无会话内定时工具宿主（如 Codex CLI）须明示无法自动盯 CI；全绿/合入即取消定时并同步主目录 `main`、清理已合分支/worktree，T4 停在人工确认；遇 `BEHIND`/`DIRTY`/阻塞卡顿须先同步基线或消除卡点，Runner 偶发中断最多重跑 1 次，代码缺陷经全检同分支自愈重挂定时；触及 T4、改断言、根因不明、他方冲突或同一 PR 自愈达 2 轮熔断即停下汇报（细则见 `references/maintainer-ops.md`）。
 
-## 5 条工程纪律
+## 工程纪律
 
 7. **专项验证**：`bugfix` 交 4 段因果链；`refactor` 先锁行为基线；`optimization` 交同条件 Before vs After 量化对比；`engineering` 测正反双链路。
 8. **证据防伪**：严格区分 `PASS` / `BLOCKED` / `SKIPPED` / `N/A`，严禁把未执行或纯 Mock 报成 `PASS`，严禁弱化断言。
 9. **偏差刹车**：遇必须改公共契约、核心架构、重依赖或 T4 路径时暂停全速，口头回退向人确认。
 10. **UI 诚实**：涉 UI 改动附同条件前后实拍与零报错；遇 SSO 或无推流源显式标注待复核边界，严禁拿旧图冒充。
 11. **设计前置门禁与 CONSTRAINTS.md**：极小明确修补直接干；凡涉新需求、改行为/契约/规则、跨文件重构或存在未明说关键假设，动码前必走 4 步门禁（按需 `interview-me` 澄清 → 3~5 行目标/不做/验收复述 → 输出《反方审视》并核销本仓 `CONSTRAINTS.md`，中大/架构变更派全新上下文只读子代理做 30 秒方案红队 → 踩坑规律机械化进 Lint 并从文字清单出栈；细则见 `references/maintainer-ops.md`）。
+12. **收尾知识与规则回流**：大需求/跨模块改造或发生真实摩擦（红队/终检阻断、CI 返工、人工纠偏）时，在最终交付末尾附《知识与规则回流》栏（顺滑小活直接省略）：显式播报 `kb:ask` 复用与 `kb:save` 沉淀建议（默认「无」即健康态，严禁灌水），并做 `CONSTRAINTS.md` 增/出栈双向轻提醒；**禁止自动修改 `CONSTRAINTS.md` 或自动写入 `kb`**，须由人拍板，且该栏**仅限本地对话**、严禁写入公开 PR 或提交说明（细则见 `references/maintainer-ops.md`）。
