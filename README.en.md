@@ -2,44 +2,34 @@
 
 [中文](README.md)
 
-Central repository for haigeerlab's `autopilot v2` automated governance system, following the **Policy in Plugin, Config in Repo, Guard in GitHub/GitLab** architecture. It maintains the three-host plugin bundle, orthogonal config kernel, T4 anti-self-escalation CI guard, deterministic plugin release driver, and shared plugin-standard checks, all pinned by downstream repositories via 40-character commit SHAs.
+**Bring one repository config file and one lightweight plugin to enforce consistent engineering guardrails and PR protection across Claude Code, Codex, and Antigravity (AGY).** Built on the **Policy in Plugin, Config in Repo, Guard in GitHub/GitLab** model: workflow discipline injects on demand per session, while high-risk changes are blocked by remote CI until human approval—with zero code lock-in and standalone installation.
 
-- Plugin development standard: [docs/plugin-standard.md](docs/plugin-standard.md) (in Chinese)
-- Authorization & responsibility boundaries: [docs/boundaries-and-auth.md](docs/boundaries-and-auth.md) (in Chinese)
-- Legacy & retirement boundaries: [docs/legacy-boundaries.md](docs/legacy-boundaries.md) (in Chinese)
+## Good fit vs. not needed
 
-## Core Architecture & Capabilities
+- **Good fit**: Application repositories (`frontend` / `service`) or plugin repositories (`plugin`) seeking single-file `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) cold start for `CONSTRAINTS.md` autonomy boundaries, a 4-step pre-design gate, two-strike debugging circuit breaking, pre-commit diff de-slopping, non-blocking PR CI loops, and the `t4-guard` anti-self-escalation gate.
+- **Not needed**: One-off scratch scripts or folders that do not use GitHub/GitLab PR checks or cross-host workflow rules.
+- **Standalone ready**: Works out of the box on its own; `spec-guard`, `kb`, and `delegate` are completely optional add-ons.
 
-### 1. Single-File Governance & `strict-min` Merging (`core/config.py`)
-- **Single-file cold start**: Repositories activate simply by having `.github/autopilot.yml` (or `.gitlab/autopilot.yml`, which locks `merge: human` in v2) with `enabled != false`, without requiring `.agent/config.json`. [Spec](spec/autopilot-config-v2.md)
-- **`strict-min` tightening**: When `.agent/config.json` (`takeover` / `moduleTakeover`) is also present, effective permissions take the stricter bound of both sources and fail closed to human approval on invalid config or unspecified modules.
-- **v2.1 minimal extensions**: Adds a 5-slot `skills` soft-routing table (guarded by `trustedRepos` + `origin/HEAD` three-tier trust verification), `checks.extra_verify[]`, and linked-worktree isolation policy reporting. [Spec](spec/autopilot-extensible-v21.md)
+## Core guardrails out of the box
 
-### 2. Three-Host Plugin & Lifecycle CLI (`plugins/autopilot/`)
-[`plugins/autopilot/`](plugins/autopilot/.claude-plugin/plugin.json) packages the standalone plugin for Claude Code, Codex, and Antigravity (AGY) with an embedded `runtime/` requiring zero external checkouts:
-- **`SessionStart` context injection**: Activates only when governance config exists and `enabled != false`, emitting a `<= 320`-byte pure-ASCII context pointing to the single-source discipline rules [`plugins/autopilot/rules/AGENTS.md`](plugins/autopilot/rules/AGENTS.md).
-- **Plugin skills**: Cover day-to-day governance operations such as initialization, environment diagnostics, and teardown.
-- **Plugin CLI (`plugins/autopilot/scripts/cli.py`)** ([Spec](spec/autopilot-plugin-cli.md)):
-  - `init`: Writes governance YAML and caller workflows for `plugin` / `frontend` / `service` templates;
-  - `doctor`: Audits governance config, 40-char Hub SHA pins across caller workflows, and host hook state;
-  - `upgrade` / `sync-pin`: Previews or atomically updates 40-char Hub SHA pins across caller workflows against [standard-target.json](standard-target.json);
-  - `teardown`: Removes managed governance config and workflows while preserving `.agent/config.json` by default;
-  - `verify`: Read-only `--dry-run` plan by default; explicit `--execute` runs `checks.full` -> `extra_verify` sequentially;
-  - `status`: Reports effective `takeover`, `skills`, and `worktree` summary;
-  - `solo-release` (alias `release`): Runs the deterministic single-user plugin release pipeline.
+1. **Single-file cold start + `strict-min`**: Activates from `.github/autopilot.yml` alone; when `.agent/config.json` is also present, `strict-min` enforces the stricter bound and fails closed to human approval on invalid config.
+2. **4-step pre-design gate & `CONSTRAINTS.md`**: Non-trivial features, behavior changes, or cross-file refactors pass requirement clarification, a 3–5 line goal/non-goal/verification restatement, a devil's-advocate review against `CONSTRAINTS.md` (capped at 15 rules / 40 lines), and a read-only design red-team for major changes.
+3. **Two-strike debugging break & Diff de-slop**: Stops after two failed attempts on the same hypothesis to run a minimal falsifying test; audits diffs before commit to strip redundant comments, leftovers, orphan abstractions, and speculative guards before re-running checks.
+4. **Non-blocking PR CI loop + `t4-guard`**: Low-risk PRs passing local validation and Slot 3 review attach `gh pr merge --auto --squash --delete-branch` with scheduled polling; changes touching `.github/workflows/`, release configs, or credentials are blocked at `base_sha` by `t4-guard` until human `/t4-approve` or review approval.
 
-### 3. GitHub Hard Gate & Shared Rules (`rules/` & `.github/workflows/`)
-- **T4 anti-self-escalation guard (`t4-guard`)**: [`rules/t4_guard.py`](rules/t4_guard.py) and reusable workflow [`.github/workflows/t4-guard.yml`](.github/workflows/t4-guard.yml) ([caller example](examples/caller-t4-guard.yml)) evaluate `base_sha` governance config without running PR code, blocking unapproved T4 PRs or T4 PRs with `auto-merge` queued under `anti-mistake` (`/t4-approve <base_ref>:<head_sha12>` or maintainer `APPROVED` review) and `strict-separation` modes. [Spec](spec/t4-guard.md)
-- **Shared rules & standard cards (`rules.yml`)**: [`.github/workflows/rules.yml`](.github/workflows/rules.yml) ([caller example](examples/caller-autopilot-rules.yml)) runs `local_paths.py`, `no_secrets.py`, `version_consistency.py`, `commit_format.py`, `chinese_commit.py`, `suppression_budget.py`, `workflow_audit.py`, and `zizmor`; companion scripts include `release_tag.py` ([caller example](examples/caller-release-tag.yml)), `frontmatter.py`, `check_bash32.py`, and [examples/caller-ci-standard.yml](examples/caller-ci-standard.yml).
-- **Risk tiers, admission & degrade**: Retains [`risk/tiers.py`](risk/tiers.py) ([Slice 4](docs/spec/slice-4.md)), [`admission/`](admission/decide.py) ([Slice 7](docs/spec/slice-7.md)), [`degrade/`](degrade/run.py) ([Slice 2](docs/spec/slice-2.md)), and [`correction/cli.py`](correction/cli.py) ([Slice 6](docs/spec/slice-6.md)).
+## Installation across hosts
 
-### 4. Deterministic `solo-release` & `WORKFLOW-LITE`
-- **Generic plugin release driver**: `plugins/autopilot/scripts/cli.py solo-release` delegates to [`pipeline/drivers/plugin_driver.py`](pipeline/drivers/plugin_driver.py) ([Spec](spec/plugin-release-driver.md)) for preflight, preparation, annotated tag push, Release wait, and explicit CLI installation verification across all three hosts, with fallback to legacy `.github/autopr/interface.yml` 5+1 entries in [`pipeline/solo.py`](pipeline/solo.py). See [plugins/autopilot/references/maintainer-ops.md](plugins/autopilot/references/maintainer-ops.md) for maintainer operations.
-- **`WORKFLOW-LITE` merge flow**: Low-risk PRs passing full local checks and independent Slot 3 read-only review (0 blocking) merge via native `gh pr merge <PR#> --auto --squash --delete-branch`; T4 changes touching `.github/workflows/`, release/versioning, permissions/tokens, or `risk.T4` paths are gated by `t4-guard` and require human approval.
+| Claude Code | Codex | Antigravity (AGY) |
+|---|---|---|
+| `claude plugin marketplace add haigeerlab/autopilot-hub` | `codex plugin marketplace add haigeerlab/autopilot-hub` | `agy plugin install <local-clone>/plugins/autopilot` |
+| `claude plugin install autopilot@autopilot-marketplace` | `codex plugin add autopilot@autopilot-marketplace` | Or link/copy `plugins/autopilot` to `~/.gemini/config/plugins/autopilot` |
+| Open a new session to inject policy when `.github/autopilot.yml` is present | Tracks `main` by default (no `v*` release tags exist yet; pin a 40-char commit SHA if needed); reopen session | Natively loads `.antigravity-plugin/plugin.json`, `skills/`, and `hooks.json`; reopen session |
 
-## Quick Start
+> Once installed, say "**Use `autopilot-ops` to initialize autopilot governance in this repository**" in any session to trigger `init`, `doctor`, or `teardown` interactively.
 
-Initialize and inspect a target repository using the plugin CLI (`--confirm` is required to write files):
+## 1-minute cold start (3 steps)
+
+Run from the root of a target repository (`--confirm` is required to write files; `<plugin-root>` is the installed `plugins/autopilot` directory):
 
 ```sh
 python3 -B <plugin-root>/scripts/cli.py init --repo . --confirm --json
@@ -47,18 +37,108 @@ python3 -B <plugin-root>/scripts/cli.py doctor --repo . --json
 python3 -B <plugin-root>/scripts/cli.py status --repo . --json
 ```
 
-Run validation suites locally:
+Below is the `.github/autopilot.yml` generated by `cli.py init --template service` and an excerpt of `status --json`:
 
-```sh
-bash scripts/validate.sh --quick   # Quick test selection for active changes
-bash scripts/validate.sh           # Full suite before merge
+```yaml
+# .github/autopilot.yml (generated by cli.py init --template service)
+version: 1
+enabled: true
+profile: lite
+forge: github
+template: service
+takeover:
+  design: reviewer
+  merge: auto
+  release: auto-confirm
+t4_policy:
+  mode: anti-mistake
+  allowed_approvers: []
+checks:
+  full: "pytest"
+  quick: "pytest -q"
+release:
+  mode: none
+  driver: custom
 ```
 
-## Constraints & Compatibility
+```json
+{
+  "ok": true,
+  "command": "status",
+  "enabled": true,
+  "forge": "github",
+  "template": "service",
+  "profile": "lite",
+  "worktreeMode": "on-conflict",
+  "t4_policy": { "mode": "anti-mistake", "allowed_approvers": [] },
+  "takeover": { "design": "reviewer", "merge": "auto", "release": "auto-confirm" },
+  "summary": "autopilot status: active (github/lite/service), effective=reviewer/auto/auto-confirm, skillsTrusted=True"
+}
+```
 
-- Python 3.9+ standard library only (compatible with macOS `/usr/bin/python3`) and Bash 3.2; zero runtime third-party dependencies.
-- Public repository: never commit machine-local paths, usernames, or plaintext credentials; downstream callers pin this repository by 40-char commit SHA.
-- Legacy v1 local orchestration and standalone checkup engines have been retired in the v2 convergence (see [docs/legacy-boundaries.md](docs/legacy-boundaries.md) and [CHANGELOG.md](CHANGELOG.md)); see [spec/CAPABILITY-MAP.md](spec/CAPABILITY-MAP.md) for the active capability map.
+At session start, the plugin activates only when a governance file exists and `enabled != false`, injecting `<= 320` bytes of pure ASCII context pointing to [`plugins/autopilot/rules/AGENTS.md`](plugins/autopilot/rules/AGENTS.md). Unconfigured repositories stay silent.
+
+### Project templates at a glance
+
+| Template | Best for | Default rules & checks |
+|---|---|---|
+| `service` | Backend services, CLIs, Python/Go/Node repos | `.github/autopilot.yml` + `t4-guard` + `rules` (local paths, secrets, suppression budget) |
+| `frontend` | Web and client UI applications | Adds before/after UI capture and zero-console-error verification rules |
+| `plugin` | Multi-host plugins (Claude / Codex / AGY) | Adds three-host manifest parity, Bash 3.2, and version-consistency card checks |
+
+## High-frequency commands & guards
+
+| Entry point | Purpose | Typical usage |
+|---|---|---|
+| `cli.py init` | Write `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) and caller workflows | `--template plugin\|frontend\|service --confirm` |
+| `cli.py doctor` | Audit config validity, 40-char Hub SHA pins, and host hook state | `doctor --repo . --json` |
+| `cli.py status` | Show effective `takeover`, `skills` routing, and worktree policy | `status --repo . [--module <id>] --json` |
+| `cli.py verify` | Read-only `--dry-run` plan by default; `--execute` runs checks sequentially | `verify --repo . --execute --json` |
+| `cli.py sync-pin` / `upgrade` | Preview or atomically update 40-char Hub SHA pins in caller workflows | Syncs against [standard-target.json](standard-target.json) |
+| `cli.py teardown` | Remove managed governance YAML and workflows (keeps `.agent/config.json`) | `teardown --repo . --confirm` |
+| `cli.py solo-release` | Deterministic single-user plugin release driver (preflight, tag, Release, 3-host check) | See [maintainer-ops.md](plugins/autopilot/references/maintainer-ops.md) |
+| [`.github/workflows/t4-guard.yml`](.github/workflows/t4-guard.yml) | Read `base_sha` config to block unapproved T4 PRs or T4 `auto-merge` | Caller example: [caller-t4-guard.yml](examples/caller-t4-guard.yml) |
+| [`.github/workflows/rules.yml`](.github/workflows/rules.yml) | Shared card checks (local paths, secrets, version parity, commit rules, zizmor) | Caller example: [caller-autopilot-rules.yml](examples/caller-autopilot-rules.yml) |
+
+## Position in the haigeerlab AI Harness
+
+`autopilot-hub` acts as the governance core of the haigeerlab AI Engineering Harness. Each of the 5 active repositories can be installed independently and combined across 5 loosely coupled slots:
+
+```mermaid
+flowchart LR
+  S0["Slot 0 · Discovery<br/>kb (past pitfalls and ADRs)"] --> S1["Slot 1 · Design Gate<br/>autopilot 4-step gate<br/>(add spec-guard for large repos)"]
+  S1 --> S2["Slot 2 · Execution<br/>Host engine + 2-strike break"]
+  S2 --> S3["Slot 3 · Red-Line Audit<br/>Diff de-slop + delegate cross-vendor review"]
+  S3 --> S4["Slot 4 · Ship and Capture<br/>PR loop / solo-release / kb:save"]
+  Side["Optional Flank · Local Relay<br/>agent-relay (standalone)"] -. Local multi-session only .- S2
+```
+
+### Recommended combinations by scenario
+
+| Scenario | Recommended plugins | How they work together |
+|---|---|---|
+| **Bug fix / small patch** | `autopilot` only | Skips heavy ceremony; enforces 2-strike debugging break, de-slop, and PR checks |
+| **Feature in existing repo** | `autopilot` + `delegate` (optional `kb`) | `autopilot` handles gates and CI, `delegate` performs cross-vendor review, `kb` recalls pitfalls |
+| **Cross-file refactor** | `autopilot` + `delegate` + `kb` | `/kb:ask` before starting, red-team design review, post-refactor audit, and `/kb:save` |
+| **Greenfield multi-module project** | `autopilot` + `spec-guard` + `delegate` + `kb` | `spec-guard` isolates per-module `spec/<id>.md` and `tasks/<id>/` while `autopilot` governs slots without duplicate prompts |
+
+### Ecosystem repositories
+
+- **[autopilot-hub](https://github.com/haigeerlab/autopilot-hub)** (this repo · core): Three-host governance plugin, `t4-guard`, shared CI rules, and `solo-release`.
+- **[kb-plugin](https://github.com/haigeerlab/kb-plugin)** (Slots 0 / 4): Single-user local knowledge base (`/kb:ask`, `/kb:save`, `/kb:compile`, `/kb:lint`) with read-only `delegate` feedback collection.
+- **[delegate-plugin](https://github.com/haigeerlab/delegate-plugin)** (Slot 3): Cross-backend read-only review (Codex / Claude Code / AGY) and explicitly authorized task delegation.
+- **[spec-guard-plugin](https://github.com/haigeerlab/spec-guard-plugin)** (Slot 1 extension): Multi-module capability map, isolated specs/plans, and non-blocking `lite` tracking alongside `agent-skills`.
+- **[agent-relay](https://github.com/haigeerlab/agent-relay)** (low-frequency frozen · optional): Single-Mac cross-host session mailbox and `agent-relay memo` local notebook.
+- **Archived repositories** (historical reference only): [module-crew](https://github.com/haigeerlab/module-crew) (frozen archive) and `session-protocol` (local wire-contract archive).
+
+## Further documentation & constraints
+
+- **Architecture & standards**: [Authorization & boundaries](docs/boundaries-and-auth.md) · [Plugin standard](docs/plugin-standard.md) · [Legacy boundaries](docs/legacy-boundaries.md) · [Maintainer release guide](plugins/autopilot/references/maintainer-ops.md) (in Chinese)
+- **Reusable workflow examples**: [caller-t4-guard.yml](examples/caller-t4-guard.yml) · [caller-autopilot-rules.yml](examples/caller-autopilot-rules.yml) · [caller-release-tag.yml](examples/caller-release-tag.yml) · [caller-ci-standard.yml](examples/caller-ci-standard.yml)
+- **Compatibility**: Python 3.9+ standard library only (compatible with macOS `/usr/bin/python3`) and Bash 3.2; zero third-party dependencies. Run `bash scripts/validate.sh --quick` during edits and `bash scripts/validate.sh` before merge.
+- **Changelog & policy**: [CHANGELOG.md](CHANGELOG.md) · [Plugin rules](plugins/autopilot/rules/AGENTS.md)
+
+> **Reader scope note**: End users only need this page and `docs/`; `spec/`, `docs/spec/`, `docs/archive/`, and `tasks/` are internal development specs and historical archives.
 
 ## License
 
