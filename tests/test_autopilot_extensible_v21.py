@@ -866,6 +866,7 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
             "T4",
             "SSO",
             "schedule",
+            "CronCreate",
             "gh pr checks --watch",
             "BEHIND",
             "DIRTY",
@@ -881,6 +882,9 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
             "gh run rerun",
             "gh pr update-branch",
             "MaxIterations",
+            "CronCreate",
+            "CronDelete",
+            "Monitor",
             "BEHIND",
             "DIRTY",
             "BLOCKED",
@@ -891,7 +895,7 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
 
         for rel in ("docs/plugin-standard.md", "docs/boundaries-and-auth.md"):
             doc_text = (ROOT / rel).read_text(encoding="utf-8")
-            for keyword in ("schedule", "gh pr checks --watch", "2 轮熔断"):
+            for keyword in ("schedule", "CronCreate", "gh pr checks --watch", "2 轮熔断"):
                 self.assertIn(keyword, doc_text, f"{rel} missing {keyword}")
 
     # 19. CLI public commands & runtime parity check
