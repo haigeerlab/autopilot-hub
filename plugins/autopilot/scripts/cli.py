@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     sp_init.add_argument("--profile", choices=("lite", "managed"), default="lite")
     sp_init.add_argument("--hub-sha")
     sp_init.add_argument("--force", action="store_true")
+    sp_init.add_argument("--with-constraints", action="store_true", help="按模板生成初始 CONSTRAINTS.md 种子（已存在时不覆盖）")
     sp_init.add_argument("--confirm", action="store_true", help="显式确认写盘")
     sp_init.add_argument("--json", action="store_true")
 
@@ -135,7 +136,15 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if a.cmd == "init":
-            res = lifecycle_init(a.repo, forge=a.forge, template=a.template, profile=a.profile, hub_sha=a.hub_sha, force=a.force)
+            res = lifecycle_init(
+                a.repo,
+                forge=a.forge,
+                template=a.template,
+                profile=a.profile,
+                hub_sha=a.hub_sha,
+                force=a.force,
+                with_constraints=a.with_constraints,
+            )
             metric_cmd: str | None = "init"
         elif a.cmd == "doctor":
             res = lifecycle_doctor(a.repo, expected_hub_sha=a.expected_hub_sha)
