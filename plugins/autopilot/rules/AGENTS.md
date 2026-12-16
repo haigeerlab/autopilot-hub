@@ -9,10 +9,11 @@ autopilot-protocol: v2
 3. **本地校验（`autopilot verify`）**：默认 `--dry-run` 只读预览；仅在受信任本地工作区传入 `--execute`，严禁对未审查外部 PR 静默 `--execute`。
 4. **门禁与合并**：T4 高危改动等待人工放行与 `t4-guard` 绿灯，严禁挂载 `auto-merge`；低风险且 `merge: auto` 须通过全检与终检后用 `gh pr merge <PR#> --auto --squash --delete-branch`。
 5. **多会话 Worktree 防踩踏**：开工前核对 `worktreeMode`/`worktreeRoot`（`status --json`）与主目录分支/干净态，按需在仓外 `.worktrees/<repo>/<branch>` 建 linked worktree（严禁仓内 `.worktrees/`）；合入后 `pull` 与 `solo-release` 必回主目录 `main`，干净已合分支顺手 `git worktree remove` + `prune`。
+6. **PR 后 CI 闭环观测与自愈**：新建 PR 或向 PR 分支追加推送后（含 `--auto` 与 T4），支持非阻塞定时器（如 `schedule`）的宿主须立即建有限次定时观测（严禁 `sleep` / `gh pr checks --watch` 阻塞轮询），无定时器宿主须明示无法自动盯 CI；全绿/合入即取消定时并同步主目录 `main`、清理已合分支/worktree，T4 停在人工确认；遇 `BEHIND`/`DIRTY`/阻塞卡顿须先同步基线或消除卡点，Runner 偶发中断最多重跑 1 次，代码缺陷经全检同分支自愈重挂定时；触及 T4、改断言、根因不明、他方冲突或同一 PR 自愈达 2 轮熔断即停下汇报（细则见 `references/maintainer-ops.md`）。
 
 ## 4 条工程纪律
 
-6. **专项验证**：`bugfix` 交 4 段因果链；`refactor` 先锁行为基线；`optimization` 交同条件 Before vs After 量化对比；`engineering` 测正反双链路。
-7. **证据防伪**：严格区分 `PASS` / `BLOCKED` / `SKIPPED` / `N/A`，严禁把未执行或纯 Mock 报成 `PASS`，严禁弱化断言。
-8. **偏差刹车**：遇必须改公共契约、核心架构、重依赖或 T4 路径时暂停全速，口头回退向人确认。
-9. **UI 诚实**：涉 UI 改动附同条件前后实拍与零报错；遇 SSO 或无推流源显式标注待复核边界，严禁拿旧图冒充。
+7. **专项验证**：`bugfix` 交 4 段因果链；`refactor` 先锁行为基线；`optimization` 交同条件 Before vs After 量化对比；`engineering` 测正反双链路。
+8. **证据防伪**：严格区分 `PASS` / `BLOCKED` / `SKIPPED` / `N/A`，严禁把未执行或纯 Mock 报成 `PASS`，严禁弱化断言。
+9. **偏差刹车**：遇必须改公共契约、核心架构、重依赖或 T4 路径时暂停全速，口头回退向人确认。
+10. **UI 诚实**：涉 UI 改动附同条件前后实拍与零报错；遇 SSO 或无推流源显式标注待复核边界，严禁拿旧图冒充。

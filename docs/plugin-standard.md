@@ -200,9 +200,10 @@
 - 规则分两条现行路线：
   - **轻量原生自动合并路（现行默认，`WORKFLOW-LITE`）**：适用于主干已开启 `allow_auto_merge: true` 且仅卡 `CI required`（及 `t4-guard`）的仓库。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 发版版本号或 T4 配置、且无需人工 UI 验收的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），由 GitHub 服务端全绿自动合并并删除分支；单人发版走 `plugins/autopilot/scripts/cli.py solo-release`（驱动为 `pipeline/drivers/plugin_driver.py`）。
   - **T4 防自放权人工路（`t4-guard` 硬门禁）**：触及 `.github/workflows/`、发布/版本配置、权限令牌或仓库声明的 `risk.T4` 路径时，由 `.github/workflows/t4-guard.yml`（`rules/t4_guard.py`）发布 `action_required` / `failure` 门禁检查，禁止挂载 `auto-merge`。须由具备 `write`/`maintain`/`admin` 权限的维护者提交 `APPROVED` Review 或评论 `/t4-approve <base_ref>:<head_sha12>` 放行后，由用户在对话里确认合并（`strict-separation` 模式下仅认白名单非作者 `APPROVED` Review）。
+  - **PR 后 CI 闭环观测与自愈**：严禁阻塞式 shell 轮询（如 `sleep` 循环、`gh pr checks --watch`）与长期常驻本机 `watch` 守护进程；在具备原生非阻塞定时器（如 Antigravity 的 `schedule` 工具）的宿主中，新建 PR 或追加推送后（含 `--auto` 与 T4）须立即开启有限次非阻塞定时观测，及时处理 `BEHIND`（Update branch）/ `DIRTY` / `BLOCKED` 等卡顿、Runner 偶发重跑（上限 1 次）与非 T4 代码缺陷同分支自愈（达 **2 轮熔断** 或触碰 T4/改断言/根因不明立即刹车），合入后自动同步主目录 `main` 并清理 worktree；无原生定时器宿主须明示无法自动盯 CI。完整状态机见 [plugins/autopilot/references/maintainer-ops.md](../plugins/autopilot/references/maintainer-ops.md)。
   - **注（v1 重型编排退役说明）**：v1.8 曾定义的 `orchestrator` + `watch` + `autopilot/verified` 自动路已随 v2 收敛（`aac7b97`）退役；仍保留 `admission.yml` 仅作可选 PR 状态报告，不再由本机巡检自动合并。
 - 前提：仓库打开 GitHub「Allow auto-merge」；主干保护设置 `CI required`（C1）及 `t4-guard`（建议设为必需检查）；不满足 C1 的仓库不开自动合并。
-- 为什么：低风险 PR 由原生 `CI required` 与槽位 3 只读终检保障，高风险 T4 改动由 `t4-guard` 与人工批准兜底，无需长期运行的本机 `watch` 轮询进程。
+- 为什么：低风险 PR 由原生 `CI required` 与槽位 3 只读终检保障，高风险 T4 改动由 `t4-guard` 与人工批准兜底，利用宿主原生非阻塞定时器即可在无需常驻本机 `watch` 进程的前提下完成 PR 后闭环自愈。
 
 ## G. 文档
 
@@ -278,6 +279,7 @@
 - v1.7.2（2026-11-25）：用户「同意改成 v1.7.2」：H1 目标基线改为以 hub 根目录 `standard-target.json` 为准（hub #69，4248dae），当前 `b34560f`；删去已过时的「现状」行（各仓进度见总账）。起因：正文仍写 `713a3d8`，与 hub 体检项判断依据不一致（autopr-design 指出）。条目数不变。
 - v1.7.3（2026-11-25）：用户「规范里加上快检查那条」「同意改成 v1.7.3」：C2 扩写，写明快检查 `--quick` 只跑改动涉及的测试、对应不上时退回全量，会话日常 task 跑快检查、全量留给合并前和 CI，全量本机墙钟超过 10 分钟要提速且不能靠删测试、跳过测试或砍矩阵。起因：11-25 全仓测试耗时普查（module-crew 约 36 分钟、delegate 约 8.5 分钟且无快检查）。条目数不变。
 - v1.8（2026-11-26）：用户「批准，D1、D2 按推荐」（原话）：F3 分成自动路和人工路。档位为自动、非 T4 的新流程模块 PR，由 hub 在合并前验证通过后写 `autopilot/verified` 并打开 GitHub 自动合并，会话不问合并；其余走人工路，由用户在当前对话里说「合并」，批准绑定 PR 当时的 head 提交，新提交要重新问；Auto-fix 改为提议、用户同意才开。前提加上必需检查 `autopilot/verified`。依据：自动驾驶第一版需求 R4、R10，总体技术方案 4.4。条目数不变。
+- v1.9（2026-12-16）：在 F3 补齐「PR 后 CI 闭环观测与自愈」：区分严禁阻塞式 shell 轮询（`sleep` / `gh pr checks --watch`）与宿主原生非阻塞定时器（如 `schedule`）；要求具备定时器的宿主在开 PR 或追加推送后立即开启有限次观测，及时处理 `BEHIND`（Update branch）/ `DIRTY` / 阻塞卡顿、Runner 偶发重跑（上限 1 次）与非 T4 代码自愈（2 轮熔断），无定时器宿主明示降级。条目数不变。
 
 ## 附：条目与 hub 检查的对应表
 
