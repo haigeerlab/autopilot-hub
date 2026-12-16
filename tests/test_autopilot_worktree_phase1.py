@@ -270,8 +270,10 @@ class AutopilotWorktreePhase1Test(unittest.TestCase):
         text = RULES_MD.read_text(encoding="utf-8")
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 25)
-        for token in (".worktrees", "worktreeMode", "worktreeRoot", "git worktree remove", "solo-release"):
+        for token in ("原生 worktree", "linked worktree", ".worktrees", "git worktree remove", "solo-release"):
             self.assertIn(token, text)
+        for removed in ("worktreeMode", "worktreeRoot"):
+            self.assertNotIn(removed, text)
 
 
 if __name__ == "__main__":
