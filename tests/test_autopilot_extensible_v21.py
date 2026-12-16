@@ -860,8 +860,43 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
         self.assertIn("autopilot status", text)
         self.assertIn("--module", text)
         self.assertIn("autopilot verify", text)
-        for keyword in ("PASS", "BLOCKED", "T4", "SSO"):
+        for keyword in (
+            "PASS",
+            "BLOCKED",
+            "T4",
+            "SSO",
+            "schedule",
+            "CronCreate",
+            "gh pr checks --watch",
+            "BEHIND",
+            "DIRTY",
+            "2 轮熔断",
+            "references/maintainer-ops.md",
+        ):
             self.assertIn(keyword, text)
+
+        ops_doc = (ROOT / "plugins" / "autopilot" / "references" / "maintainer-ops.md").read_text(encoding="utf-8")
+        for keyword in (
+            "gh-ro pr view",
+            "gh-ro run view",
+            "gh run rerun",
+            "gh pr update-branch",
+            "MaxIterations",
+            "CronCreate",
+            "CronDelete",
+            "Monitor",
+            "BEHIND",
+            "DIRTY",
+            "BLOCKED",
+            "2 轮熔断",
+            "gh pr checks --watch",
+        ):
+            self.assertIn(keyword, ops_doc)
+
+        for rel in ("docs/plugin-standard.md", "docs/boundaries-and-auth.md"):
+            doc_text = (ROOT / rel).read_text(encoding="utf-8")
+            for keyword in ("schedule", "CronCreate", "gh pr checks --watch", "2 轮熔断"):
+                self.assertIn(keyword, doc_text, f"{rel} missing {keyword}")
 
     # 19. CLI public commands & runtime parity check
     def test_19_cli_public_subcommands_and_runtime_parity(self):
