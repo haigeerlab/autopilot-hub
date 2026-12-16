@@ -424,11 +424,42 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
     def test_07_docs_and_runtime_parity(self):
         rules_text = RULES_MD.read_text(encoding="utf-8")
         self.assertLessEqual(len(rules_text.splitlines()), 25)
-        for token in ("CONSTRAINTS.md", "反方审视", "interview-me", "references/maintainer-ops.md"):
+        for token in (
+            "CONSTRAINTS.md",
+            "反方审视",
+            "interview-me",
+            "references/maintainer-ops.md",
+            "知识与规则回流",
+            "kb:ask",
+            "kb:save",
+            "禁止自动",
+            "仅限本地对话",
+        ):
             self.assertIn(token, rules_text)
 
         ops_text = OPS_MD.read_text(encoding="utf-8")
-        for token in ("设计期提前止损", "CONSTRAINTS.md", "MUST NOT", "PREFER", "反方审视", "30 秒", "一进一出"):
+        for token in (
+            "设计期提前止损",
+            "CONSTRAINTS.md",
+            "MUST NOT",
+            "PREFER",
+            "反方审视",
+            "30 秒",
+            "一进一出",
+            "4.4",
+            "知识与规则回流",
+            "默认",
+            "双向",
+            "仅限本地对话",
+            "严禁写入",
+            "未自动",
+            "kb:ask",
+            "kb:save",
+            "出栈",
+            "有干货态",
+            "干净默认态",
+            "KB 联动",
+        ):
             self.assertIn(token, ops_text)
 
         rt = ROOT / "plugins" / "autopilot" / "runtime"
