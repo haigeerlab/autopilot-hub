@@ -74,3 +74,16 @@ class PluginProjectAdapter:
         for m in manifests:
             lines.append(f"    - {m}")
         return "\n".join(lines) + "\n"
+
+    def render_constraints_md(self) -> str:
+        """Return initial CONSTRAINTS.md seed for plugin repositories."""
+        return (
+            "# 仓库自治约束（CONSTRAINTS）\n\n"
+            "## 硬红线（MUST NOT）\n\n"
+            "- 公开仓严禁提交本机路径、用户名或明文密钥。\n"
+            "- 三宿主插件清单与版本号须保持一致，禁止跳过发布前全量校验。\n"
+            "- 严禁对未审查外部 PR 静默执行高危写操作或自动合并 T4 变更。\n\n"
+            "## 预算与权衡线（PREFER）\n\n"
+            "- 单插件常驻暴露 Skill 建议 <= 4 个，低频能力下沉至 references。\n"
+            "- 本文件严格 <= 15 条且 <= 40 行；可机械化规则进 Lint 后即出栈。\n"
+        )

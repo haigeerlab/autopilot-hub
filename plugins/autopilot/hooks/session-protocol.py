@@ -16,6 +16,7 @@ from pathlib import Path
 FIXED_PREFIX_MAX_BYTES = 220
 TOTAL_CONTEXT_MAX_BYTES = 320
 SKILLS_OVERFLOW_FALLBACK = "skills: custom (run autopilot status --json)"
+CONSTRAINTS_GATE_SUFFIX = " | gates: CONSTRAINTS.md"
 
 
 def _add_runtime_to_sys_path() -> None:
@@ -76,10 +77,17 @@ def build_session_context(project_dir: Path) -> str | None:
     skills_map = st.get("skills") or {}
     non_empty = [f"{slot}={','.join(items)}" for slot, items in skills_map.items() if items]
     skills_part = ("skills: " + ";".join(non_empty)) if non_empty else "skills: none"
-    full = f"{prefix} | {skills_part}"
-    if len(full.encode("ascii")) > TOTAL_CONTEXT_MAX_BYTES:
-        return f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}"
-    return full
+    gates_part = CONSTRAINTS_GATE_SUFFIX if st.get("constraintsFile") == "CONSTRAINTS.md" else ""
+    full = f"{prefix} | {skills_part}{gates_part}"
+    if len(full.encode("ascii")) <= TOTAL_CONTEXT_MAX_BYTES:
+        return full
+    fb1 = f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}{gates_part}"
+    if len(fb1.encode("ascii")) <= TOTAL_CONTEXT_MAX_BYTES:
+        return fb1
+    fb2 = f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}"
+    if len(fb2.encode("ascii")) <= TOTAL_CONTEXT_MAX_BYTES:
+        return fb2
+    return fb2[:TOTAL_CONTEXT_MAX_BYTES]
 
 
 def main(argv: list[str] | None = None) -> int:

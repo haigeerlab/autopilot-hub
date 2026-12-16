@@ -65,6 +65,7 @@ MAX_EXTRA_VERIFY_LEN = 256
 VALID_WORKTREE_MODES = ("on-conflict", "always", "off")
 DEFAULT_WORKTREE_MODE = "on-conflict"
 WORKTREE_KEYS = {"mode", "root"}
+CONSTRAINTS_FILENAME = "CONSTRAINTS.md"
 
 _BASE_DEFAULT_SKILLS = {
     "intake": ["kb:ask"],
@@ -843,6 +844,14 @@ def _worktree_fail_closed(msg: str) -> dict[str, Any]:
     return {"worktreeMode": "off", "worktreeRoot": None, "worktreeError": msg}
 
 
+def _detect_constraints_file(base: Path) -> str | None:
+    """Return `CONSTRAINTS.md` only when a regular non-symlink file exists at repo root."""
+    p = base / CONSTRAINTS_FILENAME
+    if not p.is_symlink() and p.is_file():
+        return CONSTRAINTS_FILENAME
+    return None
+
+
 def resolve_worktree_config(
     repo_dir: str | Path,
     *,
@@ -938,6 +947,7 @@ def resolve_status(
         raise ConfigError(f"仓库目录不存在：{base}")
 
     wt_cfg = resolve_worktree_config(base, state_dir=state_dir)
+    constraints_file = _detect_constraints_file(base)
     agent_data, agent_valid = load_local_agent_config(base)
     mod_map = agent_data.get("moduleTakeover") if agent_valid else None
     has_module_takeover = isinstance(mod_map, dict) and len(mod_map) > 0
@@ -954,6 +964,7 @@ def resolve_status(
             "enabled": False,
             "legacyCompat": False,
             "skillsTrusted": False,
+            "constraintsFile": constraints_file,
             **wt_cfg,
             "takeover": tk,
             "skills": {},
@@ -971,6 +982,7 @@ def resolve_status(
                 "enabled": False,
                 "legacyCompat": False,
                 "skillsTrusted": False,
+                "constraintsFile": constraints_file,
                 **wt_cfg,
                 "forge": gov["forge"],
                 "template": gov["template"],
@@ -994,6 +1006,7 @@ def resolve_status(
             "enabled": True,
             "legacyCompat": False,
             "skillsTrusted": skills_trusted,
+            "constraintsFile": constraints_file,
             **wt_cfg,
             "forge": gov["forge"],
             "template": gov["template"],
@@ -1019,6 +1032,7 @@ def resolve_status(
             "enabled": False,
             "legacyCompat": False,
             "skillsTrusted": False,
+            "constraintsFile": constraints_file,
             **wt_cfg,
             "takeover": tk,
             "skills": {},
@@ -1039,6 +1053,7 @@ def resolve_status(
         "enabled": False,
         "legacyCompat": True,
         "skillsTrusted": False,
+        "constraintsFile": constraints_file,
         **wt_cfg,
         "takeover": tk,
         "skills": {},

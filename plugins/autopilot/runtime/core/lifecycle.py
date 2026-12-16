@@ -83,6 +83,7 @@ def lifecycle_init(
     profile: str = "lite",
     hub_sha: str | None = None,
     force: bool = False,
+    with_constraints: bool = False,
 ) -> dict[str, Any]:
     root = Path(repo_dir).resolve()
     if not root.is_dir():
@@ -133,6 +134,13 @@ def lifecycle_init(
             wf_path.parent.mkdir(parents=True, exist_ok=True)
             wf_path.write_text(content, encoding="utf-8")
             written.append(rel)
+
+    if with_constraints:
+        constraints_path = root / "CONSTRAINTS.md"
+        # Existing CONSTRAINTS.md (including symlink) must never be overwritten even with force=True.
+        if not (constraints_path.exists() or constraints_path.is_symlink()):
+            constraints_path.write_text(p_adapter.render_constraints_md(), encoding="utf-8")
+            written.append("CONSTRAINTS.md")
 
     return {
         "ok": True,

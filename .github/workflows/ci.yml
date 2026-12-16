@@ -82,10 +82,13 @@ jobs:
         run: |
           shellcheck --version
           shellcheck -S warning scripts/*.sh examples/*.sh
-      - name: Static Bash 3.2 and skill frontmatter checks
+      - name: Static Bash 3.2, frontmatter, and design-gate lint checks
         run: |
           python3 -B rules/check_bash32.py --repo .
           python3 -B rules/frontmatter.py --repo .
+          python3 -B rules/constraints_budget.py --repo .
+          python3 -B rules/skill_budget.py --repo .
+          python3 -B rules/host_symmetry.py --repo .
       - name: Working tree still clean (plugin-standard C10)
         run: git diff --exit-code
 
