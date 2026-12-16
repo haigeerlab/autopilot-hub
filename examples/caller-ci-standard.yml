@@ -33,21 +33,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # C4: the macOS system Python users actually run (3.9), and a current one.
-          - {name: macos-system, os: macos-latest, python: ""}
-          - {name: "3.13", os: ubuntu-latest, python: "3.13"}
+          # C4: Python 3.9 (macOS system baseline) and 3.13 on ubuntu-24.04 to avoid macOS runner queues;
+          # Bash 3.2 / macOS shell compatibility is guarded statically by rules/check_bash32.py.
+          - {name: "3.9", os: ubuntu-24.04, python: "3.9"}
+          - {name: "3.13", os: ubuntu-24.04, python: "3.13"}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.python != ''
         with:
           python-version: ${{ matrix.python }}
       - name: Full checks (C2)
         run: |
-          # On the macOS job put the system /usr/bin/python3 (3.9) first, so validate.sh runs what users run.
-          if [ -z "${{ matrix.python }}" ]; then export PATH="/usr/bin:${PATH}"; fi
           python3 --version
           bash scripts/validate.sh
       - name: Working tree still clean (C10)

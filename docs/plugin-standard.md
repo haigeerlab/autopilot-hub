@@ -301,7 +301,7 @@
 | B4 CHANGELOG 统一格式 | 提醒 | — | 原 `checkup/standard.py`「规范B4」已退役（遵循 Keep a Changelog 约定） |
 | C2 统一本地检查入口 | 提醒 | `core/verify.py`（读取 `.github/autopilot.yml` `checks.full`/`quick`/`extra_verify` 串行校验） | `autopilot verify` 已启用；原 `checkup/standard.py`「规范C2」已退役 |
 | C3 临时 git 仓库关闭后台维护 | 提醒 | — | 原 `checkup/standard.py`「规范C3」已退役（遵循测试规范约定） |
-| C4 Python 3.9 兼容 | 提醒 | `examples/caller-ci-standard.yml`（macOS 系统 Python 3.9 + 3.13 矩阵） | CI 模板已覆盖；原 `checkup/standard.py`「规范C4」已退役 |
+| C4 Python 3.9 兼容 | 提醒 | `examples/caller-ci-standard.yml`（ubuntu-24.04 上 Python 3.9 + 3.13 矩阵；Bash 3.2 由静态检查覆盖） | CI 模板已覆盖；原 `checkup/standard.py`「规范C4」已退役 |
 | C5 Bash 3.2 兼容 | 提醒 | `rules/check_bash32.py`（静态扫描仓库 `.sh` 脚本与 Bash 4+ 语法） | 脚本已启用；原 `checkup/standard.py`「规范C5」已退役 |
 | C6 Actions 引用钉完整 SHA | 提醒 | `core/lifecycle.py`（`autopilot doctor` / `upgrade` / `sync-pin` 校验并升级 hub 调用方 40 位 SHA 钉刺） | Hub 钉刺由 `autopilot doctor` 检查；原 `checkup/standard.py`「规范C6」已退役 |
 | C9 Dependabot 冷却 | 提醒 | — | 原 `checkup/standard.py`「规范C9」已退役 |
