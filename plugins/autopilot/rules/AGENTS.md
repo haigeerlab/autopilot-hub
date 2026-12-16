@@ -13,8 +13,8 @@ autopilot-protocol: v2
 
 ## 工程纪律
 
-7. **专项验证**：`bugfix` 交 4 段因果链；`refactor` 先锁行为基线；`optimization` 交同条件 Before vs After 量化对比；`engineering` 测正反双链路。
-8. **证据防伪**：严格区分 `PASS` / `BLOCKED` / `SKIPPED` / `N/A`，严禁把未执行或纯 Mock 报成 `PASS`，严禁弱化断言。
+7. **专项验证与调试熔断**：`bugfix` 交 4 段因果链；`refactor` 先锁行为基线；`optimization` 交同条件 Before vs After 量化对比；`engineering` 测正反双链路；同一假设连修 2 次失败即熔断，禁盲试第 3 次，先一句话写明共同底层前提并做最小实验证伪（细则见 `references/maintainer-ops.md`）。
+8. **证据防伪与提交前去油**：严格区分 `PASS` / `BLOCKED` / `SKIPPED` / `N/A`，严禁把未执行或纯 Mock 报成 `PASS`，严禁弱化断言；提交或送终检前须复核本次 Diff 去油（清理多余借口注释、临时残留、孤儿抽象与低概率过度防御）并重跑校验，严禁借去油删减既有断言或正常业务防御（细则见 `references/maintainer-ops.md`）。
 9. **偏差刹车**：遇必须改公共契约、核心架构、重依赖或 T4 路径时暂停全速，口头回退向人确认。
 10. **UI 诚实**：涉 UI 改动附同条件前后实拍与零报错；遇 SSO 或无推流源显式标注待复核边界，严禁拿旧图冒充。
 11. **设计前置门禁与 CONSTRAINTS.md**：极小明确修补直接干；凡涉新需求、改行为/契约/规则、跨文件重构或存在未明说关键假设，动码前必走 4 步门禁（按需 `interview-me` 澄清 → 3~5 行目标/不做/验收复述 → 输出《反方审视》并核销本仓 `CONSTRAINTS.md`，中大/架构变更派全新上下文只读子代理做 30 秒方案红队 → 踩坑规律机械化进 Lint 并从文字清单出栈；细则见 `references/maintainer-ops.md`）。
