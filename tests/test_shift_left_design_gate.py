@@ -87,6 +87,7 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
     def _clean_env(self, state_dir: Path) -> dict[str, str]:
         env = dict(os.environ)
         env["AUTOPILOT_STATE_DIR"] = str(state_dir)
+        env["AGENT_MEMOS_DIR"] = str(state_dir / "memos")
         return env
 
     def test_01_resolve_status_constraints_file_across_states_and_symlink_guard(self):
