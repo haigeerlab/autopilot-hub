@@ -96,7 +96,7 @@ jobs:
           if gh api "repos/${REPO}/contents/.github/autopr/rules.json?ref=${BASE_REF}" --jq .content > .rules/b64 2>/dev/null; then
             base64 -d < .rules/b64 > .rules/rules.json || rm -f .rules/rules.json
           fi
-          gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '[.[] | {filename, status, additions, deletions, patch}]' \
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '[.[] | {filename, previous_filename, status, additions, deletions, patch}]' \
             | python3 -c 'import json,sys;print(json.dumps([f for page in sys.stdin.read().split("\n") if page.strip() for f in json.loads(page)]))' > .rules/files.json
           gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '{title, body, author: .user.login}' > .rules/pr.json
           gh api "repos/${REPO}/pulls/${PR_NUMBER}/commits" --paginate --jq '[.[].commit.message]' \
@@ -111,6 +111,8 @@ jobs:
           rc=0
           python3 -B .hub/rules/suppression_budget.py --pr-files .rules/files.json --scan .base \
             --out-md .rules/out/suppression-budget.md || { [ $? -eq 1 ] && echo failed > .rules/out/suppression-budget.failed || rc=2; }
+          python3 -B .hub/rules/hygiene_budget.py --pr-files .rules/files.json --base-dir .base \
+            --out-md .rules/out/hygiene-budget.md || { [ $? -eq 1 ] && echo failed > .rules/out/hygiene-budget.failed || rc=2; }
           cfg=""
           [ -f .rules/rules.json ] && cfg="--config .rules/rules.json"
           python3 -B .hub/rules/chinese_commit.py --input .rules/chinese.json ${cfg} \
@@ -161,7 +163,7 @@ jobs:
       - name: Publish one check run per rule (never required)
         if: always() && github.event.pull_request.head.repo.full_name == github.repository
         run: |
-          for name in suppression-budget chinese-commit local-paths no-secrets version-consistency commit-format workflow-audit zizmor; do
+          for name in suppression-budget hygiene-budget chinese-commit local-paths no-secrets version-consistency commit-format workflow-audit zizmor; do
             [ -f ".rules/out/${name}.md" ] || continue
             if [ -f ".rules/out/${name}.failed" ]; then conclusion=failure; else conclusion=success; fi
             RULE_NAME="${name}" CONCLUSION="${conclusion}" python3 - <<'PY' > .rules/check.json
