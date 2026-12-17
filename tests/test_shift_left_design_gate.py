@@ -503,6 +503,17 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
         ):
             self.assertEqual((rt / rel).read_bytes(), (ROOT / rel).read_bytes(), f"runtime drift: {rel}")
 
+    def test_08_maintainer_ops_t4_approve_format(self):
+        ops_text = OPS_MD.read_text(encoding="utf-8")
+        for token in (
+            "ACTION_REQUIRED",
+            "baseRefName,headRefOid",
+            "/t4-approve <baseRefName>:<headRefOid[:12]>",
+            "headRefName",
+            "7 位短 SHA",
+        ):
+            self.assertIn(token, ops_text)
+
 
 if __name__ == "__main__":
     unittest.main()
