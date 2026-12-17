@@ -110,7 +110,7 @@ flowchart LR
   S1 --> S2["槽位 2 · 全速干<br/>宿主引擎 + 二连败熔断"]
   S2 --> S3["槽位 3 · 红线终检<br/>Diff 去油 + delegate 异厂商审查"]
   S3 --> S4["槽位 4 · 验收与沉淀<br/>PR 闭环 / solo-release / kb:save"]
-  Side["低频侧翼 · 跨会话传话<br/>agent-relay（可选独立）"] -. 仅本机多会话互信 .- S2
+  Side["可选独立侧翼 · 跨会话传话<br/>agent-relay（稳定维护）"] -. 仅本机多会话互信 .- S2
 ```
 
 ### 按场景选装组合
@@ -128,7 +128,7 @@ flowchart LR
 - **[kb-plugin](https://github.com/haigeerlab/kb-plugin)**（槽位 0 / 4）：单人本机跨项目经验知识库（`/kb:ask`、`/kb:save`、`/kb:compile`、`/kb:lint`），可只读采集 `delegate` 执行结果。
 - **[delegate-plugin](https://github.com/haigeerlab/delegate-plugin)**（槽位 3）：跨后端只读审查（Codex / Claude Code / AGY）与明确授权的通用委托执行。
 - **[spec-guard-plugin](https://github.com/haigeerlab/spec-guard-plugin)**（槽位 1 扩展）：配合 `agent-skills` 管理多模块能力图、独立目录与无阻塞轻量进度跟踪。
-- **[agent-relay](https://github.com/haigeerlab/agent-relay)**（低频冻结 · 可选侧翼）：同一台 Mac 上跨宿主会话信箱与 `agent-relay memo` 本地备忘录。
+- **[agent-relay](https://github.com/haigeerlab/agent-relay)**（可选独立侧翼 · 稳定维护）：同一台 Mac 上跨宿主会话信箱与 `agent-relay memo` 本地备忘录。
 - **历史归档仓**（不再接入新活）：[module-crew](https://github.com/haigeerlab/module-crew)（已正式归档冻结）与 `session-protocol`（本地纯消息契约归档）。
 
 ## 进阶文档与约束

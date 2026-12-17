@@ -128,7 +128,7 @@ flowchart LR
 - **[kb-plugin](https://github.com/haigeerlab/kb-plugin)** (Slots 0 / 4): Single-user local knowledge base (`/kb:ask`, `/kb:save`, `/kb:compile`, `/kb:lint`) with read-only `delegate` feedback collection.
 - **[delegate-plugin](https://github.com/haigeerlab/delegate-plugin)** (Slot 3): Cross-backend read-only review (Codex / Claude Code / AGY) and explicitly authorized task delegation.
 - **[spec-guard-plugin](https://github.com/haigeerlab/spec-guard-plugin)** (Slot 1 extension): Multi-module capability map, isolated specs/plans, and non-blocking `lite` tracking alongside `agent-skills`.
-- **[agent-relay](https://github.com/haigeerlab/agent-relay)** (low-frequency frozen · optional): Single-Mac cross-host session mailbox and `agent-relay memo` local notebook.
+- **[agent-relay](https://github.com/haigeerlab/agent-relay)** (optional standalone · stable maintenance): Single-Mac cross-host session mailbox and `agent-relay memo` local notebook.
 - **Archived repositories** (historical reference only): [module-crew](https://github.com/haigeerlab/module-crew) (frozen archive) and `session-protocol` (local wire-contract archive).
 
 ## Further documentation & constraints
