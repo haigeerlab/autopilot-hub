@@ -1372,6 +1372,56 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_help.returncode, 0, p_help.stderr)
             self.assertIn("Codex marketplace 名称（不含路径分隔符）", p_help.stdout)
 
+    def test_forge_local_adapter_init_doctor_sync_pin_and_cli(self):
+        lc = get_forge_adapter("local")
+        self.assertEqual(lc.governance_relpath, ".github/autopilot.yml")
+        self.assertEqual(lc.allowed_merge_modes, ("human",))
+        self.assertTrue(lc.manual_only)
+        self.assertEqual(lc.render_caller_workflows(SHA_A), {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            init_res = lifecycle_init(root, forge="local", template="frontend", hub_sha=SHA_A)
+            self.assertTrue(init_res["ok"])
+            gov_file = root / ".github" / "autopilot.yml"
+            self.assertTrue(gov_file.is_file())
+            gov_text = gov_file.read_text(encoding="utf-8")
+            self.assertIn("forge: local", gov_text)
+            self.assertIn("merge: human", gov_text)
+            self.assertIn("release: human", gov_text)
+            self.assertFalse((root / ".github" / "workflows").exists())
+
+            doc = lifecycle_doctor(root, expected_hub_sha=SHA_A, codex_config_path=Path(tmp) / "none")
+            self.assertTrue(doc["ok"])
+            self.assertTrue(doc["repo_ok"])
+            self.assertEqual(doc["forge"], "local")
+            checks_by_id = {c["id"]: c for c in doc["checks"]}
+            self.assertEqual(checks_by_id["forge:local-manual-only"]["status"], "ok")
+            self.assertEqual(checks_by_id["forge:t4-guard"]["status"], "N/A")
+            self.assertEqual(checks_by_id["forge:autopilot-rules"]["status"], "N/A")
+
+            pin_res = lifecycle_sync_pin(root, hub_sha=SHA_B)
+            self.assertEqual(pin_res["updated"], [])
+
+        # CLI init --forge local --confirm works through bundled runtime
+        cli_path = ROOT / "plugins" / "autopilot" / "scripts" / "cli.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "local_repo"
+            root.mkdir()
+            env = dict(os.environ, AUTOPILOT_STATE_DIR=str(Path(tmp) / "state"))
+            proc = subprocess.run(
+                [sys.executable, "-B", str(cli_path), "init", "--repo", str(root), "--forge", "local", "--template", "frontend", "--confirm", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["forge"], "local")
+            self.assertTrue((root / ".github" / "autopilot.yml").is_file())
+            self.assertFalse((root / ".github" / "workflows").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

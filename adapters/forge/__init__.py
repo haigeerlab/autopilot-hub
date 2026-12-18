@@ -1,12 +1,14 @@
-"""Forge adapters (`github`, `gitlab`)."""
+"""Forge adapters (`github`, `gitlab`, `local`)."""
 from __future__ import annotations
 
 from adapters.forge.github import GitHubForgeAdapter
 from adapters.forge.gitlab import GitLabForgeAdapter
+from adapters.forge.local import LocalForgeAdapter
 
 _FORGES = {
     "github": GitHubForgeAdapter(),
     "gitlab": GitLabForgeAdapter(),
+    "local": LocalForgeAdapter(),
 }
 
 
@@ -17,4 +19,4 @@ def get_forge_adapter(forge: str):
     return _FORGES[key]
 
 
-__all__ = ["GitHubForgeAdapter", "GitLabForgeAdapter", "get_forge_adapter"]
+__all__ = ["GitHubForgeAdapter", "GitLabForgeAdapter", "LocalForgeAdapter", "get_forge_adapter"]

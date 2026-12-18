@@ -6,8 +6,8 @@ from pathlib import Path
 
 
 def _render_base_header(*, forge: str, profile: str, template: str) -> list[str]:
-    merge_val = "human" if forge == "gitlab" else "auto"
-    release_val = "human" if forge == "gitlab" else "auto-confirm"
+    merge_val = "human" if forge in ("gitlab", "local") else "auto"
+    release_val = "human" if forge in ("gitlab", "local") else "auto-confirm"
     return [
         "version: 1",
         "enabled: true",

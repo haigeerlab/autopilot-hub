@@ -363,6 +363,33 @@ class AutopilotConfigV2Test(unittest.TestCase):
             self.assertEqual(eff_empty["source"], "min(default, governance)")
             self.assertEqual((eff_empty["design"], eff_empty["merge"], eff_empty["release"]), ("human", "human", "human"))
 
+    def test_forge_local_governance_and_fail_closed_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_yml = VALID_GITHUB_YML.replace("forge: github", "forge: local").replace("merge: auto", "merge: human")
+            self._write(tmp, ".github/autopilot.yml", local_yml)
+            gov = load_governance(tmp)
+            self.assertEqual(gov["forge"], "local")
+            eff = effective_takeover(tmp)
+            self.assertEqual(eff["forge"], "local")
+            self.assertEqual((eff["design"], eff["merge"], eff["release"]), ("reviewer", "human", "auto-confirm"))
+            st = resolve_status(tmp)
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["forge"], "local")
+
+        # forge: local forbids merge: auto
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_merge = VALID_GITHUB_YML.replace("forge: github", "forge: local")
+            self._write(tmp, ".github/autopilot.yml", bad_merge)
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
+        # .gitlab/autopilot.yml cannot declare forge: local
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = VALID_GITHUB_YML.replace("forge: github", "forge: local").replace("merge: auto", "merge: human")
+            self._write(tmp, ".gitlab/autopilot.yml", bad_path)
+            with self.assertRaises(ConfigError):
+                load_governance(tmp)
+
 
 if __name__ == "__main__":
     unittest.main()
