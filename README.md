@@ -90,7 +90,7 @@ release:
 
 | 入口 | 作用 | 常见用法 |
 |---|---|---|
-| `cli.py init` | 写入 `.github/autopilot.yml`（或 `.gitlab/autopilot.yml`）与调用方 workflow | `--template plugin\|frontend\|service --confirm` |
+| `cli.py init` | 写入 `.github/autopilot.yml`（或 `.gitlab/autopilot.yml`）与调用方 workflow（`--forge local` 仅写配置，不写 CI） | `--template plugin\|frontend\|service [--forge github\|gitlab\|local] --confirm` |
 | `cli.py doctor` | 体检配置合法性、40 位 Hub SHA 钉刺与宿主 hook 状态 | `doctor --repo . --json` |
 | `cli.py status` | 查看生效的 `takeover`、`skills` 路由与 worktree 隔离策略 | `status --repo . [--module <id>] --json` |
 | `cli.py verify` | 默认 `--dry-run` 预览本地验收步骤；显式 `--execute` 串行校验 | `verify --repo . --execute --json` |

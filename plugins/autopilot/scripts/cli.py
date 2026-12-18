@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sp_init = sub.add_parser("init", help="在仓库写入治理 YAML 与 caller workflows")
     sp_init.add_argument("--repo", default=".", help="目标仓库根目录")
-    sp_init.add_argument("--forge", choices=("github", "gitlab"))
+    sp_init.add_argument("--forge", choices=("github", "gitlab", "local"))
     sp_init.add_argument("--template", choices=("plugin", "frontend", "service"))
     sp_init.add_argument("--profile", choices=("lite", "managed"), default="lite")
     sp_init.add_argument("--hub-sha")

@@ -24,7 +24,7 @@ LEGACY_RISK_FILES = (".github/autopr/risk-tiers.yml", ".github/autopr/risk-tiers
 LEGACY_INTERFACE_FILE = ".github/autopr/interface.yml"
 
 VALID_PROFILES = ("lite", "managed")
-VALID_FORGES = ("github", "gitlab")
+VALID_FORGES = ("github", "gitlab", "local")
 VALID_TEMPLATES = ("plugin", "frontend", "service", "content", "contract", "generic")
 VALID_T4_MODES = ("anti-mistake", "strict-separation")
 VALID_RELEASE_MODES = ("solo", "none")
@@ -233,7 +233,7 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
     forge = raw.get("forge", forge_from_path)
     if forge not in VALID_FORGES:
         raise ConfigError(f"forge 非法：{forge!r}，仅支持 {VALID_FORGES}")
-    if forge != forge_from_path:
+    if forge != forge_from_path and not (forge == "local" and forge_from_path == "github"):
         raise ConfigError(f"配置文件路径对应 {forge_from_path}，但 forge 声明为 {forge}")
 
     template = raw.get("template", "plugin")
@@ -258,6 +258,8 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
         raise ConfigError(f"takeover.release 非法：{release!r}")
     if forge == "gitlab" and merge != "human":
         raise ConfigError("v2.0 下 forge: gitlab 强制仅支持 manual-only（takeover.merge 必须为 human）")
+    if forge == "local" and merge != "human":
+        raise ConfigError("v2.0 下 forge: local 强制仅支持 manual-only（takeover.merge 必须为 human）")
 
     # t4_policy
     t4_raw = raw.get("t4_policy") or {}

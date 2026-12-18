@@ -90,7 +90,7 @@ At session start, the plugin activates only when a governance file exists and `e
 
 | Entry point | Purpose | Typical usage |
 |---|---|---|
-| `cli.py init` | Write `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) and caller workflows | `--template plugin\|frontend\|service --confirm` |
+| `cli.py init` | Write `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) and caller workflows (`--forge local` writes config only, no CI) | `--template plugin\|frontend\|service [--forge github\|gitlab\|local] --confirm` |
 | `cli.py doctor` | Audit config validity, 40-char Hub SHA pins, and host hook state | `doctor --repo . --json` |
 | `cli.py status` | Show effective `takeover`, `skills` routing, and worktree policy | `status --repo . [--module <id>] --json` |
 | `cli.py verify` | Read-only `--dry-run` plan by default; `--execute` runs checks sequentially | `verify --repo . --execute --json` |

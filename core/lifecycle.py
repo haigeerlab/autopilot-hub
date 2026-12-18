@@ -99,7 +99,7 @@ def lifecycle_init(
         raise LifecycleError(str(exc)) from exc
 
     # Fail-closed preflight: forbid cross-forge conflict and unhandled legacy dual-source
-    other_forge = "gitlab" if chosen_forge == "github" else "github"
+    other_forge = "gitlab" if chosen_forge in ("github", "local") else "github"
     other_gov = root / GOVERNANCE_FILES[other_forge]
     if other_gov.exists():
         raise LifecycleError(f"冲突：仓库已存在另一平台的治理文件 {GOVERNANCE_FILES[other_forge]}，请先清理或移除")
@@ -117,7 +117,7 @@ def lifecycle_init(
     gov_text = p_adapter.render_governance_yaml(root, forge=chosen_forge, profile=profile)
     try:
         raw_doc = yamlsub.loads(gov_text)
-        _validate_governance_schema(raw_doc, chosen_forge)
+        _validate_governance_schema(raw_doc, "github" if chosen_forge == "local" else chosen_forge)
     except (ConfigError, yamlsub.YamlSubsetError, ValueError) as exc:
         raise LifecycleError(f"生成的候选治理配置未通过校验：{exc}") from exc
 
