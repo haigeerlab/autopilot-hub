@@ -133,27 +133,23 @@ class AutopilotPluginCliTest(unittest.TestCase):
             lifecycle_init(root_pin, forge="github", template="service", hub_sha=SHA_A)
             t4_wf = root_pin / ".github" / "workflows" / "t4-guard.yml"
             orig_t4 = t4_wf.read_text(encoding="utf-8")
-            self.assertIn("issue_comment: # zizmor: ignore[dangerous-triggers]", orig_t4)
-            self.assertIn("statuses: write", orig_t4)
-            self.assertNotIn("checks: write", orig_t4)
-            rules_wf_text = (root_pin / ".github" / "workflows" / "autopilot-rules.yml").read_text(encoding="utf-8")
-            self.assertIn("checks: write", rules_wf_text)
+            self.assertTrue("issue_comment: # zizmor: ignore[dangerous-triggers]" in orig_t4 and "statuses: write" in orig_t4 and "checks: write" not in orig_t4)
+            self.assertIn("checks: write", (root_pin / ".github" / "workflows" / "autopilot-rules.yml").read_text(encoding="utf-8"))
             t4_wf.write_text(orig_t4.replace(f"hub_ref: {SHA_A}", f"hub_ref: {SHA_B}"), encoding="utf-8")
             doc_bad = lifecycle_doctor(root_pin)
             self.assertFalse(doc_bad["ok"])
             self.assertTrue(any(c["status"] == "fail" and c["id"] == "forge:t4-guard" for c in doc_bad["checks"]))
 
             # doctor fails if t4-guard.yml calls rules.yml instead of t4-guard.yml, drops required triggers, or disables job
-            t4_wf.write_text(orig_t4.replace("/.github/workflows/t4-guard.yml@", "/.github/workflows/rules.yml@"), encoding="utf-8")
-            self.assertFalse(lifecycle_doctor(root_pin)["ok"])
-            t4_wf.write_text(orig_t4.replace("[created, edited, deleted]", "[created]"), encoding="utf-8")
-            self.assertFalse(lifecycle_doctor(root_pin)["ok"])
-            t4_wf.write_text(orig_t4.replace("  t4-guard:\n", "  t4-guard:\n    if: false\n"), encoding="utf-8")
-            self.assertFalse(lifecycle_doctor(root_pin)["ok"])
-            t4_wf.write_text("name: custom\non: [pull_request]\njobs:\n  noop:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
-            self.assertFalse(lifecycle_doctor(root_pin)["ok"])
-            t4_wf.write_text(orig_t4.replace("    types: [opened,", "    branches-ignore: ['**']\n    types: [opened,"), encoding="utf-8")
-            self.assertFalse(lifecycle_doctor(root_pin)["ok"])
+            for bad in (
+                orig_t4.replace("/.github/workflows/t4-guard.yml@", "/.github/workflows/rules.yml@"),
+                orig_t4.replace("[created, edited, deleted]", "[created]"),
+                orig_t4.replace("  t4-guard:\n", "  t4-guard:\n    if: false\n"),
+                "name: custom\non: [pull_request]\njobs:\n  noop:\n    runs-on: ubuntu-latest\n",
+                orig_t4.replace("    types: [opened,", "    branches-ignore: ['**']\n    types: [opened,"),
+            ):
+                t4_wf.write_text(bad, encoding="utf-8")
+                self.assertFalse(lifecycle_doctor(root_pin)["ok"])
 
             # Default standard-target.json resolves cleanly to declared target SHA without explicit --hub-sha
             declared_target = json.loads((ROOT / "standard-target.json").read_text(encoding="utf-8"))["hub_target"]

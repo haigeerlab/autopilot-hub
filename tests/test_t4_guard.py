@@ -285,13 +285,7 @@ class T4GuardTest(unittest.TestCase):
         self.assertEqual(captured[0][1]["state"], "success")
         self.assertNotIn("target_url", captured[0][1])
 
-        res_wait = {
-            "ok": False,
-            "t4": True,
-            "reason": "t4-approval-required",
-            "message": "waiting human",
-            "snapshot": {"pr_number": 42},
-        }
+        res_wait = {"ok": False, "t4": True, "reason": "t4-approval-required", "message": "waiting human", "snapshot": {"pr_number": 42}}
         with mock.patch.dict(os.environ, {"GITHUB_SERVER_URL": "https://github.com"}, clear=False):
             publish_status("haigeerlab/demo", head, res_wait, runner=fake_runner)
         self.assertEqual(captured[1][1]["state"], "pending")
@@ -309,17 +303,10 @@ class T4GuardTest(unittest.TestCase):
         publish_status("haigeerlab/demo", head, res_invalid, runner=fake_runner)
         self.assertEqual(captured[4][1]["state"], "failure")
 
-        res_long_ref = {
-            "ok": False,
-            "t4": True,
-            "reason": "t4-approval-required",
-            "message": f"请评论 `/t4-approve {'release/' + 'a' * 160}:{head[:12]}` 放行",
-            "snapshot": {"pr_number": 42},
-        }
+        res_long_ref = {"ok": False, "t4": True, "reason": "t4-approval-required", "message": f"请评论 `/t4-approve {'release/' + 'a' * 160}:{head[:12]}` 放行", "snapshot": {"pr_number": 42}}
         publish_status("haigeerlab/demo", head, res_long_ref, runner=fake_runner)
-        desc = captured[5][1]["description"]
-        self.assertEqual(len(desc), 140)
-        self.assertTrue(desc.endswith("…"))
+        self.assertEqual(len(captured[5][1]["description"]), 140)
+        self.assertTrue(captured[5][1]["description"].endswith("…"))
 
     def test_rename_protects_previous_filename_and_base_sha_mismatch_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
