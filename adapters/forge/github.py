@@ -914,7 +914,7 @@ class GitHubForgeAdapter:
             "      contents: read\n"
             "      pull-requests: read\n"
             "      issues: read\n"
-            "      checks: write\n"
+            "      statuses: write\n"
             f"    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@{hub_sha}\n"
             "    with:\n"
             f"      hub_ref: {hub_sha}\n"
