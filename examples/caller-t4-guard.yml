@@ -21,7 +21,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
-      checks: write
+      statuses: write
     uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@<HUB_SHA>
     with:
       hub_ref: <HUB_SHA>

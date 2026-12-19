@@ -28,27 +28,33 @@ WRITE_ROLES = frozenset({"write", "maintain", "admin"})
 APPROVE_CMD_RE = re.compile(r"^\s*/t4-approve\s+([^\s:]+):([0-9a-fA-F]{12})\s*$", re.MULTILINE)
 APPROVE_HINT_RE = re.compile(r"/t4-approve\s+([^\s:]+):([0-9a-fA-F]{12})(?![0-9a-fA-F])")
 GH_USER_RE = re.compile(r"^[A-Za-z0-9-]+(\[bot\])?$")
-ACTION_REQUIRED_REASONS = frozenset({"t4-approval-required"})
+PENDING_REASONS = frozenset({"t4-approval-required"})
+STATUS_DESCRIPTION_MAX_LEN = 140
 
 
-def _check_run_conclusion(result: dict[str, Any]) -> str:
+def _status_state(result: dict[str, Any]) -> str:
     if result.get("ok"):
         return "success"
-    if str(result.get("reason") or "") in ACTION_REQUIRED_REASONS:
-        return "action_required"
+    if str(result.get("reason") or "") in PENDING_REASONS:
+        return "pending"
     return "failure"
 
 
-def _check_run_title(result: dict[str, Any]) -> str:
+def _status_description(result: dict[str, Any]) -> str:
     reason = str(result.get("reason") or "")
     if reason == "t4-approval-required":
         match = APPROVE_HINT_RE.search(str(result.get("message") or ""))
         if match:
-            return f"请评论 /t4-approve {match.group(1)}:{match.group(2)} 放行 [t4-approval-required]"
-        return "待白名单审批人 Approve [t4-approval-required]"
-    if reason == "t4-auto-merge-queued":
-        return "请先取消 auto-merge 再人工审批 [t4-auto-merge-queued]"
-    return f"t4-guard [{reason}]"
+            desc = f"请评论 /t4-approve {match.group(1)}:{match.group(2)} 放行 [t4-approval-required]"
+        else:
+            desc = "待白名单审批人 Approve [t4-approval-required]"
+    elif reason == "t4-auto-merge-queued":
+        desc = "请先取消 auto-merge 再人工审批 [t4-auto-merge-queued]"
+    else:
+        desc = f"t4-guard [{reason}]"
+    if len(desc) > STATUS_DESCRIPTION_MAX_LEN:
+        return desc[:STATUS_DESCRIPTION_MAX_LEN - 1] + "…"
+    return desc
 
 
 def _parse_iso(ts: Any) -> datetime.datetime | None:
@@ -497,57 +503,29 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _find_existing_check_run_id(repo: str, head_sha: str, name: str = "autopilot/t4-guard") -> int | None:
-    try:
-        data = _gh_api_json(f"repos/{repo}/commits/{head_sha}/check-runs?check_name={name}&per_page=20")
-    except Exception:
-        return None
-    runs = (data or {}).get("check_runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list):
-        return None
-    for cr in runs:
-        if isinstance(cr, dict) and cr.get("name") == name and cr.get("id"):
-            return int(cr["id"])
-    return None
-
-
-def publish_check_run(
+def publish_status(
     repo: str,
     head_sha: str,
     result: dict[str, Any],
     *,
     runner: Callable[[list[str], str], Any] | None = None,
-    lookup_fn: Callable[[str, str], int | None] | None = None,
     allow_fork_readonly: bool = False,
 ) -> dict[str, Any]:
-    """Publish or update existing `autopilot/t4-guard` check run on PR head_sha."""
+    """Publish `autopilot/t4-guard` commit status on PR head_sha."""
     if not SHA40_RE.match(head_sha or ""):
-        raise ValueError(f"invalid head_sha for check run: {head_sha!r}")
-    conclusion = _check_run_conclusion(result)
+        raise ValueError(f"invalid head_sha for commit status: {head_sha!r}")
+    state = _status_state(result)
     payload: dict[str, Any] = {
-        "name": "autopilot/t4-guard",
-        "head_sha": head_sha,
-        "status": "completed",
-        "conclusion": conclusion,
-        "output": {
-            "title": _check_run_title(result),
-            "summary": str(result.get("message") or ""),
-        },
+        "state": state,
+        "context": "autopilot/t4-guard",
+        "description": _status_description(result),
     }
-    if conclusion == "action_required":
-        pr_num = (result.get("snapshot") or {}).get("pr_number")
+    pr_num = (result.get("snapshot") or {}).get("pr_number")
+    if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
         server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
-        if isinstance(pr_num, int) and not isinstance(pr_num, bool) and pr_num > 0:
-            payload["details_url"] = f"{server_url}/{repo}/pull/{pr_num}"
-    existing_id = lookup_fn(repo, head_sha) if lookup_fn is not None else (_find_existing_check_run_id(repo, head_sha) if runner is None else None)
-    if existing_id:
-        endpoint = f"repos/{repo}/check-runs/{existing_id}"
-        method = "PATCH"
-        payload.pop("head_sha", None)
-    else:
-        endpoint = f"repos/{repo}/check-runs"
-        method = "POST"
-    cmd = ["gh", "api", endpoint, "-X", method, "--input", "-"]
+        payload["target_url"] = f"{server_url}/{repo}/pull/{pr_num}"
+    endpoint = f"repos/{repo}/statuses/{head_sha}"
+    cmd = ["gh", "api", endpoint, "-X", "POST", "--input", "-"]
     raw_payload = json.dumps(payload, ensure_ascii=False)
     if runner is not None:
         runner(cmd, raw_payload)
@@ -557,7 +535,7 @@ def publish_check_run(
         err = proc.stderr.strip()
         if allow_fork_readonly and ("Resource not accessible by integration" in err or "403" in err):
             return {"skipped_fork_readonly": True, **payload}
-        raise RuntimeError(f"gh api {method} check-runs failed ({proc.returncode}): {err}")
+        raise RuntimeError(f"gh api POST statuses failed ({proc.returncode}): {err}")
     return payload
 
 
@@ -566,11 +544,11 @@ def main(argv: list[str] | None = None) -> int:
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--snapshot", help="离线 JSON 快照文件路径")
     mode.add_argument("--github-live", action="store_true", help="从环境变量 REPO/PR_NUMBER/BASE_CHECKOUT 实时拉取 GitHub PR 快照")
-    p.add_argument("--publish-check", action="store_true", help="在 --github-live 下把 autopilot/t4-guard Check Run 写回 head_sha")
+    p.add_argument("--publish-check", action="store_true", help="在 --github-live 下把 autopilot/t4-guard Commit Status 写回 head_sha")
     p.add_argument("--out-md", help="输出 Markdown 摘要文件")
     a = p.parse_args(argv)
 
-    published_check_ok = False
+    published_ok = False
     if a.snapshot:
         with open(a.snapshot, encoding="utf-8") as fh:
             snap = json.load(fh)
@@ -590,19 +568,19 @@ def main(argv: list[str] | None = None) -> int:
             head_sha = str((res.get("snapshot") or {}).get("head_sha") or "")
             if SHA40_RE.match(head_sha):
                 is_fork = bool(snap.get("head_repo_fork"))
-                pub = publish_check_run(
+                pub = publish_status(
                     repo,
                     head_sha,
                     res,
                     allow_fork_readonly=(is_fork and event_name in ("pull_request", "pull_request_review")),
                 )
                 if pub.get("skipped_fork_readonly"):
-                    print("[fork PR readonly token: check-runs POST skipped; job exit status enforces t4-guard]")
+                    print("[fork PR readonly token: commit status POST skipped; job exit status enforces t4-guard]")
                 else:
-                    published_check_ok = True
+                    published_ok = True
 
-    conclusion = _check_run_conclusion(res)
-    status_icon = "✅" if conclusion == "success" else ("⚠️" if conclusion == "action_required" else "❌")
+    state = _status_state(res)
+    status_icon = "✅" if state == "success" else ("⚠️" if state == "pending" else "❌")
     summary = f"{status_icon} t4-guard [{res['reason']}]: {res['message']}"
     print(summary)
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -610,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(a.out_md).write_text(summary + "\n", encoding="utf-8")
     if res["ok"]:
         return 0
-    if a.publish_check and published_check_ok and conclusion == "action_required":
+    if a.publish_check and published_ok and state == "pending":
         return 0
     return 1
 
