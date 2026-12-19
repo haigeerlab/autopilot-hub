@@ -1,1 +1,1 @@
-{"schema": "autopilot.standard-target/v1", "hub_target": "6670ce87964d1ad06fda595b0342f740aaaa1ebe", "since": "2026-12-15", "note": "plugin-standard H1 target baseline (v2 convergence + t4-guard); change only with a hub PR"}
+{"schema": "autopilot.standard-target/v1", "hub_target": "6cf70d204bf2d0d1398ac0635242ff1a78eb2741", "since": "2026-12-20", "note": "plugin-standard H1 target baseline (v2 convergence + Commit Statuses t4-guard); change only with a hub PR"}
