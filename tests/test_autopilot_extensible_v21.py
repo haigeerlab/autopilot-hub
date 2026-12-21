@@ -916,7 +916,7 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
                 self.assertIn("--module", p.stdout)
 
         rt = ROOT / "plugins" / "autopilot" / "runtime"
-        for rel in ("core/config.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py"):
+        for rel in ("core/config.py", "core/harness.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py"):
             self.assertEqual((rt / rel).read_bytes(), (ROOT / rel).read_bytes(), f"runtime drift: {rel}")
 
 

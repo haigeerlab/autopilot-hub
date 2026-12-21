@@ -327,7 +327,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
         # 1. Bundled runtime parity check
         rt = ROOT / "plugins" / "autopilot" / "runtime"
         for rel in (
-            "core/__init__.py", "core/config.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py",
+            "core/__init__.py", "core/config.py", "core/harness.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py",
             "adapters/__init__.py",
             "adapters/forge/__init__.py", "adapters/forge/github.py", "adapters/forge/gitlab.py",
             "adapters/project/__init__.py", "adapters/project/plugin.py", "adapters/project/frontend.py", "adapters/project/service.py",

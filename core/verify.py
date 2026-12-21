@@ -14,8 +14,15 @@ from pathlib import Path
 from typing import Any
 
 from core.config import ConfigError, GOVERNANCE_FILES, load_governance
+from core.harness import probe_arch_harness
 
 MAX_CAPTURED_CHARS = 65536
+
+
+def _attach_harness(payload: dict[str, Any], harness_info: dict[str, Any] | None) -> dict[str, Any]:
+    if harness_info is not None:
+        payload["archHarness"] = harness_info
+    return payload
 
 
 def _scrubbed_env() -> dict[str, str]:
@@ -147,17 +154,22 @@ def run_verify(
             2,
         )
 
+    harness_info = probe_arch_harness(root)
+
     if not execute:
         preview = [{"id": sid, "command": cmd, "status": "planned"} for sid, cmd in plan_steps]
         return (
-            {
-                "ok": True,
-                "command": "verify",
-                "mode": mode,
-                "dryRun": True,
-                "steps": preview,
-                "summary": f"autopilot verify ({mode}, dry-run): {len(preview)} step(s) planned",
-            },
+            _attach_harness(
+                {
+                    "ok": True,
+                    "command": "verify",
+                    "mode": mode,
+                    "dryRun": True,
+                    "steps": preview,
+                    "summary": f"autopilot verify ({mode}, dry-run): {len(preview)} step(s) planned",
+                },
+                harness_info,
+            ),
             0,
         )
 
@@ -188,15 +200,18 @@ def run_verify(
                 }
             )
             return (
-                {
-                    "ok": False,
-                    "command": "verify",
-                    "mode": mode,
-                    "dryRun": False,
-                    "steps": executed_steps,
-                    "error": err_msg,
-                    "summary": f"autopilot verify ({mode}): failed at {sid} (os-error)",
-                },
+                _attach_harness(
+                    {
+                        "ok": False,
+                        "command": "verify",
+                        "mode": mode,
+                        "dryRun": False,
+                        "steps": executed_steps,
+                        "error": err_msg,
+                        "summary": f"autopilot verify ({mode}): failed at {sid} (os-error)",
+                    },
+                    harness_info,
+                ),
                 1,
             )
 
@@ -216,26 +231,32 @@ def run_verify(
         if proc.returncode != 0:
             err_msg = f"{sid} 退出码为 {proc.returncode}"
             return (
-                {
-                    "ok": False,
-                    "command": "verify",
-                    "mode": mode,
-                    "dryRun": False,
-                    "steps": executed_steps,
-                    "error": err_msg,
-                    "summary": f"autopilot verify ({mode}): failed at {sid} (exit={proc.returncode})",
-                },
+                _attach_harness(
+                    {
+                        "ok": False,
+                        "command": "verify",
+                        "mode": mode,
+                        "dryRun": False,
+                        "steps": executed_steps,
+                        "error": err_msg,
+                        "summary": f"autopilot verify ({mode}): failed at {sid} (exit={proc.returncode})",
+                    },
+                    harness_info,
+                ),
                 1,
             )
 
     return (
-        {
-            "ok": True,
-            "command": "verify",
-            "mode": mode,
-            "dryRun": False,
-            "steps": executed_steps,
-            "summary": f"autopilot verify ({mode}): {len(executed_steps)} step(s) passed",
-        },
+        _attach_harness(
+            {
+                "ok": True,
+                "command": "verify",
+                "mode": mode,
+                "dryRun": False,
+                "steps": executed_steps,
+                "summary": f"autopilot verify ({mode}): {len(executed_steps)} step(s) passed",
+            },
+            harness_info,
+        ),
         0,
     )
