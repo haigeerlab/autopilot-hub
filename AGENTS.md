@@ -7,7 +7,7 @@ Codex 进入本仓库时读这份文件。
 
 本仓库是 haigeerlab 自动维护系统 autopilot 的中心仓库（单人轻量发版 `solo-release`、插件开发规范与共用检查均在此维护），各仓库按 40 位提交 SHA 引用。开发规范见 [docs/plugin-standard.md](docs/plugin-standard.md)。
 
-- **合并口径（`WORKFLOW-LITE` + 规范 F3）**：`.github/workflows/`、发布配置与版本号文件、权限令牌密钥配置、hub 接管配置（`.github/autopilot.yml` 等）判 T4，由用户在对话里确认合并；已通过全量测试与独立只读红线终检的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`）。
+- **合并口径（`WORKFLOW-LITE` + 规范 F3）**：`.github/workflows/`、非纯升版发布配置（纯递增 SemVer 的插件清单与 `package.json` 顶层升版已由 `version-bump-only` 豁免为 T2，可 `--auto` 自动合并）、权限令牌密钥配置、hub 接管配置（`.github/autopilot.yml` 等）判 T4，由用户在对话里确认合并；已通过全量测试与独立只读红线终检的低风险 PR，开完 PR 直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`）。
 - **只用 Python 标准库**，兼容 macOS 自带的 `/usr/bin/python3`（3.9）。日常改完跑 `scripts/validate.sh --quick`；合并前跑全量，两遍：`scripts/validate.sh` 和 `PYTHON=/usr/bin/python3 scripts/validate.sh`。
 - **先写测试再实现**；模块规格写在 `spec/`（`spec/CAPABILITY-MAP.md`、`spec/<id>.md`）。
 - **提交说明、PR 标题和正文用中文**，第一行带类型前缀（feat / fix / docs / chore / test / ci / refactor）。代码和注释沿用仓库原有英文。
