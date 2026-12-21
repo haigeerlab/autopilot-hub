@@ -30,8 +30,10 @@ TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.
 CHECKBOX = re.compile(r"\[[xX ]\]")
 VERSION_MANIFESTS = (".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
                      ".antigravity-plugin/plugin.json", ".claude-plugin/marketplace.json")
+PACKAGE_JSON = "package.json"
 SEMVER = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 VERSION_LINE = re.compile(r'^(\s*"version"\s*:\s*")([^"]+)("(?:,)?\s*)$')
+TOP_LEVEL_VERSION_LINE = re.compile(r'^((?:  |\t)"version"\s*:\s*")([^"]+)("(?:,)?\s*)$')
 
 
 def load_templates(path=TEMPLATES):
@@ -127,35 +129,55 @@ def is_version_manifest(path):
     return any(path == m or path.endswith("/" + m) for m in VERSION_MANIFESTS)
 
 
-def _valid_version_block(removed, added):
+def is_package_json(path):
+    path = path.replace(os.sep, "/")
+    return path == PACKAGE_JSON or path.endswith("/" + PACKAGE_JSON)
+
+
+def _semver_tuple(version_str):
+    return tuple(int(part) for part in version_str.split("."))
+
+
+def _valid_version_block(removed, added, *, line_re=VERSION_LINE, single_line=False):
     if not removed or len(removed) != len(added):
         return False
+    if single_line and len(removed) != 1:
+        return False
     for old_line, new_line in zip(removed, added):
-        m1, m2 = VERSION_LINE.match(old_line), VERSION_LINE.match(new_line)
+        m1, m2 = line_re.match(old_line), line_re.match(new_line)
         if not (m1 and m2) or m1.group(1) != m2.group(1) or m1.group(3) != m2.group(3):
             return False
-        if not (SEMVER.fullmatch(m1.group(2)) and SEMVER.fullmatch(m2.group(2))) or m1.group(2) == m2.group(2):
+        if not (SEMVER.fullmatch(m1.group(2)) and SEMVER.fullmatch(m2.group(2))):
+            return False
+        if _semver_tuple(m2.group(2)) <= _semver_tuple(m1.group(2)):
             return False
     return True
 
 
 def version_bump_tier(path, patch, status=None):
-    """T2 when a manifest patch only bumps valid SemVer `version` strings, else None."""
-    if not is_version_manifest(path) or status in ("added", "removed", "renamed") or not patch:
+    """T2 when a manifest or top-level package.json patch only bumps SemVer `version` upward, else None."""
+    manifest_mode = is_version_manifest(path)
+    pkg_mode = is_package_json(path)
+    if (not manifest_mode and not pkg_mode) or status not in (None, "modified") or not patch:
         return None
+    if any(ch in patch for ch in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")):
+        return None
+    line_re = TOP_LEVEL_VERSION_LINE if pkg_mode else VERSION_LINE
     in_hunk, blocks, rem_block, add_block = False, 0, [], []
 
     def flush():
         nonlocal blocks, rem_block, add_block
         if not (rem_block or add_block):
             return True
-        if not _valid_version_block(rem_block, add_block):
+        if not _valid_version_block(rem_block, add_block, line_re=line_re, single_line=pkg_mode):
             return False
         blocks += 1
         rem_block, add_block = [], []
         return True
 
-    for line in patch.splitlines():
+    for line in patch.split("\n"):
+        if line == "":
+            continue
         if line.startswith("@@"):
             if not flush():
                 return None
@@ -172,9 +194,13 @@ def version_bump_tier(path, patch, status=None):
             rem_block.append(line[1:])
         elif line.startswith("+"):
             add_block.append(line[1:])
+        else:
+            return None
     if not flush() or blocks == 0:
         return None
-    return "T2", "version-bump-only：仅修改合法 SemVer 版本号"
+    if pkg_mode and blocks != 1:
+        return None
+    return "T2", "version-bump-only：仅递增合法 SemVer 版本号"
 
 
 def file_tier(layer_list, default, path, mechanical, version_bump=None):
@@ -222,12 +248,15 @@ def classify(files, templates, config=None, verified=()):
                 "human_only": False, "human_reasons": [],
                 "category": category, "files": [], "notes": notes}
     spec_guard = templates["spec_guard"]
-    for f in files:
+    version_bump_indices = set()
+    for idx, f in enumerate(files):
         path = f["filename"]
         kind = next((kind for kind in ("tasks", "spec") if any_match(spec_guard[kind], path)), None)
         mechanical = spec_guard_tier(kind, f.get("patch")) if kind else None
         version_bump = version_bump_tier(path, f.get("patch"), f.get("status"))
         t, why = file_tier(layer_list, default, path, mechanical, version_bump=version_bump)
+        if version_bump and why == version_bump[1]:
+            version_bump_indices.add(idx)
         per_file.append({"file": path, "tier": t, "rule": why})
         if path == CAPABILITY_MAP:
             human_reasons.append("能力图改动要用户批")
@@ -263,7 +292,12 @@ def classify(files, templates, config=None, verified=()):
     if len(counted_files) > b["files_over"]:
         apply_scale_bump(f"改动 {len(counted_files)} 个文件，超过 {b['files_over']}")
 
-    deps = [f["filename"] for f in files if any_match(templates["dependency_files"], f["filename"])]
+    deps = [
+        f["filename"]
+        for idx, f in enumerate(files)
+        if idx not in version_bump_indices
+        and any_match(templates["dependency_files"], f["filename"])
+    ]
     if deps and rank(tier) < 3:
         tier = "T3"
         reasons.append(f"改了依赖文件 {', '.join(deps)}，至少 T3")

@@ -5,7 +5,7 @@
 - 公开仓严禁出现真实本机路径、当前用户名或明文密钥，也严禁读写或上传用户隐私知识库。
 - 运行时代码与规则脚本仅使用 Python 3.9+ 标准库零依赖，Shell 入口必须兼容 macOS Bash 3.2。
 - 改动 `core/`、`adapters/`、`checkup/`、`admission/`、`risk/`、`pipeline/` 或 `standard-target.json` 须逐字节同步 `plugins/autopilot/runtime/`。
-- 触及 `.github/`、发版版本、权限或 `rules/` 等 T4 路径严禁挂载 `--auto` 自动合并，且严禁对未审查外部 PR 静默 `--execute`。
+- 触及 `.github/`、非纯升版发版配置、权限或 `rules/` 等 T4 路径严禁挂载 `--auto` 自动合并（仅严格递增 SemVer 的 `version-bump-only` 清单与 `package.json` 顶层升版豁免为 T2），且严禁对未审查外部 PR 静默 `--execute`。
 - 严禁复活常驻 `watch` 守护进程或使用 `sleep` / 阻塞式 shell 轮询替代会话内非阻塞定时观测。
 - 插件发布物须保持 Claude/Codex/AGY 三宿主清单齐全与版本一致；插件指令提及单宿主专有工具时须同文给出多宿主路由与降级口径。
 - 改动调用方执行链（`rules/`、`.github/workflows/`、`core/`、`adapters/`、`plugins/autopilot/` 等）须按 H1 规范显式提醒升钉。

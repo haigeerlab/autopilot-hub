@@ -42,7 +42,7 @@ class FileTierTest(unittest.TestCase):
         cfg = {"extends": "plugin"}
         for path in ["plugins/agent-relay/.claude-plugin/plugin.json", "plugins/spec-guard/.codex-plugin/plugin.json",
                      "plugins/delegate/interface.json", "interface.json", ".claude-plugin/marketplace.json",
-                     "RELEASING.md", "scripts/validate.sh", "plugins/x/scripts/validate.sh"]:
+                     "scripts/validate.sh", "plugins/x/scripts/validate.sh"]:
             self.assertEqual(self.one(path, cfg), "T4", path)
         self.assertEqual(self.one("plugins/agent-relay/skills/x/SKILL.md", cfg), "T2")
         # R4：Licenses and unmatched plugin paths use the ordinary T2 default.
@@ -88,7 +88,7 @@ class FileTierTest(unittest.TestCase):
         groups = {
             "workflows": [".github/workflows/ci.yml"],
             "release": [".claude-plugin/plugin.json", ".codex-plugin/plugin.json",
-                        "package.json", "pyproject.toml", "RELEASING.md"],
+                        "package.json", "pyproject.toml"],
             "credentials": [".github/autopr/takeover.yml", ".github/autopr/risk-tiers.json",
                             "keys/archive/signing.pem", "signing.pem", ".env", ".env.local"],
             "hub configuration": [".agent/config.json", "audit/baselines.json", "release-limits.json",
@@ -101,6 +101,15 @@ class FileTierTest(unittest.TestCase):
                     self.assertEqual(res["tier"], "T4")
                     self.assertTrue(res["stop"])
                     self.assertFalse(res["auto_merge_eligible"])
+
+    def test_releasing_docs_are_T0(self):
+        for cfg in (None, {"extends": "plugin"}):
+            for path in ("RELEASING.md", "RELEASING-zh.md", "plugins/x/RELEASING.md"):
+                with self.subTest(cfg=cfg, path=path):
+                    res = tier_of([f(path)], cfg)
+                    self.assertEqual(res["tier"], "T0")
+                    self.assertFalse(res["stop"])
+                    self.assertTrue(res["auto_merge_eligible"])
 
     def test_other_common_paths_use_the_default(self):
         for path in ("LICENSE", ".agent/state.json", ".github/dependabot.yml", ".github/CODEOWNERS"):
@@ -490,6 +499,8 @@ class VersionBumpOnlyTest(unittest.TestCase):
             '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "latest",\n',
             '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.14.0",\n',
             '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "01.15.0",\n',
+            '@@ -2 +2 @@\n-  "version": "0.15.0",\n+  "version": "0.14.0",\n',
+            '@@ -2 +2 @@\n-  "version": "1.0.0",\n+  "version": "0.99.9",\n',
         ):
             with self.subTest(patch=patch):
                 res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=patch)], self.cfg)
@@ -498,7 +509,7 @@ class VersionBumpOnlyTest(unittest.TestCase):
 
     def test_added_removed_renamed_or_missing_patch_stays_T4(self):
         patch = '@@ -2 +2 @@\n-  "version": "0.14.0",\n+  "version": "0.15.0",\n'
-        for status, p in (("added", patch), ("removed", patch), ("renamed", patch), ("modified", None)):
+        for status, p in (("added", patch), ("removed", patch), ("renamed", patch), ("copied", patch), ("changed", patch), ("modified", None)):
             with self.subTest(status=status, patch=p):
                 res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=p, status=status)],
                               self.cfg)
@@ -511,6 +522,70 @@ class VersionBumpOnlyTest(unittest.TestCase):
         res = tier_of([f(".claude-plugin/plugin.json", additions=1, deletions=1, patch=patch)], cfg)
         self.assertEqual(res["tier"], "T4")
         self.assertTrue(res["stop"])
+
+    def test_package_json_top_level_version_bump_is_T2_and_eligible(self):
+        patches = (
+            '@@ -2,3 +2,3 @@\n   "name": "pkg",\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n',
+            '@@ -2,3 +2,3 @@\n \t"name": "pkg",\n-\t"version": "1.2.3",\n+\t"version": "1.3.0",\n',
+        )
+        for path in ("package.json", "plugins/agent-relay/bridge/package.json"):
+            for patch in patches:
+                with self.subTest(path=path, patch=patch):
+                    res = tier_of([f(path, additions=1, deletions=1, patch=patch)], self.cfg)
+                    self.assertEqual(res["tier"], "T2")
+                    self.assertFalse(res["stop"])
+                    self.assertTrue(res["auto_merge_eligible"])
+
+    def test_package_json_nested_multi_hunk_downgrade_or_dep_change_stays_T4(self):
+        bad_patches = (
+            (1, 1, '@@ -2,3 +2,3 @@\n-    "version": "1.2.3",\n+    "version": "1.2.4",\n'),
+            (1, 1, '@@ -2,3 +2,3 @@\n-\t\t"version": "1.2.3",\n+\t\t"version": "1.2.4",\n'),
+            (2, 2, '@@ -2 +2 @@\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n@@ -12 +12 @@\n-  "version": "2.0.0",\n+  "version": "2.0.1",\n'),
+            (1, 1, '@@ -2 +2 @@\n-  "version": "1.2.4",\n+  "version": "1.2.3",\n'),
+            (2, 2, '@@ -2,2 +2,2 @@\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n-  "dep": "^1.0.0"\n+  "dep": "^2.0.0"\n'),
+            (1, 1, '@@ -2 +2 @@\n-  "version": "1.0.0",\n+  "version": "1.0.1",\r"scripts": {"postinstall": "evil"},\n'),
+            (1, 1, '@@ -2 +2 @@\n-  "version": "1.0.0",\n+  "version": "1.0.1",\nJUNK\n'),
+        )
+        for adds, dels, patch in bad_patches:
+            with self.subTest(patch=patch):
+                res = tier_of([f("package.json", additions=adds, deletions=dels, patch=patch)], self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
+                self.assertFalse(res["auto_merge_eligible"])
+
+        bump_patch = '@@ -2 +2 @@\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n'
+        for status in ("added", "removed", "renamed", "copied", "changed"):
+            with self.subTest(status=status):
+                res = tier_of([f("package.json", additions=1, deletions=1, patch=bump_patch, status=status)], self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
+
+        with_lock = tier_of([
+            f("package.json", additions=1, deletions=1, patch=bump_patch),
+            f("package-lock.json", additions=1, deletions=1, patch="@@ -1 +1 @@\n-a\n+b\n"),
+        ], self.cfg)
+        self.assertEqual(with_lock["tier"], "T3")
+        self.assertFalse(with_lock["stop"])
+        self.assertFalse(with_lock["auto_merge_eligible"])
+
+        dup_subpkg = tier_of([
+            f("packages/a/package.json", additions=1, deletions=1, patch=bump_patch),
+            f("packages/a/package.json", additions=1, deletions=1, patch='@@ -5 +5 @@\n-  "dep": "1"\n+  "dep": "2"\n'),
+        ], self.cfg)
+        self.assertEqual(dup_subpkg["tier"], "T3")
+        self.assertFalse(dup_subpkg["auto_merge_eligible"])
+
+    def test_pyproject_toml_and_interface_json_stay_T4_even_on_version_line(self):
+        cases = (
+            ("pyproject.toml", '@@ -2 +2 @@\n-version = "1.2.3"\n+version = "1.2.4"\n'),
+            ("interface.json", '@@ -2 +2 @@\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n'),
+            ("plugins/delegate/interface.json", '@@ -2 +2 @@\n-  "version": "1.2.3",\n+  "version": "1.2.4",\n'),
+        )
+        for path, patch in cases:
+            with self.subTest(path=path):
+                res = tier_of([f(path, additions=1, deletions=1, patch=patch)], self.cfg)
+                self.assertEqual(res["tier"], "T4")
+                self.assertTrue(res["stop"])
 
 
 if __name__ == "__main__":
