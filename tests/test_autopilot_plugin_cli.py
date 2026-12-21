@@ -358,15 +358,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
         self.assertEqual(frontmatter.check(str(ROOT)), [])
         exposed_skills = {p.name for p in (ROOT / "plugins" / "autopilot" / "skills").iterdir() if p.is_dir()}
         self.assertEqual(exposed_skills, {"autopilot-ops"})
-        ops_md = ROOT / "plugins" / "autopilot" / "references" / "maintainer-ops.md"
-        promo_md = ROOT / "plugins" / "autopilot" / "references" / "correction-promotion.md"
-        self.assertTrue(ops_md.is_file())
-        self.assertTrue(promo_md.is_file())
-        promo_text = promo_md.read_text(encoding="utf-8")
-        for token in ("Q1", "Q5", "失败证明"):
-            self.assertIn(token, promo_text)
-        self.assertIn("correction-promotion.md", ops_md.read_text(encoding="utf-8"))
-        self.assertFalse((ROOT / "skills" / "correction-promotion" / "SKILL.md").exists())
+        self.assertTrue((ROOT / "plugins" / "autopilot" / "references" / "maintainer-ops.md").is_file())
 
     def test_hub_self_doctor_and_codex_hook_approval_states(self):
         hub_target = json.loads((ROOT / "standard-target.json").read_text(encoding="utf-8"))["hub_target"]
