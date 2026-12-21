@@ -21,6 +21,6 @@ jobs:
       pull-requests: read
       issues: read
       statuses: write
-    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@6cf70d204bf2d0d1398ac0635242ff1a78eb2741
+    uses: haigeerlab/autopilot-hub/.github/workflows/t4-guard.yml@eb1ccfb16cc72e9519a456efc378c2c35a85bfe4
     with:
-      hub_ref: 6cf70d204bf2d0d1398ac0635242ff1a78eb2741
+      hub_ref: eb1ccfb16cc72e9519a456efc378c2c35a85bfe4
