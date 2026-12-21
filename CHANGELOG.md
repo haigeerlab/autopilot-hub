@@ -6,6 +6,18 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+### Added / Changed
+- **收紧并扩展 `version-bump-only` 自动合并豁免**（`#166`，`eb1ccfb`）：要求严格递增 SemVer（`new > old`），支持 4 个插件清单及 `package.json` 顶层 `version` 单行升版豁免为 T2（可挂载 `--auto` 自动合并），`RELEASING*.md` 降为 T0；补齐裸 `\r` 及非标准换行符拒绝、`status` 白名单与未知 hunk 前缀 fail-closed 护栏。
+
+### Fixed
+- **根治 `t4-guard` 跨 `check_suite` superseded 死锁**（`#164`，`6cf70d2`）：将状态发布切至 Commit Statuses API（`statuses: write`），避免同 `head_sha` 多次触发时被旧套件覆盖卡死。
+
+### Docs / CI
+- **适配 `kb` 自动沉淀口径**（`#163`，`cf010fa`）：更新收尾知识回流口径以适配 `kb` 门禁自动沉淀。
+- **同步升钉基线**（`#165` `5eebf53`、`#167` `cdc13f9`）：升钉 `self-t4-guard.yml` 与 `standard-target.json`，当前共享规则目标基线 `eb1ccfb16cc72e9519a456efc378c2c35a85bfe4`。
+
 ### Changed (v2 / v2.1 主线收敛)
 - **移除审签标记与未批准产物拦截**（`5872250`）：`risk/tiers.py`（及 `plugins/autopilot/runtime/risk/tiers.py`）移除已退役的 `spec-guard` 审签标记与未批准产物拦截逻辑。
 - **彻底退役 `no-weakened-assertion`**（`6670ce8`）：移除高误报的机械断言计数脚本 `rules/no_weakened_assertion.py` 及 `.github/workflows/rules.yml` 中对应步骤，改由槽位 3 `code-reviewer` 语义审查把关。
