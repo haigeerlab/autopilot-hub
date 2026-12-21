@@ -1,10 +1,6 @@
----
-name: correction-promotion
-description: 同一类错误在本仓库被纠正两次及以上时，把它晋升为架构约束、类型、检查器或测试，让下一个 agent 写不出这个错，并单独开一个 PR。autopilot 编排会话在 correction:<类名> 计数到 2（出现「晋升候选」issue）时调用；用户说"这个错别再犯了""沉淀成规则"时也可以用。
-disable-model-invocation: true
----
-
 # 纠错晋升
+
+> **已归档（2026-12）**：核心方法论（Q1→Q5 倒推、6 行自愈报错、失败证明）已收口至 [plugins/autopilot/references/correction-promotion.md](../../plugins/autopilot/references/correction-promotion.md)（按需加载、零常驻上下文税）；本文件仅留存旧版 slice-6 方案历史记录。
 
 要改的是仓库，不是提示词。目标是：一处改动只看所在的那个文件是对的，放到整个仓库里也必须是对的。（出处：pstack `/correct`）
 

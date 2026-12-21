@@ -303,3 +303,18 @@ class ReadBackTest(unittest.TestCase):
         res = c.record(never, REPO, "x-class", "one", "r1", sleep=slept.append)
         self.assertFalse(res["visible"])
         self.assertEqual(len(slept), 5)
+
+
+class CorrectionPromotionRefTest(unittest.TestCase):
+    def test_consolidated_reference_and_legacy_removal(self):
+        refs = os.path.join(ROOT, "plugins", "autopilot", "references")
+        promo_md = os.path.join(refs, "correction-promotion.md")
+        ops_md = os.path.join(refs, "maintainer-ops.md")
+        self.assertTrue(os.path.isfile(promo_md))
+        with open(promo_md, encoding="utf-8") as fh:
+            promo_text = fh.read()
+        for token in ("Q1", "Q5", "失败证明"):
+            self.assertIn(token, promo_text)
+        with open(ops_md, encoding="utf-8") as fh:
+            self.assertIn("correction-promotion.md", fh.read())
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "skills", "correction-promotion", "SKILL.md")))
