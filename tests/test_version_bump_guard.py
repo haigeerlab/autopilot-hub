@@ -1,15 +1,27 @@
 """End-to-end t4-guard tests for version-bump-only and RELEASING docs."""
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from rules.t4_guard import evaluate_t4_guard  # noqa: E402
-from test_t4_guard import make_base_checkout, make_snapshot  # noqa: E402
+evaluate_t4_guard = None
+make_base_checkout = None
+make_snapshot = None
+
+
+def setUpModule():
+    global evaluate_t4_guard, make_base_checkout, make_snapshot
+    from test_t4_guard import make_base_checkout as _base
+    from test_t4_guard import make_snapshot as _snap
+
+    from rules.t4_guard import evaluate_t4_guard as _eval
+    evaluate_t4_guard = _eval
+    make_base_checkout = _base
+    make_snapshot = _snap
 
 
 class VersionBumpGuardTest(unittest.TestCase):
