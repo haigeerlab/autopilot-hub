@@ -112,7 +112,7 @@ def event_body(slug, summary, ref):
 def candidate_body(slug, events):
     block = json.dumps({"class": slug}, ensure_ascii=False)
     lines = [f"`{slug}` 这一类已经被纠正 {len(events)} 次。要不要沉淀成规则？", "",
-             "沉淀的做法见 `skills/correction-promotion/SKILL.md`：先看能不能改架构或类型，其次检查器，最后才写规则。",
+             "沉淀的做法见 `plugins/autopilot/references/correction-promotion.md`：先看能不能改架构或类型，其次检查器，最后才写规则。",
              "", "**全部事件**："]
     for i in events:
         payload = issue_payload(i) or {}
