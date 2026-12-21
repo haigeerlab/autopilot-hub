@@ -15,15 +15,8 @@ from adapters.forge import get_forge_adapter
 from adapters.forge.github import _assert_no_symlink_path, apply_atomic_writes
 from adapters.project import get_project_adapter
 from checkup import yamlsub
-from core.config import (
-    ConfigError,
-    GOVERNANCE_FILES,
-    LEGACY_INTERFACE_FILE,
-    LEGACY_RISK_FILES,
-    _validate_governance_schema,
-    effective_takeover,
-    load_governance,
-)
+from core.config import ConfigError, GOVERNANCE_FILES, LEGACY_INTERFACE_FILE, LEGACY_RISK_FILES, _validate_governance_schema, effective_takeover, load_governance
+from core.harness import build_doctor_check, probe_arch_harness
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 HUB_ROOT = Path(__file__).resolve().parents[1]
@@ -576,6 +569,10 @@ def lifecycle_doctor(
         checks.append({"id": "config:enabled", "status": "warn", "detail": "enabled: false（仓库级总开关关闭）"})
     else:
         checks.extend(f_adapter.doctor_checks(root, gov, expected_hub_sha))
+    harness_info = probe_arch_harness(root)
+    harness_check = build_doctor_check(harness_info)
+    if harness_check is not None:
+        checks.append(harness_check)
 
     codex_check = _check_codex_hook_status(Path(codex_config_path) if codex_config_path is not None else None)
     host_ready = True
@@ -591,18 +588,14 @@ def lifecycle_doctor(
         summary = f"仓库配置检查通过；宿主提醒：{codex_check['detail']}"
     else:
         summary = "doctor 检查通过"
-    return {
-        "ok": ok,
-        "repo_ok": repo_ok,
-        "host_ready": host_ready,
-        "command": "doctor",
-        "forge": gov["forge"],
-        "template": gov["template"],
-        "enabled": gov["enabled"],
-        "takeover": takeover,
-        "checks": checks,
-        "summary": summary,
+    result: dict[str, Any] = {
+        "ok": ok, "repo_ok": repo_ok, "host_ready": host_ready, "command": "doctor",
+        "forge": gov["forge"], "template": gov["template"], "enabled": gov["enabled"],
+        "takeover": takeover, "checks": checks, "summary": summary,
     }
+    if harness_info is not None:
+        result["archHarness"] = harness_info
+    return result
 
 
 def lifecycle_sync_pin(
