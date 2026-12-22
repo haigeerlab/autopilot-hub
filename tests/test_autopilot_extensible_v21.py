@@ -533,8 +533,9 @@ class AutopilotExtensibleV21Test(unittest.TestCase):
         self.assertIn("autopilot status", text)
         self.assertIn("--module", text)
         self.assertIn("autopilot verify", text)
-        self.assertIn("delegate:review --backend agy", text)
-        self.assertIn("AGY 不可用则报告未审", text)
+        self.assertIn("delegate:review --author-host", text)
+        self.assertIn("review_backend_by_host", text)
+        self.assertIn("目标后端不可用则报告未审", text)
         for keyword in (
             "PASS",
             "BLOCKED",

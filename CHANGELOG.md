@@ -6,6 +6,12 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+### Changed
+- 三宿主槽位 3 第三方代码终检改为默认调用 `delegate:review --author-host <当前宿主>`（不写死 `--backend`），由用户级 `~/.config/delegate/config.json` 的 `review_backend_by_host` / `review_backend` 决定异厂商审查后端（默认 AGY→`codex`、Codex/Claude→`agy`）；仅用户明确指定其他后端时才覆盖，目标后端不可用则报告未审，禁止静默换后端。
+- 插件规则变更按 H1 需要通知下游核对升钉；本版未修改共享 CI 规则。
+
 ## [0.2.1] - 2026-12-22
 
 ### Changed
