@@ -327,7 +327,7 @@ class AutopilotPluginCliTest(unittest.TestCase):
         # 1. Bundled runtime parity check
         rt = ROOT / "plugins" / "autopilot" / "runtime"
         for rel in (
-            "core/__init__.py", "core/config.py", "core/harness.py", "core/verify.py", "core/metrics.py", "core/lifecycle.py",
+            "core/__init__.py", "core/config.py", "core/harness.py", "core/verify.py", "core/lifecycle.py",
             "adapters/__init__.py",
             "adapters/forge/__init__.py", "adapters/forge/github.py", "adapters/forge/gitlab.py",
             "adapters/project/__init__.py", "adapters/project/plugin.py", "adapters/project/frontend.py", "adapters/project/service.py",
@@ -1305,10 +1305,9 @@ class AutopilotPluginCliTest(unittest.TestCase):
             root = Path(tmp) / "repo"
             root.mkdir()
             state_dir = Path(tmp) / "state"
-            metrics_path = state_dir / "metrics.jsonl"
             env = dict(os.environ, AUTOPILOT_STATE_DIR=str(state_dir))
 
-            # 1) init without --confirm -> exit 2, no repo files written, no metrics
+            # 1) init without --confirm -> exit 2, no repo files written
             p_init = subprocess.run(
                 [sys.executable, "-B", str(cli_path), "init", "--repo", str(root), "--template", "service", "--hub-sha", SHA_A, "--json"],
                 capture_output=True,
@@ -1319,7 +1318,6 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_init.returncode, 2)
             self.assertIn("--confirm", p_init.stderr)
             self.assertFalse((root / ".github" / "autopilot.yml").exists())
-            self.assertFalse(metrics_path.exists())
 
             # Seed repo via confirmed init, then verify sync-pin & teardown reject without flag
             p_init_ok = subprocess.run(
@@ -1330,11 +1328,10 @@ class AutopilotPluginCliTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_init_ok.returncode, 0, p_init_ok.stderr)
-            metrics_before = metrics_path.read_text(encoding="utf-8")
             t4_wf = root / ".github" / "workflows" / "t4-guard.yml"
             t4_before = t4_wf.read_text(encoding="utf-8")
 
-            # 2) sync-pin without --execute -> exit 2, workflow untouched, no extra metric
+            # 2) sync-pin without --execute -> exit 2, workflow untouched
             p_pin = subprocess.run(
                 [sys.executable, "-B", str(cli_path), "sync-pin", "--repo", str(root), "--hub-sha", SHA_B, "--json"],
                 capture_output=True,
@@ -1345,9 +1342,8 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertEqual(p_pin.returncode, 2)
             self.assertIn("--execute", p_pin.stderr)
             self.assertEqual(t4_wf.read_text(encoding="utf-8"), t4_before)
-            self.assertEqual(metrics_path.read_text(encoding="utf-8"), metrics_before)
 
-            # 3) teardown without --confirm -> exit 2, governance/workflow preserved, no extra metric
+            # 3) teardown without --confirm -> exit 2, governance/workflow preserved
             p_td = subprocess.run(
                 [sys.executable, "-B", str(cli_path), "teardown", "--repo", str(root), "--json"],
                 capture_output=True,
@@ -1359,7 +1355,6 @@ class AutopilotPluginCliTest(unittest.TestCase):
             self.assertIn("--confirm", p_td.stderr)
             self.assertTrue((root / ".github" / "autopilot.yml").is_file())
             self.assertTrue(t4_wf.is_file())
-            self.assertEqual(metrics_path.read_text(encoding="utf-8"), metrics_before)
 
             # 4) solo-release --help clarifies --codex-marketplace is a marketplace name, not a directory path
             p_help = subprocess.run(

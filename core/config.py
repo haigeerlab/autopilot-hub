@@ -10,12 +10,8 @@ exists, `migration_mode` equivalence verification, and legacy `.github/autopr/*`
 from __future__ import annotations
 
 import json
-import os
-import re
-import subprocess
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from checkup import yamlsub
 
@@ -57,42 +53,9 @@ RELEASE_KEYS = {
     "manifests", "interfaceJson", "hooks",
 }
 
-SKILL_SLOTS = ("intake", "plan_heavy", "verify_review", "deliver_report", "retrospect")
-SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,47}\Z")
-MAX_SKILLS_PER_SLOT = 3
 MAX_EXTRA_VERIFY = 10
 MAX_EXTRA_VERIFY_LEN = 256
-VALID_WORKTREE_MODES = ("on-conflict", "always", "off")
-DEFAULT_WORKTREE_MODE = "on-conflict"
-WORKTREE_KEYS = {"mode", "root"}
 CONSTRAINTS_FILENAME = "CONSTRAINTS.md"
-
-_BASE_DEFAULT_SKILLS = {
-    "intake": ["kb:ask"],
-    "plan_heavy": ["spec-guard"],
-    "verify_review": ["delegate:review"],
-    "deliver_report": [],
-    "retrospect": ["kb:save"],
-}
-DEFAULT_SKILLS_BY_TEMPLATE = {
-    "plugin": {**_BASE_DEFAULT_SKILLS, "deliver_report": ["oil-diff"]},
-    "frontend": {**_BASE_DEFAULT_SKILLS, "deliver_report": ["oil-diff"]},
-    "service": dict(_BASE_DEFAULT_SKILLS),
-    "content": dict(_BASE_DEFAULT_SKILLS),
-    "contract": dict(_BASE_DEFAULT_SKILLS),
-}
-DEFAULT_SKILLS_FALLBACK = dict(_BASE_DEFAULT_SKILLS)
-
-
-def empty_skills() -> dict[str, list[str]]:
-    """Return all 5 skill slots initialized to empty lists."""
-    return {slot: [] for slot in SKILL_SLOTS}
-
-
-def default_skills_for_template(template: str) -> dict[str, list[str]]:
-    """Return a fresh copy of the default skills pointer table for `template`."""
-    base = DEFAULT_SKILLS_BY_TEMPLATE.get(template, DEFAULT_SKILLS_FALLBACK)
-    return {slot: list(base[slot]) for slot in SKILL_SLOTS}
 
 
 class ConfigError(ValueError):
@@ -306,24 +269,7 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
             extra_verify.append(cleaned)
     checks["extra_verify"] = extra_verify
 
-    # skills
-    skills_raw = raw.get("skills")
-    skills = default_skills_for_template(template)
-    if skills_raw is not None:
-        if not isinstance(skills_raw, dict):
-            raise ConfigError("skills 必须为映射")
-        _check_keys(skills_raw, set(SKILL_SLOTS), "skills")
-        for slot, items_raw in skills_raw.items():
-            if not isinstance(items_raw, list):
-                raise ConfigError(f"skills.{slot} 必须为字符串列表")
-            if len(items_raw) > MAX_SKILLS_PER_SLOT:
-                raise ConfigError(f"skills.{slot} 最多允许 {MAX_SKILLS_PER_SLOT} 项")
-            validated_items: list[str] = []
-            for item in items_raw:
-                if not isinstance(item, str) or not SKILL_NAME_RE.fullmatch(item):
-                    raise ConfigError(f"skills.{slot} 包含非法 Skill 标识符：{item!r}")
-                validated_items.append(item)
-            skills[slot] = validated_items
+    # Legacy `skills` key stays in TOP_KEYS and is ignored silently for backwards compatibility.
 
     # risk
     risk_raw = raw.get("risk") or {}
@@ -392,7 +338,6 @@ def _validate_governance_schema(raw: Any, forge_from_path: str) -> dict[str, Any
         "checks": checks,
         "risk": risk,
         "release": release_out,
-        "skills": skills,
     }
 
 
@@ -609,330 +554,12 @@ def effective_takeover(
     }
 
 
-def _resolve_state_dir(state_dir: str | Path | None = None) -> Path:
-    if state_dir is not None:
-        return Path(state_dir).expanduser()
-    env_dir = os.environ.get("AUTOPILOT_STATE_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir).expanduser()
-    return Path.home() / ".autopilot"
-
-
-def normalize_repo_url(url: str) -> str | None:
-    """Normalize git remote URL or slug to `host[:port]/owner/repo` (or resolved `file://` path)."""
-    if not isinstance(url, str):
-        return None
-    s = url.strip()
-    if not s or any(ch.isspace() for ch in s) or "?" in s or "#" in s:
-        return None
-
-    local_path: str | None = None
-    if s.startswith("file://"):
-        try:
-            parsed = urlparse(s)
-        except ValueError:
-            return None
-        local_path = parsed.path
-    elif s.startswith("/") or (len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\")):
-        local_path = s
-    if local_path is not None:
-        if ".." in Path(local_path).parts:
-            return None
-        resolved = str(Path(local_path).resolve()).rstrip("/")
-        if not resolved:
-            return None
-        return f"file://{resolved}"
-
-    host = ""
-    port: int | None = None
-    raw_path = ""
-    if "://" in s:
-        try:
-            parsed = urlparse(s)
-            host = (parsed.hostname or "").lower()
-            port = parsed.port
-        except ValueError:
-            return None
-        raw_path = parsed.path.lstrip("/")
-    elif ":" in s and not s.startswith(":"):
-        left, right = s.split(":", 1)
-        host_part = left.split("@", 1)[1] if "@" in left else left
-        host = host_part.lower()
-        raw_path = right.lstrip("/")
-    elif "/" in s:
-        first, rest = s.split("/", 1)
-        if "." not in first and first.lower() != "localhost":
-            return None
-        host = first.lower()
-        raw_path = rest
-    else:
-        return None
-
-    if not host or "@" in host or ".." in host or "/" in host:
-        return None
-    segs = [seg for seg in raw_path.split("/") if seg]
-    if len(segs) < 2 or any(seg in (".", "..") for seg in segs):
-        return None
-    if segs[-1].endswith(".git") and len(segs[-1]) > 4:
-        segs[-1] = segs[-1][:-4]
-    host_key = f"{host}:{port}" if port is not None else host
-    return f"{host_key}/{'/'.join(segs).lower()}"
-
-
-def _git_cmd(root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except OSError:
-        return None
-
-
-def _git_cmd_bytes(root: Path, *args: str) -> subprocess.CompletedProcess[bytes] | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            check=False,
-        )
-    except OSError:
-        return None
-
-
-def _load_trusted_repos(state_dir: str | Path | None = None) -> set[str]:
-    cfg_path = _resolve_state_dir(state_dir) / "config.json"
-    if not cfg_path.is_file():
-        return set()
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set()
-    if not isinstance(data, dict):
-        return set()
-    repos = data.get("trustedRepos")
-    if not isinstance(repos, list):
-        return set()
-    out: set[str] = set()
-    for item in repos:
-        if isinstance(item, str):
-            norm = normalize_repo_url(item)
-            if norm:
-                out.add(norm)
-    return out
-
-
-def _load_governance_at_commit(root: Path, commit_sha: str) -> dict[str, Any] | None:
-    found: list[tuple[str, str]] = []
-    for forge, rel in GOVERNANCE_FILES.items():
-        p_exists = _git_cmd(root, "cat-file", "-e", f"{commit_sha}:{rel}")
-        if p_exists is not None and p_exists.returncode == 0:
-            found.append((forge, rel))
-    if len(found) != 1:
-        return None
-    forge, rel = found[0]
-    p_show = _git_cmd(root, "show", f"{commit_sha}:{rel}")
-    if p_show is None or p_show.returncode != 0:
-        return None
-    try:
-        raw = yamlsub.loads(p_show.stdout)
-        return _validate_governance_schema(raw, forge)
-    except (ConfigError, yamlsub.YamlSubsetError, ValueError):
-        return None
-
-
-def resolve_trusted_skills(
-    root: str | Path,
-    gov: dict[str, Any],
-    *,
-    state_dir: str | Path | None = None,
-) -> tuple[dict[str, list[str]], bool]:
-    """Resolve effective soft-routing `skills` and `skillsTrusted` via the 3-tier baseline rules."""
-    base = Path(root).resolve()
-    trusted_repos = _load_trusted_repos(state_dir)
-    if not trusted_repos:
-        return empty_skills(), False
-
-    p_origin = _git_cmd(base, "remote", "get-url", "origin")
-    if p_origin is None or p_origin.returncode != 0:
-        return empty_skills(), False
-    origin_norm = normalize_repo_url(p_origin.stdout.strip())
-    if not origin_norm or origin_norm not in trusted_repos:
-        return empty_skills(), False
-
-    p_shallow = _git_cmd(base, "rev-parse", "--is-shallow-repository")
-    if p_shallow is None or p_shallow.returncode != 0 or p_shallow.stdout.strip().lower() != "false":
-        return empty_skills(), False
-
-    p_sym = _git_cmd(base, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
-    if p_sym is None or p_sym.returncode != 0 or not p_sym.stdout.strip():
-        return empty_skills(), False
-    sym_ref = p_sym.stdout.strip()
-
-    p_base_sha = _git_cmd(base, "rev-parse", "--verify", f"{sym_ref}^{{commit}}")
-    if p_base_sha is None or p_base_sha.returncode != 0:
-        return empty_skills(), False
-    base_sha = p_base_sha.stdout.strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
-        return empty_skills(), False
-
-    base_gov = _load_governance_at_commit(base, base_sha)
-    if base_gov is None or base_gov.get("enabled") is False:
-        return empty_skills(), False
-
-    p_dirty = _git_cmd(base, "status", "--porcelain", "--", *GOVERNANCE_FILES.values())
-    if p_dirty is None or p_dirty.returncode != 0 or p_dirty.stdout.strip():
-        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
-
-    p_anc = _git_cmd(base, "merge-base", "--is-ancestor", "HEAD", base_sha)
-    if p_anc is None or p_anc.returncode != 0:
-        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
-
-    head_gov = _load_governance_at_commit(base, "HEAD")
-    try:
-        gov_rel = Path(gov["_path"]).resolve().relative_to(base).as_posix()
-        ws_bytes = (base / gov_rel).read_bytes()
-    except (ValueError, OSError):
-        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
-    p_head_blob = _git_cmd_bytes(base, "cat-file", "blob", f"HEAD:{gov_rel}")
-    if (
-        head_gov is None
-        or p_head_blob is None
-        or p_head_blob.returncode != 0
-        or p_head_blob.stdout != ws_bytes
-    ):
-        return {slot: list(base_gov["skills"][slot]) for slot in SKILL_SLOTS}, False
-
-    return {slot: list(head_gov["skills"][slot]) for slot in SKILL_SLOTS}, True
-
-
-def _resolve_main_repo_root(base: Path) -> Path | None:
-    is_linked = (base / ".git").is_file()
-    p_common = _git_cmd(base, "rev-parse", "--git-common-dir")
-    if p_common is not None and p_common.returncode == 0 and p_common.stdout.strip():
-        raw_common = Path(p_common.stdout.strip())
-        common_path = raw_common.resolve() if raw_common.is_absolute() else (base / raw_common).resolve()
-        if common_path.name == ".git":
-            return common_path.parent
-    if is_linked:
-        return None
-    p_top = _git_cmd(base, "rev-parse", "--show-toplevel")
-    if p_top is not None and p_top.returncode == 0 and p_top.stdout.strip():
-        return Path(p_top.stdout.strip()).resolve()
-    return base
-
-
-def _is_same_or_subpath(child: Path, parent: Path) -> bool:
-    try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        pass
-    if parent.exists():
-        for anc in (child, *child.parents):
-            try:
-                if anc.exists() and os.path.samefile(anc, parent):
-                    return True
-            except OSError:
-                return True
-    return False
-
-
-def _worktree_fail_closed(msg: str) -> dict[str, Any]:
-    return {"worktreeMode": "off", "worktreeRoot": None, "worktreeError": msg}
-
-
 def _detect_constraints_file(base: Path) -> str | None:
     """Return `CONSTRAINTS.md` only when a regular non-symlink file exists at repo root."""
     p = base / CONSTRAINTS_FILENAME
     if not p.is_symlink() and p.is_file():
         return CONSTRAINTS_FILENAME
     return None
-
-
-def resolve_worktree_config(
-    repo_dir: str | Path,
-    *,
-    state_dir: str | Path | None = None,
-) -> dict[str, Any]:
-    """Read host-local `worktree.{mode,root}` from `<state_dir>/config.json` fail-closed."""
-    try:
-        base = Path(repo_dir).resolve()
-        main_root = _resolve_main_repo_root(base)
-        if main_root is None:
-            return _worktree_fail_closed("无法从 linked worktree 解析主仓根目录")
-        default_root = (main_root.parent / ".worktrees").resolve()
-    except (OSError, ValueError, RuntimeError) as exc:
-        return _worktree_fail_closed(f"解析仓库路径失败：{exc}")
-
-    cfg_path = _resolve_state_dir(state_dir) / "config.json"
-    if not cfg_path.is_file():
-        try:
-            if _is_same_or_subpath(default_root, main_root) or _is_same_or_subpath(default_root, base):
-                return _worktree_fail_closed("推导的默认 worktreeRoot 落在仓库内部")
-        except (OSError, ValueError, RuntimeError) as exc:
-            return _worktree_fail_closed(f"校验默认 worktreeRoot 失败：{exc}")
-        return {"worktreeMode": DEFAULT_WORKTREE_MODE, "worktreeRoot": str(default_root)}
-
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return _worktree_fail_closed(f"读取或解析 config.json 失败：{exc}")
-    if not isinstance(data, dict):
-        return _worktree_fail_closed("config.json 根对象必须为 JSON 对象")
-
-    wt_raw = data.get("worktree")
-    if wt_raw is None:
-        try:
-            if _is_same_or_subpath(default_root, main_root) or _is_same_or_subpath(default_root, base):
-                return _worktree_fail_closed("推导的默认 worktreeRoot 落在仓库内部")
-        except (OSError, ValueError, RuntimeError) as exc:
-            return _worktree_fail_closed(f"校验默认 worktreeRoot 失败：{exc}")
-        return {"worktreeMode": DEFAULT_WORKTREE_MODE, "worktreeRoot": str(default_root)}
-    if not isinstance(wt_raw, dict):
-        return _worktree_fail_closed("worktree 配置必须为 JSON 对象")
-    unknown = sorted(set(wt_raw.keys()) - WORKTREE_KEYS)
-    if unknown:
-        return _worktree_fail_closed(f"worktree 存在未知字段：{', '.join(unknown)}")
-
-    mode = wt_raw.get("mode", DEFAULT_WORKTREE_MODE)
-    if not isinstance(mode, str) or mode not in VALID_WORKTREE_MODES:
-        return _worktree_fail_closed(f"worktree.mode 非法：{mode!r}，仅支持 {VALID_WORKTREE_MODES}")
-
-    root_raw = wt_raw.get("root")
-    if root_raw is None:
-        resolved_root = default_root
-    else:
-        if (
-            not isinstance(root_raw, str)
-            or not root_raw.strip()
-            or "\n" in root_raw
-            or "\r" in root_raw
-            or "\x00" in root_raw
-        ):
-            return _worktree_fail_closed("worktree.root 必须为非空单行有效路径字符串")
-        s_root = root_raw.strip()
-        if s_root.startswith("~") and s_root != "~" and not s_root.startswith("~/"):
-            return _worktree_fail_closed("worktree.root 不支持指定其他用户主目录（仅支持 ~/ 或绝对路径）")
-        try:
-            expanded = Path(s_root).expanduser()
-            if not expanded.is_absolute():
-                return _worktree_fail_closed("worktree.root 必须为绝对路径或以 ~/ 开头")
-            resolved_root = expanded.resolve()
-        except (OSError, ValueError, RuntimeError) as exc:
-            return _worktree_fail_closed(f"解析 worktree.root 失败：{exc}")
-
-    try:
-        if _is_same_or_subpath(resolved_root, main_root) or _is_same_or_subpath(resolved_root, base):
-            return _worktree_fail_closed("worktree.root 严禁指向仓库本身或仓库内部路径")
-    except (OSError, ValueError, RuntimeError) as exc:
-        return _worktree_fail_closed(f"校验 worktree.root 失败：{exc}")
-
-    return {"worktreeMode": mode, "worktreeRoot": str(resolved_root)}
 
 
 def resolve_status(
@@ -948,7 +575,6 @@ def resolve_status(
     if not base.is_dir():
         raise ConfigError(f"仓库目录不存在：{base}")
 
-    wt_cfg = resolve_worktree_config(base, state_dir=state_dir)
     constraints_file = _detect_constraints_file(base)
     agent_data, agent_valid = load_local_agent_config(base)
     mod_map = agent_data.get("moduleTakeover") if agent_valid else None
@@ -965,11 +591,8 @@ def resolve_status(
             "command": "status",
             "enabled": False,
             "legacyCompat": False,
-            "skillsTrusted": False,
             "constraintsFile": constraints_file,
-            **wt_cfg,
             "takeover": tk,
-            "skills": {},
             "error": str(exc),
             "summary": f"autopilot status: invalid ({exc})",
         }
@@ -983,18 +606,14 @@ def resolve_status(
                 "command": "status",
                 "enabled": False,
                 "legacyCompat": False,
-                "skillsTrusted": False,
                 "constraintsFile": constraints_file,
-                **wt_cfg,
                 "forge": gov["forge"],
                 "template": gov["template"],
                 "profile": gov["profile"],
                 "takeover": tk,
-                "skills": {},
                 "summary": "autopilot status: disabled (enabled: false)",
             }
 
-        skills, skills_trusted = resolve_trusted_skills(base, gov, state_dir=state_dir)
         if has_module_takeover and not module:
             tk = _human_takeover()
             tk.update(enabled=True, source="module-unspecified-conservative", forge=gov["forge"])
@@ -1007,20 +626,16 @@ def resolve_status(
             "command": "status",
             "enabled": True,
             "legacyCompat": False,
-            "skillsTrusted": skills_trusted,
             "constraintsFile": constraints_file,
-            **wt_cfg,
             "forge": gov["forge"],
             "template": gov["template"],
             "profile": gov["profile"],
             "t4_policy": gov["t4_policy"],
             "release": gov["release"],
             "takeover": tk,
-            "skills": skills,
             "summary": (
                 f"autopilot status: active ({gov['forge']}/{gov['profile']}/{gov['template']}), "
-                f"effective={tk['design']}/{tk['merge']}/{tk['release']}, "
-                f"skillsTrusted={skills_trusted}"
+                f"effective={tk['design']}/{tk['merge']}/{tk['release']}"
             ),
         }
 
@@ -1033,11 +648,8 @@ def resolve_status(
             "command": "status",
             "enabled": False,
             "legacyCompat": False,
-            "skillsTrusted": False,
             "constraintsFile": constraints_file,
-            **wt_cfg,
             "takeover": tk,
-            "skills": {},
             "summary": "autopilot status: unconfigured",
         }
 
@@ -1054,11 +666,8 @@ def resolve_status(
         "command": "status",
         "enabled": False,
         "legacyCompat": True,
-        "skillsTrusted": False,
         "constraintsFile": constraints_file,
-        **wt_cfg,
         "takeover": tk,
-        "skills": {},
         "summary": (
             f"autopilot status: legacy-compat, "
             f"effective={tk['design']}/{tk['merge']}/{tk['release']}"

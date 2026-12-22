@@ -5,7 +5,7 @@ autopilot-protocol: v2
 ## 激活、权限与校验红线
 
 1. 仅当 `.github/autopilot.yml` 或 `.gitlab/autopilot.yml` 存在且 `enabled != false` 时生效；无 `.agent/config.json` 时单文件直接生效，存在 `.agent/config.json` 时与仓库配置严格取小（`strict-min`）；GitLab 锁定 `merge: human`。
-2. **模块与软路由刷新**（以下 `autopilot <cmd>` 均通过插件目录 `scripts/cli.py` 调用）：若仓库含 `moduleTakeover`，`SessionStart` 默认保守全 `human`；任务开局及切换模块必先运行 `autopilot status --repo <target> [--module <id>] --json` 刷新模块权限与生效 `skills`（缺失即提示并跳过，无权改写 `takeover` 或 T4）。
+2. **模块权限刷新**（以下 `autopilot <cmd>` 均通过插件目录 `scripts/cli.py` 调用）：若仓库含 `moduleTakeover`，`SessionStart` 默认保守全 `human`；任务开局及切换模块必先运行 `autopilot status --repo <target> [--module <id>] --json` 刷新模块权限。
 3. **本地校验（`autopilot verify`）**：默认 `--dry-run` 只读预览；仅在受信任本地工作区传入 `--execute`，严禁对未审查外部 PR 静默 `--execute`。
 4. **门禁与合并**：T4 高危改动等待人工放行与 `t4-guard` 绿灯，严禁挂载 `auto-merge`；低风险且 `merge: auto` 须通过全检与终检后用 `gh pr merge <PR#> --auto --squash --delete-branch`。
 5. **多会话 Worktree 防踩踏**：优先使用宿主原生 worktree（已在 linked worktree 内直接开发，严禁套娃）；无原生能力的宿主按本机仓外 `.worktrees/<repo>/<branch>` 隔离；合入后 `pull` 与 `solo-release` 回主目录 `main` 并清理已合 worktree（`git worktree remove` + `prune`）。

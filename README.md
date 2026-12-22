@@ -69,10 +69,9 @@ release:
   "forge": "github",
   "template": "service",
   "profile": "lite",
-  "worktreeMode": "on-conflict",
   "t4_policy": { "mode": "anti-mistake", "allowed_approvers": [] },
   "takeover": { "design": "reviewer", "merge": "auto", "release": "auto-confirm" },
-  "summary": "autopilot status: active (github/lite/service), effective=reviewer/auto/auto-confirm, skillsTrusted=True"
+  "summary": "autopilot status: active (github/lite/service), effective=reviewer/auto/auto-confirm"
 }
 ```
 
@@ -92,7 +91,7 @@ release:
 |---|---|---|
 | `cli.py init` | 写入 `.github/autopilot.yml`（或 `.gitlab/autopilot.yml`）与调用方 workflow（`--forge local` 仅写配置，不写 CI） | `--template plugin\|frontend\|service [--forge github\|gitlab\|local] --confirm` |
 | `cli.py doctor` | 体检配置合法性、40 位 Hub SHA 钉刺与宿主 hook 状态 | `doctor --repo . --json` |
-| `cli.py status` | 查看生效的 `takeover`、`skills` 路由与 worktree 隔离策略 | `status --repo . [--module <id>] --json` |
+| `cli.py status` | 查看生效的 `takeover` 与治理策略摘要 | `status --repo . [--module <id>] --json` |
 | `cli.py verify` | 默认 `--dry-run` 预览本地验收步骤；显式 `--execute` 串行校验 | `verify --repo . --execute --json` |
 | `cli.py sync-pin` / `upgrade` | 预览或原子升级调用方 workflow 的 40 位 Hub SHA 钉刺 | 对照 [standard-target.json](standard-target.json) |
 | `cli.py teardown` | 拆除受管治理 YAML 与 caller workflows（默认保留 `.agent/config.json`） | `teardown --repo . --confirm` |

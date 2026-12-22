@@ -69,10 +69,9 @@ release:
   "forge": "github",
   "template": "service",
   "profile": "lite",
-  "worktreeMode": "on-conflict",
   "t4_policy": { "mode": "anti-mistake", "allowed_approvers": [] },
   "takeover": { "design": "reviewer", "merge": "auto", "release": "auto-confirm" },
-  "summary": "autopilot status: active (github/lite/service), effective=reviewer/auto/auto-confirm, skillsTrusted=True"
+  "summary": "autopilot status: active (github/lite/service), effective=reviewer/auto/auto-confirm"
 }
 ```
 
@@ -92,7 +91,7 @@ At session start, the plugin activates only when a governance file exists and `e
 |---|---|---|
 | `cli.py init` | Write `.github/autopilot.yml` (or `.gitlab/autopilot.yml`) and caller workflows (`--forge local` writes config only, no CI) | `--template plugin\|frontend\|service [--forge github\|gitlab\|local] --confirm` |
 | `cli.py doctor` | Audit config validity, 40-char Hub SHA pins, and host hook state | `doctor --repo . --json` |
-| `cli.py status` | Show effective `takeover`, `skills` routing, and worktree policy | `status --repo . [--module <id>] --json` |
+| `cli.py status` | Show effective `takeover` and governance policy summary | `status --repo . [--module <id>] --json` |
 | `cli.py verify` | Read-only `--dry-run` plan by default; `--execute` runs checks sequentially | `verify --repo . --execute --json` |
 | `cli.py sync-pin` / `upgrade` | Preview or atomically update 40-char Hub SHA pins in caller workflows | Syncs against [standard-target.json](standard-target.json) |
 | `cli.py teardown` | Remove managed governance YAML and workflows (keeps `.agent/config.json`) | `teardown --repo . --confirm` |

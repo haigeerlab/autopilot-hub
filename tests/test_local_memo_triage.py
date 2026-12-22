@@ -108,7 +108,7 @@ class LocalMemoTriageTest(unittest.TestCase):
                 ctx_two.encode("ascii")
                 self.assertEqual(ctx_two, f"{baseline} | memos: 2")
                 self.assertLessEqual(len(ctx_two.encode("ascii")), 320)
-                self.assertLessEqual(len(ctx_two.split(" | skills:")[0].encode("ascii")), 220)
+                self.assertLessEqual(len(baseline.encode("ascii")), 220)
 
     def test_02_relative_path_worktree_and_submodule_resolution(self):
         mod = _load_hook_module()
@@ -219,107 +219,44 @@ class LocalMemoTriageTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"AGENT_MEMOS_DIR": str(memos_dir)}):
                     self.assertEqual(mod._count_pending_memos(proj_big), 0)
 
-    def test_04_320b_degradation_drops_memos_before_flattening_skills(self):
+    def test_04_320b_degradation_drops_memos_before_gates(self):
         mod = _load_hook_module()
 
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp).resolve()
-            bare = t / "origin.git"
-            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True, stdin=subprocess.DEVNULL)
             work = t / "work"
             work.mkdir()
-            _git(work, "init", "-q", "-b", "main")
-            _git(work, "config", "user.email", "ci@example.com")
-            _git(work, "config", "user.name", "CI Bot")
-            _git(work, "remote", "add", "origin", str(bare))
-
-            state_dir = t / "state"
-            state_dir.mkdir()
-            _write(state_dir, "config.json", json.dumps({"trustedRepos": [str(bare)]}))
 
             memos_dir = t / "memos"
             memos_dir.mkdir()
             _write(memos_dir, "work.md", "- [ ] pending 1\n- [ ] pending 2\n")
 
-            # Construct skills so prefix + skills + gates is in 310..318B, and adding " | memos: 2" exceeds 320B
             probe_yml = (
-                "version: 1\nenabled: true\nprofile: lite\nforge: github\ntemplate: service\n"
+                "version: 1\nenabled: true\nprofile: managed\nforge: github\ntemplate: frontend\n"
                 "takeover:\n  design: reviewer\n  merge: auto\n  release: auto-confirm\n"
-                "t4_policy:\n  mode: anti-mistake\n  allowed_approvers: []\n"
-                "release:\n  mode: none\n  driver: custom\n"
-                "skills:\n"
-                "  intake: [\"skill-alpha\"]\n"
+                "t4_policy:\n  mode: strict-separation\n  allowed_approvers: [alice]\n"
+                "release:\n  mode: solo\n  driver: custom\n"
             )
             _write(work, ".github/autopilot.yml", probe_yml)
             _write(work, "CONSTRAINTS.md", "# c\n")
-            _git(work, "add", "-A")
-            _git(work, "commit", "-q", "-m", "chore: probe")
-            _git(work, "push", "-q", "-u", "origin", "main")
-            _git(work, "remote", "set-head", "origin", "main")
 
-            with mock.patch.dict(
-                os.environ,
-                {"AUTOPILOT_STATE_DIR": str(state_dir), "AGENT_MEMOS_DIR": str(memos_dir)},
-            ):
-                base_no_memo = mod.build_session_context(work)
-                # Adjust skill name length so prefix + skills + gates is 314B (fits 320B, but + " | memos: 2" = 325B > 320B)
-                # Wait: compute exact delta without memos
-                with mock.patch.dict(os.environ, {"AGENT_MEMOS_DIR": str(t / "empty-memos")}):
-                    no_memo_ctx = mod.build_session_context(work)
-                pad_len = 314 - len(no_memo_ctx.encode("ascii"))
-                self.assertGreater(pad_len, 0)
-                exact_skill = "skill-alpha-" + ("x" * (pad_len - 1))
-                exact_yml = probe_yml.replace("skill-alpha", exact_skill)
-                _write(work, ".github/autopilot.yml", exact_yml)
-                _git(work, "commit", "-am", "chore: exact 314B")
-                _git(work, "push", "-q")
+            with mock.patch.dict(os.environ, {"AGENT_MEMOS_DIR": str(memos_dir)}):
+                ctx_full = mod.build_session_context(work)
+                self.assertLessEqual(len(ctx_full.encode("ascii")), 320)
+                self.assertIn(" | gates: CONSTRAINTS.md", ctx_full)
+                self.assertIn(" | memos: 2", ctx_full)
 
-                with mock.patch.dict(os.environ, {"AGENT_MEMOS_DIR": str(t / "empty-memos")}):
-                    ctx_314 = mod.build_session_context(work)
-                self.assertEqual(len(ctx_314.encode("ascii")), 314)
-
-                # Must drop memos rather than flattening full skills to fallback
-                ctx_drop_memo = mod.build_session_context(work)
-                self.assertEqual(ctx_drop_memo, ctx_314)
-                self.assertIn(exact_skill, ctx_drop_memo)
+                gates_only_len = len(ctx_full.replace(" | memos: 2", "").encode("ascii"))
+                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", gates_only_len):
+                    ctx_drop_memo = mod.build_session_context(work)
                 self.assertIn(" | gates: CONSTRAINTS.md", ctx_drop_memo)
                 self.assertNotIn("memos:", ctx_drop_memo)
 
-                # Heavy skills overflow -> falls back to SKILLS_OVERFLOW_FALLBACK while keeping gates + memos
-                heavy_skills = {
-                    slot: [f"{slot[0]}{i}-" + ("a._:-" * 9) for i in range(3)]
-                    for slot in ("intake", "plan_heavy", "verify_review", "deliver_report", "retrospect")
-                }
-                heavy_yml = (
-                    "version: 1\nenabled: true\nprofile: managed\nforge: github\ntemplate: frontend\n"
-                    "takeover:\n  design: reviewer\n  merge: auto\n  release: auto-confirm\n"
-                    "t4_policy:\n  mode: strict-separation\n  allowed_approvers: [alice]\n"
-                    "release:\n  mode: solo\n  driver: custom\n"
-                    "skills:\n"
-                    + "".join(f"  {k}: {json.dumps(v)}\n" for k, v in heavy_skills.items())
-                )
-                _write(work, ".github/autopilot.yml", heavy_yml)
-                _git(work, "commit", "-am", "chore: heavy")
-                _git(work, "push", "-q")
-
-                ctx_heavy = mod.build_session_context(work)
-                self.assertLessEqual(len(ctx_heavy.encode("ascii")), 320)
-                self.assertIn(mod.SKILLS_OVERFLOW_FALLBACK, ctx_heavy)
-                self.assertIn(" | gates: CONSTRAINTS.md", ctx_heavy)
-                self.assertIn(" | memos: 2", ctx_heavy)
-
-                # Tighter cap drops memos first (keeps fb + gates), then drops gates (keeps fb)
-                fb_gates_len = len(ctx_heavy.replace(" | memos: 2", "").encode("ascii"))
-                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", fb_gates_len):
-                    ctx_tight1 = mod.build_session_context(work)
-                self.assertIn(" | gates: CONSTRAINTS.md", ctx_tight1)
-                self.assertNotIn("memos:", ctx_tight1)
-
-                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", fb_gates_len - 5):
-                    ctx_tight2 = mod.build_session_context(work)
-                self.assertIn(mod.SKILLS_OVERFLOW_FALLBACK, ctx_tight2)
-                self.assertNotIn("gates:", ctx_tight2)
-                self.assertNotIn("memos:", ctx_tight2)
+                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", gates_only_len - 5):
+                    ctx_prefix_only = mod.build_session_context(work)
+                self.assertIn("rules: read ${PLUGIN_ROOT}/rules/AGENTS.md", ctx_prefix_only)
+                self.assertNotIn("gates:", ctx_prefix_only)
+                self.assertNotIn("memos:", ctx_prefix_only)
 
     def test_05_rules_ops_docs_and_host_symmetry_contracts(self):
         from rules import host_symmetry

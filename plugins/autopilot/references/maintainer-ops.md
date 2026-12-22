@@ -225,4 +225,4 @@
 
 - **多宿主统一操作**：Claude Code、Codex 与 Antigravity（AGY）均直接使用宿主自带文件读写工具操作 `~/.agent-memos/<project>.md`，不依赖额外 CLI 或常驻 MCP 工具。
 - **沙箱受限降级**：若当前宿主的受限沙箱拦截对仓外 `~/.agent-memos/` 的读写，主动提示用户一次性放行该目录；在放行前先于本地对话中明示完整待记录条目（`- [ ] ...`）并提示补写，严禁静默丢弃来信或插单诉求。
-- **启动计数提醒**：`SessionStart` hook（`session-protocol.py`）仅在检测到 `pending > 0` 时附加只读 `| memos: N` 指针；0 项时零字节增量输出，触发 320 字节上限时优先舍弃 `memos` 以保全 `skills` 与 `gates`。
+- **启动计数提醒**：`SessionStart` hook（`session-protocol.py`）仅在检测到 `pending > 0` 时附加只读 `| memos: N` 指针；0 项时零字节增量输出，触发 320 字节上限时优先舍弃 `memos` 以保全 `gates`。

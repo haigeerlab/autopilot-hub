@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import sys
-import time
 from pathlib import Path
 
 
@@ -42,7 +41,6 @@ def main(argv: list[str] | None = None) -> int:
         lifecycle_teardown,
         lifecycle_upgrade,
     )
-    from core.metrics import record_metric
     from core.verify import run_verify
     from pipeline.solo import SoloReleaseError, run_solo
 
@@ -104,13 +102,12 @@ def main(argv: list[str] | None = None) -> int:
     sp_rel.add_argument("--codex-marketplace", help="Codex marketplace 名称（不含路径分隔符）")
     sp_rel.add_argument("--json", action="store_true")
 
-    sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover、skills 与策略摘要")
+    sp_st = sub.add_parser("status", help="查看当前仓库 effective takeover 与策略摘要")
     sp_st.add_argument("--repo", default=".", help="目标仓库根目录")
     sp_st.add_argument("--module", help="指定 spec-guard 模块 ID 以刷新模块权限")
     sp_st.add_argument("--json", action="store_true")
 
     a = p.parse_args(argv)
-    t0 = time.monotonic()
 
     confirm_guards = {
         "init": ("confirm", "autopilot init: 写入配置与 workflow 需显式传入 --confirm"),
@@ -124,8 +121,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "verify":
         res, rc = run_verify(a.repo, quick=a.quick, execute=a.execute, capture_output=a.json)
-        if a.execute and rc in (0, 1):
-            record_metric("verify", rc, int((time.monotonic() - t0) * 1000))
         if a.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif rc == 2 and res.get("error"):
@@ -145,19 +140,14 @@ def main(argv: list[str] | None = None) -> int:
                 force=a.force,
                 with_constraints=a.with_constraints,
             )
-            metric_cmd: str | None = "init"
         elif a.cmd == "doctor":
             res = lifecycle_doctor(a.repo, expected_hub_sha=a.expected_hub_sha)
-            metric_cmd = None
         elif a.cmd == "upgrade":
             res = lifecycle_upgrade(a.repo, hub_sha=a.hub_sha, dry_run=not a.confirm)
-            metric_cmd = "upgrade" if a.confirm else None
         elif a.cmd == "sync-pin":
             res = lifecycle_sync_pin(a.repo, hub_sha=a.hub_sha)
-            metric_cmd = "sync-pin"
         elif a.cmd == "teardown":
             res = lifecycle_teardown(a.repo, remove_workflows=not a.keep_workflows, purge_agent_config=a.purge_agent_config)
-            metric_cmd = "teardown"
         elif a.cmd in ("solo-release", "release"):
             res = run_solo(
                 a.repo,
@@ -170,17 +160,13 @@ def main(argv: list[str] | None = None) -> int:
                 resume=a.resume,
                 codex_marketplace=a.codex_marketplace,
             )
-            metric_cmd = "solo-release" if a.execute else None
         else:
             res = resolve_status(a.repo, module=a.module)
-            metric_cmd = None
     except (LifecycleError, SoloReleaseError, ConfigError) as exc:
         print(f"autopilot: {exc}", file=sys.stderr)
         return 2
 
     rc = 0 if res.get("ok") else 1
-    if metric_cmd is not None:
-        record_metric(metric_cmd, rc, int((time.monotonic() - t0) * 1000))
 
     if getattr(a, "json", False):
         print(json.dumps(res, ensure_ascii=False, indent=2))
