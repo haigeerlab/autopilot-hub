@@ -1,6 +1,6 @@
 {
   "name": "autopilot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "description": "在 Claude Code、Codex 与 Antigravity（AGY）中提供统一的 autopilot 策略注入、生命周期管理、T4 护栏与插件发版能力。",
   "author": {

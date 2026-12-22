@@ -7,7 +7,7 @@ autopilot-protocol: v2
 1. 仅当 `.github/autopilot.yml` 或 `.gitlab/autopilot.yml` 存在且 `enabled != false` 时生效；无 `.agent/config.json` 时单文件直接生效，存在 `.agent/config.json` 时与仓库配置严格取小（`strict-min`）；GitLab 锁定 `merge: human`。
 2. **模块权限刷新**（以下 `autopilot <cmd>` 均通过插件目录 `scripts/cli.py` 调用）：若仓库含 `moduleTakeover`，`SessionStart` 默认保守全 `human`；任务开局及切换模块必先运行 `autopilot status --repo <target> [--module <id>] --json` 刷新模块权限。
 3. **本地校验（`autopilot verify`）**：默认 `--dry-run` 只读预览；仅在受信任本地工作区传入 `--execute`，严禁对未审查外部 PR 静默 `--execute`。
-4. **门禁与合并**：T4 高危改动等待人工放行与 `t4-guard` 绿灯，严禁挂载 `auto-merge`；低风险且 `merge: auto` 须通过全检与终检后用 `gh pr merge <PR#> --auto --squash --delete-branch`。
+4. **门禁与合并**：T4 高危改动等待人工放行与 `t4-guard` 绿灯，严禁挂载 `auto-merge`；低风险且 `merge: auto` 须通过全检与终检后用 `gh pr merge <PR#> --auto --squash --delete-branch`。**第三方代码终检**：三宿主统一默认通过 `delegate:review --backend agy` 启动全新只读审查；仅用户明确指定其他后端才覆盖，AGY 不可用则报告未审，不擅自切换。
 5. **多会话 Worktree 防踩踏**：优先使用宿主原生 worktree（已在 linked worktree 内直接开发，严禁套娃）；无原生能力的宿主按本机仓外 `.worktrees/<repo>/<branch>` 隔离；合入后 `pull` 与 `solo-release` 回主目录 `main` 并清理已合 worktree（`git worktree remove` + `prune`）。
 6. **PR 后 CI 闭环观测与自愈**：新建 PR 或向 PR 分支追加推送后（含 `--auto` 与 T4），具备会话内非阻塞观测工具的宿主（AGY `schedule` / Claude `CronCreate`·`Monitor`）须立即建有限次定时观测（严禁 `sleep` / `gh pr checks --watch` 阻塞轮询），无会话内定时工具宿主（如 Codex CLI）须明示无法自动盯 CI；全绿/合入即取消定时并同步主目录 `main`、清理已合分支/worktree，T4 停在人工确认；遇 `BEHIND`/`DIRTY`/阻塞卡顿须先同步基线或消除卡点，Runner 偶发中断最多重跑 1 次，代码缺陷经全检同分支自愈重挂定时；触及 T4、改断言、根因不明、他方冲突或同一 PR 自愈达 2 轮熔断即停下汇报（细则见 `references/maintainer-ops.md`）。
 
