@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "repoShape": "single",
+  "blueprint": "contract-core",
+  "languages": [
+    "py"
+  ],
+  "unitRoots": [
+    "."
+  ],
+  "protectedPaths": [
+    "CONSTRAINTS.md"
+  ],
+  "units": [
+    {
+      "path": ".",
+      "capabilities": [
+        "python-cli"
+      ],
+      "ruleKey": "autopilot-hub"
+    }
+  ],
+  "gates": {
+    "validate": {
+      "status": "enabled",
+      "command": [
+        "bash",
+        "scripts/validate.sh",
+        "--quick"
+      ]
+    }
+  },
+  "exemptions": []
+}
