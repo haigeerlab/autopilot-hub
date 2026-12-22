@@ -6,6 +6,12 @@ hub 不发版本号：各仓库按 40 位提交 SHA 引用 hub，「需要升钉
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### Changed
+- 三宿主槽位 3 第三方代码终检统一默认使用 AGY（Google Antigravity），通过 `delegate:review --backend agy` 启动全新只读审查；只有用户明确点名另一后端时才覆盖。AGY 不可用即报告未审，禁止静默换后端。
+- 发布物继续保留现有治理、T4 审批和 SessionStart Hook 激活条件。插件规则变更按 H1 需要通知下游核对升钉；本版未修改共享 CI 规则。
+
 ## [0.2.0] - 2026-12-21
 
 ### Added / Changed
