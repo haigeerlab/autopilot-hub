@@ -163,9 +163,9 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
             ctx_yes.encode("ascii")
             self.assertIn(" | gates: CONSTRAINTS.md", ctx_yes)
             self.assertLessEqual(len(ctx_yes.encode("ascii")), 320)
-            self.assertLessEqual(len(ctx_yes.split(" | skills:")[0].encode("ascii")), 220)
+            self.assertLessEqual(len(ctx_yes.split(" | gates:")[0].encode("ascii")), 220)
 
-            # Max legal skills + longest metadata + CONSTRAINTS.md -> level-1 fallback keeps gates <= 320B
+            # Longest metadata + legacy skills + CONSTRAINTS.md -> ignores skills, stays <= 320B with gates
             bare = t / "origin.git"
             subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True, stdin=subprocess.DEVNULL)
             work = t / "work"
@@ -177,18 +177,13 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
 
             state_dir = t / "state"
             state_dir.mkdir()
-            _write(state_dir, "config.json", json.dumps({"trustedRepos": [str(bare)]}))
-            max_skills = {
-                slot: [f"{slot[0]}{i}-" + ("a._:-" * 9) for i in range(3)]
-                for slot in ("intake", "plan_heavy", "verify_review", "deliver_report", "retrospect")
-            }
             yml = (
                 "version: 1\nenabled: true\nprofile: managed\nforge: github\ntemplate: frontend\n"
                 "takeover:\n  design: reviewer\n  merge: auto\n  release: auto-confirm\n"
                 "t4_policy:\n  mode: strict-separation\n  allowed_approvers: [alice]\n"
                 "release:\n  mode: solo\n  driver: custom\n"
                 "skills:\n"
-                + "".join(f"  {k}: {json.dumps(v)}\n" for k, v in max_skills.items())
+                "  intake: [\"kb:ask\"]\n"
             )
             _write(work, ".github/autopilot.yml", yml)
             _write(work, ".agent/config.json", json.dumps({"takeover": "design"}))
@@ -210,18 +205,19 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
             ctx_max = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
             ctx_max.encode("ascii")
             self.assertLessEqual(len(ctx_max.encode("ascii")), 320)
-            self.assertLessEqual(len(ctx_max.split(" | skills:")[0].encode("ascii")), 220)
-            self.assertIn("skills: custom (run autopilot status --json)", ctx_max)
+            self.assertLessEqual(len(ctx_max.split(" | gates:")[0].encode("ascii")), 220)
+            self.assertNotIn("skills:", ctx_max)
             self.assertIn(" | gates: CONSTRAINTS.md", ctx_max)
 
-            # Level-2 deterministic degradation when level-1 + gates would exceed cap
+            # Deterministic degradation drops gates when prefix + gates exceeds cap
+            prefix_len = len(ctx_max.split(" | gates:")[0].encode("ascii"))
             with mock.patch.dict(os.environ, {"AUTOPILOT_STATE_DIR": str(state_dir)}):
-                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", 260):
+                with mock.patch.object(mod, "TOTAL_CONTEXT_MAX_BYTES", prefix_len + 5):
                     ctx_fb2 = mod.build_session_context(work)
             self.assertIsNotNone(ctx_fb2)
             ctx_fb2.encode("ascii")
-            self.assertLessEqual(len(ctx_fb2.encode("ascii")), 260)
-            self.assertIn("skills: custom (run autopilot status --json)", ctx_fb2)
+            self.assertLessEqual(len(ctx_fb2.encode("ascii")), prefix_len + 5)
+            self.assertIn("rules: read ${PLUGIN_ROOT}/rules/AGENTS.md", ctx_fb2)
             self.assertNotIn(" | gates: CONSTRAINTS.md", ctx_fb2)
 
     def test_03_init_seeds_constraints_and_never_overwrites_existing(self):

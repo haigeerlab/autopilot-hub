@@ -16,7 +16,6 @@ from pathlib import Path
 
 FIXED_PREFIX_MAX_BYTES = 220
 TOTAL_CONTEXT_MAX_BYTES = 320
-SKILLS_OVERFLOW_FALLBACK = "skills: custom (run autopilot status --json)"
 CONSTRAINTS_GATE_SUFFIX = " | gates: CONSTRAINTS.md"
 MEMO_MAX_READ_BYTES = 65536
 PENDING_MEMO_RE = re.compile(r"^\s*-\s+\[\s\]\s+\S")
@@ -121,18 +120,13 @@ def build_session_context(project_dir: Path) -> str | None:
         f" | t4={t4_mode} | rel={rel['mode']}/{rel['driver']}"
         " | rules: read ${PLUGIN_ROOT}/rules/AGENTS.md"
     )
-    skills_map = st.get("skills") or {}
-    non_empty = [f"{slot}={','.join(items)}" for slot, items in skills_map.items() if items]
-    skills_part = ("skills: " + ";".join(non_empty)) if non_empty else "skills: none"
     gates_part = CONSTRAINTS_GATE_SUFFIX if st.get("constraintsFile") == "CONSTRAINTS.md" else ""
     pending_memos = _count_pending_memos(project_dir)
     memos_part = f" | memos: {pending_memos}" if pending_memos > 0 else ""
     candidates = [
-        f"{prefix} | {skills_part}{gates_part}{memos_part}",
-        f"{prefix} | {skills_part}{gates_part}",
-        f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}{gates_part}{memos_part}",
-        f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}{gates_part}",
-        f"{prefix} | {SKILLS_OVERFLOW_FALLBACK}",
+        f"{prefix}{gates_part}{memos_part}",
+        f"{prefix}{gates_part}",
+        prefix,
     ]
     for cand in candidates:
         if len(cand.encode("ascii")) <= TOTAL_CONTEXT_MAX_BYTES:
