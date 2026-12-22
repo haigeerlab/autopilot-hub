@@ -1,4 +1,4 @@
-# haigeerlab 插件开发规范（v1.8，2026-11-26 用户批准）
+# haigeerlab 插件开发规范（v1.10，2026-12-22 用户批准）
 
 > 本文件是规范的正式存放处（hub 副本），由 autopr-design 维护；改动要用户批准，走 hub 的 PR（T4，由用户合并）。原稿与审查记录在 plugin-ecosystem 总账 `research/2026-11-23-插件开发规范/`。文末附「条目与 hub 检查的对应表」。
 
@@ -208,12 +208,23 @@
 ## G. 文档
 
 **G1 必备文档（提醒）**
-- 规则：README（中英两份）、CHANGELOG、SECURITY、LICENSE、CLAUDE.md、AGENTS.md。
-- 为什么：README 给用户看；SECURITY 告诉别人怎么报漏洞；CLAUDE.md 和 AGENTS.md 是 Claude 和 Codex 进仓库后读的规矩，缺了就会按默认习惯乱写。
+- 规则：采用 L0–L3 四层标准文档体系（完整模板见 `plugin-ecosystem/templates/PLUGIN-DOC-STANDARD.md`）：
+  - **L0 门面与 AI 入口（根目录）**：`README.md`（及 `README.en.md`）、`AGENTS.md` / `CLAUDE.md`（严格 `<= 100` 行）、`CONSTRAINTS.md`（`<= 40` 行 / `<= 15` 条，A 档受保护）、`CHANGELOG.md`、`SECURITY.md`、`CONTRIBUTING.md`、`LICENSE`。
+  - **L1 核心真源（`docs/`）**：`docs/PRD.md`（Why & What）、`docs/ARCHITECTURE.md`（How 与信任边界）、`docs/GLOSSARY.md`（术语/枚举/退出码/诊断码唯一字典）、`docs/FLOWS-AND-STATES.md`（有状态机/多阶段流转必备）、`docs/decisions/README.md` + `ADR-NNN-<slug>.md`（旧 ADR 永不删除）。
+  - **L2 专题与契约 / L3 活跃规划**：对外契约、用户手册、排障指南与活跃 `spec/CAPABILITY-MAP.md` 及生效 `spec/<id>.md` 按需单列。
+- 为什么：L0 面向人与 AI 快速进仓，L1 收敛跨版本长期真源并杜绝口头猜实现；缺少术语表、状态机与 ADR 会导致跨宿主修改和审查反复失真。
 
 **G2 CLAUDE.md 和 AGENTS.md 共享段一致（提醒）**
 - 规则：两份文件里标出的共享段要逐字相同，其余宿主专属的内容可以不同。共享段用 `<!-- shared:begin -->`、`<!-- shared:end -->` 标出。
 - 为什么：Claude 和 Codex 在同一个仓库干活，读到的项目规矩不一样，就会各按各的来。
+
+**G3 单语深度文档与历史积压清理（提醒）**
+- 规则：
+  - **双语边界**：对外门面保留双语（`README.md` + `README.en.md`，可选 `CONTRIBUTING.en.md` / `SECURITY.en.md`）；仓内深度 L1 文档统一**单语简体中文**，不再维护双份 Spec 镜像。
+  - **清理积压**：不保留一次性验证流水、已拆分/退役功能的整包历史复制品、退役空壳占位页及已完结的 `tasks/<done-module>/`（Git 历史已完整留存）。
+  - **ADR 与日志**：ADR 永不删除，演进时新增并标注 `Superseded by ADR-XXX`；`CHANGELOG.md` 只追加不重写旧记录。
+  - **硬依赖红线**：删除或重命名旧路径前必须先扫描 `scripts/`、`tests/` 与 `.github/workflows/`；被运行时或测试硬读取的旧路径保留原路径，仅同步或精简内容。
+- 为什么：长期堆叠一次性流水和双份 Spec 镜像会稀释有效信息、制造断链与过时误导。
 
 ## H. 接入 autopilot
 
@@ -280,6 +291,7 @@
 - v1.7.3（2026-11-25）：用户「规范里加上快检查那条」「同意改成 v1.7.3」：C2 扩写，写明快检查 `--quick` 只跑改动涉及的测试、对应不上时退回全量，会话日常 task 跑快检查、全量留给合并前和 CI，全量本机墙钟超过 10 分钟要提速且不能靠删测试、跳过测试或砍矩阵。起因：11-25 全仓测试耗时普查（module-crew 约 36 分钟、delegate 约 8.5 分钟且无快检查）。条目数不变。
 - v1.8（2026-11-26）：用户「批准，D1、D2 按推荐」（原话）：F3 分成自动路和人工路。档位为自动、非 T4 的新流程模块 PR，由 hub 在合并前验证通过后写 `autopilot/verified` 并打开 GitHub 自动合并，会话不问合并；其余走人工路，由用户在当前对话里说「合并」，批准绑定 PR 当时的 head 提交，新提交要重新问；Auto-fix 改为提议、用户同意才开。前提加上必需检查 `autopilot/verified`。依据：自动驾驶第一版需求 R4、R10，总体技术方案 4.4。条目数不变。
 - v1.9（2026-12-16）：在 F3 补齐「PR 后 CI 闭环观测与自愈」：区分严禁阻塞式 shell 轮询（`sleep` / `gh pr checks --watch`）与宿主原生非阻塞观测工具（Antigravity `schedule`、Claude Code `CronCreate` / `Monitor`）；要求具备原生观测工具的宿主在开 PR 或追加推送后立即开启有限次观测，及时处理 `BEHIND`（Update branch）/ `DIRTY` / 阻塞卡顿、Runner 偶发重跑（上限 1 次）与非 T4 代码自愈（2 轮熔断），Codex CLI 等无会话内定时工具宿主明示降级。条目数不变。
+- v1.10（2026-12-22）：升级第 G 章为 L0–L3 四层标准文档体系（关联生态决策工单 `haigeerlab/role-hub#18`）：G1 补齐 `docs/{PRD,ARCHITECTURE,GLOSSARY,FLOWS-AND-STATES}.md`、`docs/decisions/`、`CONSTRAINTS.md` 与 `CONTRIBUTING.md`；新增 G3（提醒），明确对外门面双语 / 仓内深度文档单语简体中文、清理一次性过程流水与已完结 `tasks/`、ADR 仅取代不删除、删除前先扫 CI/测试硬依赖。共 33 条：9 条卡、24 条提醒。
 
 ## 附：条目与 hub 检查的对应表
 
@@ -313,8 +325,9 @@
 | E2 按接口版本判断依赖 | 提醒 | — | 行为规则，不设自动检查 |
 | F2 PR 模板 | 提醒 | — | 原 `checkup/standard.py`「规范F2」已退役 |
 | F3 合并方式 | 提醒 | `rules/t4_guard.py`（`.github/workflows/t4-guard.yml` 强制拦截未批或挂 `auto-merge` 的 T4 PR） | 已由 `WORKFLOW-LITE` + `t4-guard` 落地 |
-| G1 必备文档 | 提醒 | — | 原 `checkup/standard.py`「规范G1」已退役 |
+| G1 必备文档 | 提醒 | — | 人工/终检按 L0–L3 四层标准核对；原 `checkup/standard.py`「规范G1」已退役 |
 | G2 共享段一致 | 提醒 | `tests/test_shared_sections.py`（hub 本仓单测校验 `CLAUDE.md` 与 `AGENTS.md`） | 原 `checkup/standard.py`「规范G2」已退役 |
+| G3 单语深度文档与积压清理 | 提醒 | — | 文档治理规则（决策 `haigeerlab/role-hub#18`），不设阻塞脚本 |
 | H1 hub 引用统一 | 提醒 | `core/lifecycle.py`（`autopilot doctor` 对照根目录 `standard-target.json` 检查调用方 40 位 SHA 钉刺） | 已由 `autopilot doctor` 承担 |
 | H2 治理与风险配置用 yml | 提醒 | `core/config.py` ＋ `core/lifecycle.py`（校验 `.github/autopilot.yml` / `.gitlab/autopilot.yml` 与遗留冲突） | 已由 `core/config.py` 与 `autopilot doctor` 承担 |
 | H3 CI workflow 名称 | 提醒 | — | 原 `checkup/standard.py`「规范C1/H3」已退役 |

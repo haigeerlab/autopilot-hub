@@ -132,12 +132,13 @@ flowchart LR
 
 ## Further documentation & constraints
 
-- **Architecture & standards**: [Authorization & boundaries](docs/boundaries-and-auth.md) · [Plugin standard](docs/plugin-standard.md) · [Legacy boundaries](docs/legacy-boundaries.md) · [Maintainer release guide](plugins/autopilot/references/maintainer-ops.md) (in Chinese)
+- **Core docs (L1, in Chinese)**: [PRD](docs/PRD.md) · [Architecture](docs/ARCHITECTURE.md) · [Glossary](docs/GLOSSARY.md) · [Flows & States](docs/FLOWS-AND-STATES.md) · [ADRs](docs/decisions/README.md)
+- **Architecture & standards**: [Authorization & boundaries](docs/boundaries-and-auth.md) · [Plugin standard](docs/plugin-standard.md) · [Maintainer release guide](plugins/autopilot/references/maintainer-ops.md) (in Chinese)
 - **Reusable workflow examples**: [caller-t4-guard.yml](examples/caller-t4-guard.yml) · [caller-autopilot-rules.yml](examples/caller-autopilot-rules.yml) · [caller-release-tag.yml](examples/caller-release-tag.yml) · [caller-ci-standard.yml](examples/caller-ci-standard.yml)
 - **Compatibility**: Python 3.9+ standard library only (compatible with macOS `/usr/bin/python3`) and Bash 3.2; zero third-party dependencies. Run `bash scripts/validate.sh --quick` during edits and `bash scripts/validate.sh` before merge.
 - **Changelog & policy**: [CHANGELOG.md](CHANGELOG.md) · [Plugin rules](plugins/autopilot/rules/AGENTS.md) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-> **Reader scope note**: End users only need this page and `docs/`; `spec/`, `docs/spec/`, `docs/archive/`, and `tasks/` are internal development specs and historical archives.
+> **Reader scope note**: End users only need this page and `docs/`; `spec/` and `docs/archive/` are internal module contracts and read-only historical stubs.
 
 ## License
 
