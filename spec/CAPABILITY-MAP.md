@@ -1,6 +1,6 @@
 # Capability Map: autopilot hub
 
-> 从自动驾驶第一版起，hub 自己的功能按 spec-guard 新流程开发。总需求、能力图和总体技术方案在 plugin-ecosystem 总账 `research/2026-11-26-自动驾驶目标/`（已批）；本图只列落在 hub 仓库的模块，编号对应总账能力图的行号。`docs/spec/` 里此前的切片规格留在原处，不迁。
+> 从自动驾驶第一版起，hub 自己的功能按 spec-guard 新流程开发。总需求、能力图和总体技术方案在 plugin-ecosystem 总账 `research/2026-11-26-自动驾驶目标/`（已批）；本图只列落在 hub 仓库的模块，编号对应总账能力图的行号。历史 v1 切片 `docs/spec/` 已随文档标准化清理（Git 历史保留），现行架构总览见 `docs/ARCHITECTURE.md`。
 
 ## 目标
 

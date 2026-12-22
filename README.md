@@ -132,12 +132,13 @@ flowchart LR
 
 ## 进阶文档与约束
 
-- **核心规范与边界**：[授权口径与职责边界](docs/boundaries-and-auth.md) · [插件开发规范](docs/plugin-standard.md) · [兼容与退役边界](docs/legacy-boundaries.md) · [维护者发版手册](plugins/autopilot/references/maintainer-ops.md)
+- **核心真源（L1）**：[产品需求文档（PRD）](docs/PRD.md) · [架构说明](docs/ARCHITECTURE.md) · [术语与字典](docs/GLOSSARY.md) · [状态机与流转](docs/FLOWS-AND-STATES.md) · [架构决策记录（ADR）](docs/decisions/README.md)
+- **核心规范与边界**：[授权口径与职责边界](docs/boundaries-and-auth.md) · [插件开发规范](docs/plugin-standard.md) · [维护者发版手册](plugins/autopilot/references/maintainer-ops.md)
 - **可复用 Workflow 调用示例**：[caller-t4-guard.yml](examples/caller-t4-guard.yml) · [caller-autopilot-rules.yml](examples/caller-autopilot-rules.yml) · [caller-release-tag.yml](examples/caller-release-tag.yml) · [caller-ci-standard.yml](examples/caller-ci-standard.yml)
 - **技术基线**：仅使用 Python 3.9+ 标准库（兼容 macOS `/usr/bin/python3`）与 Bash 3.2，零第三方依赖；本地跑 `bash scripts/validate.sh --quick`（快检）或 `bash scripts/validate.sh`（合并前全量）。
 - **变更与契约**：[CHANGELOG.md](CHANGELOG.md) · [插件规则正文](plugins/autopilot/rules/AGENTS.md) · [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
-> **使用者导航提示**：使用者只需看本页与 `docs/`；仓内 `spec/`、`docs/spec/`、`docs/archive/`、`tasks/` 为研发规格与历史归档，无需作为使用手册阅读。
+> **使用者导航提示**：使用者只需看本页与 `docs/`；仓内 `spec/` 与 `docs/archive/` 为研发模块合同与历史只读存根，无需作为使用手册阅读。
 
 ## 许可证
 
