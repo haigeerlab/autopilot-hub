@@ -7,7 +7,7 @@
 - **低风险 PR 原生自动合并**：主干 Ruleset 仅要求 `CI required`（含必须 PR 合并）。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 非纯升版发布配置或 hub T4 配置文件（仅严格递增 SemVer 的 4 个插件清单与 `package.json` 顶层 `version` 升版 `version-bump-only` 豁免为 T2，且 `RELEASING*.md` 降为 T0）、且无需人工 UI 感官验收的常规 PR，开完 PR 后直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），不要求 `autopilot/verified` 必需检查。
 - **PR 后非阻塞 CI 闭环观测与自愈**：严禁使用 `sleep` / `gh pr checks --watch` 等阻塞式 shell 轮询；具备会话内原生非阻塞观测工具的宿主（Antigravity `schedule`、Claude Code `CronCreate` / `Monitor`）在新建 PR 或追加推送后（含 `--auto` 与 T4）须立即开启有限次定时观测，及时处理 `BEHIND`（Update branch）/ `DIRTY` / `BLOCKED` 等流程卡顿，按日志根因处置失败（Runner 偶发中断最多重跑 1 次；非 T4 代码缺陷经全检同分支修复重推；触及 T4、改断言、根因不明、他方冲突或达 **2 轮熔断** 立即刹车汇报），合入后自动同步主目录 `main` 并清理已合分支/worktree；Codex CLI 等无会话内定时工具宿主须向用户明示无法自动盯 CI，禁止静默假装已托管。细则见 [plugins/autopilot/references/maintainer-ops.md](../plugins/autopilot/references/maintainer-ops.md)。
 - **单人确定性发版**：插件发版通过 `plugins/autopilot/scripts/cli.py solo-release`（通用驱动为 `pipeline/drivers/plugin_driver.py`，兼容旧 `.github/autopr/interface.yml` 5+1 入口）执行，经主干升版 PR 合入后本地执行全检、推 `v*` tag（由 `release-tag.yml` 建 Release）、三宿主安装验证与记录落盘。
-- **下节历史长期授权**：仅适用于仍显式配置重型 `autopilot` 接管及 `autopilot/verified` 必需检查的旧仓库路线。
+- **下节历史长期授权（已退役 v1 历史留档）**：现行一律按上文 `WORKFLOW-LITE` 执行；以下 2026-11-26 原文仅作历史留档，供追溯仍显式配置重型 `autopilot` 接管及 `autopilot/verified` 必需检查的旧仓库路线。
 
 ## 自动驾驶长期授权（用户 2026-11-26 批准）
 
@@ -53,7 +53,7 @@
 
 ### 2. 做什么
 治理内核与安全门禁：
-- **正交配置与严格取小**：`core/config.py` 解析 `.github/autopilot.yml` / `.gitlab/autopilot.yml`（支持单文件冷启动），存在 `.agent/config.json` 时按 `strict-min` 合并 `takeover`，并支持 5 槽位 `skills` 软路由与 `worktree` 隔离策略透出。
+- **正交配置与严格取小**：`core/config.py` 解析 `.github/autopilot.yml` / `.gitlab/autopilot.yml`（支持单文件冷启动），存在 `.agent/config.json` 时按 `strict-min` 合并 `takeover`。
 - **三宿主插件与本地校验**：`plugins/autopilot/scripts/cli.py` 提供 `init` / `doctor` / `upgrade` / `sync-pin` / `teardown` / `verify` / `solo-release`（别名 `release`）/ `status`，由 `SessionStart` 钩子向 Claude Code、Codex 与 Antigravity 注入统一纪律（`plugins/autopilot/rules/AGENTS.md`）。
 - **风险分级与 T4 硬门禁**：`risk/tiers.py` 结合 `risk/templates.json` 与仓库配置判定 PR 风险档 T0–T4；`rules/t4_guard.py`（`.github/workflows/t4-guard.yml`）严格读取 `base_sha` 处配置，阻断未获有效人工审批或挂载 `auto-merge` 的 T4 PR。
 - **准入报告与降级开单**：`admission/decide.py` / `admission/gate.py`（`.github/workflows/admission.yml`）与 `degrade/run.py`（`.github/workflows/degrade.yml`）为接入方提供 PR 准入状态评估与事故降级 `autopilot:degrade` issue 管理。
@@ -64,13 +64,15 @@
 - **规则与规范卡检查**：`rules/` 提供本机路径（`local_paths.py`）、密钥扫描（`no_secrets.py`）、版本一致（`version_consistency.py`）、标签规则（`release_tag.py`）、元信息 YAML 解析（`frontmatter.py`）、workflow 审计（`workflow_audit.py`）、Bash 3.2 兼容（`check_bash32.py`）、提交格式与中文（`commit_format.py`、`chinese_commit.py`）及压制注释预算（`suppression_budget.py`）。原机械断言计数脚本 `no_weakened_assertion.py` 已退役，改由槽位 3 `code-reviewer` 语义审查把关。
 
 ### 3. 不做什么
+- 仓内工程结构、Floor 底线与分阶段测试门禁：归 `arch-harness`（单轨边界，后续新增仓内静态检查不在 `autopilot-hub/rules/` 双轨扩编）。
 - Spec、Plan、需求确认、回归文档格式与多模块任务调度：归 `spec-guard` 与各自宿主工作流。本插件只读可选 `.agent/config.json` 权限上限，不反向侵入其它插件代码。
 - 代码审查执行本身与多后端调度：归 `delegate`（槽位 3 只读终检）。
-- 会话之间的消息与回复：归 `agent-relay`。
+- 同机跨宿主实时会话通信：归 `agent-relay`；外部异步群聊、GitHub 工单流转与多角色调度：归 `role-hub`。
 - 经验与知识的沉淀和检索：归 `kb`。
 - 规范正文的拍板：归用户本人；本仓库只实现共享检查与文档同步。
 
 ### 4. 冻结的功能
+- 当前底座处于功能冻结期（重点转入业务仓实战，仅收缺陷与安全/兼容性修复）。
 - `pipeline/templates/` 中的 `npm.yml`、`site.yml` 等历史发布模板继续冻结，仅作历史兼容参考，不作为活跃发版入口。
 
 ### 5. 和邻居的接口
