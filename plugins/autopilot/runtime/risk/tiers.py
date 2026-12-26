@@ -24,6 +24,7 @@ import re
 import sys
 
 from admission.decide import glob_match
+from risk.pyproject_bump import BAD_NEWLINES, is_pyproject_toml, verify_pyproject_version_bump
 
 TIERS = ("T0", "T1", "T2", "T3", "T4")
 TEMPLATES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.json")
@@ -154,13 +155,16 @@ def _valid_version_block(removed, added, *, line_re=VERSION_LINE, single_line=Fa
     return True
 
 
-def version_bump_tier(path, patch, status=None):
-    """T2 when a manifest or top-level package.json patch only bumps SemVer `version` upward, else None."""
-    manifest_mode = is_version_manifest(path)
-    pkg_mode = is_package_json(path)
-    if (not manifest_mode and not pkg_mode) or status not in (None, "modified") or not patch:
+def version_bump_tier(path, patch, status=None, base_root=None, mode_unchanged=None):
+    """T2 when a manifest, top-level package.json, or pyproject.toml project version only bumps SemVer upward."""
+    if status not in (None, "modified") or not patch:
         return None
-    if any(ch in patch for ch in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029")):
+    if is_pyproject_toml(path):
+        return verify_pyproject_version_bump(path, patch, base_root, mode_unchanged=mode_unchanged)
+    pkg_mode = is_package_json(path)
+    if not is_version_manifest(path) and not pkg_mode:
+        return None
+    if any(ch in patch for ch in BAD_NEWLINES):
         return None
     line_re = TOP_LEVEL_VERSION_LINE if pkg_mode else VERSION_LINE
     in_hunk, blocks, rem_block, add_block = False, 0, [], []
@@ -196,9 +200,7 @@ def version_bump_tier(path, patch, status=None):
             add_block.append(line[1:])
         else:
             return None
-    if not flush() or blocks == 0:
-        return None
-    if pkg_mode and blocks != 1:
+    if not flush() or blocks == 0 or (pkg_mode and blocks != 1):
         return None
     return "T2", "version-bump-only：仅递增合法 SemVer 版本号"
 
@@ -238,7 +240,7 @@ def count_markers(lines, markers):
     return sum(1 for line in lines for m in markers if m in line)
 
 
-def classify(files, templates, config=None, verified=()):
+def classify(files, templates, config=None, verified=(), base_root=None):
     """Classify a PR under R4. `verified` is kept as a no-op for caller compatibility."""
     del verified
     notes, reasons, human_reasons, per_file = [], [], [], []
@@ -253,7 +255,9 @@ def classify(files, templates, config=None, verified=()):
         path = f["filename"]
         kind = next((kind for kind in ("tasks", "spec") if any_match(spec_guard[kind], path)), None)
         mechanical = spec_guard_tier(kind, f.get("patch")) if kind else None
-        version_bump = version_bump_tier(path, f.get("patch"), f.get("status"))
+        version_bump = version_bump_tier(
+            path, f.get("patch"), f.get("status"), base_root=base_root, mode_unchanged=f.get("mode_unchanged")
+        )
         t, why = file_tier(layer_list, default, path, mechanical, version_bump=version_bump)
         if version_bump and why == version_bump[1]:
             version_bump_indices.add(idx)
