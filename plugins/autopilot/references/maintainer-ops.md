@@ -36,9 +36,20 @@
 
 ## 3. PR 后 CI 闭环观测与自愈协议
 
-### 3.1 触发时机
+### 3.1 交付前核验与观测触发
 
-- 凡当前会话新建 PR，或向已有 PR 分支追加推送提交后（无论低风险已挂 `gh pr merge --auto`，还是 T4 / `merge: human` 等待人工合并），**必须立即开启 PR CI 观测闭环**，禁止开完 PR 甩手结束。
+- **当前任务停点优先**。用户要求遇 T4 停下时，独立的 Role Hub 不会读取会话指示。对受其自动执行规则管理的 T4 PR，须在可执行前确认项目的 `ignore_labels`，在获授权范围内使用有效的暂停标签（如 `hold`）并回读 PR 标签。新 PR 可先建 Draft，确认后再转为可审。无法确认暂停生效时，停止推进并告知用户。保留暂停信号直至用户明确恢复。
+- **强制异厂商终检**。核实当前提交的主开发宿主，不得根据 PR 作者、调用宿主或默认后端猜测。首审、复审均用 `report_path` 读取完整报告，核对 `reviewer.backend`、`reviewer.vendor` 和实际后端，确认厂商与主开发方不同且 `reviewer.same_vendor` 为布尔值 `false`。须执行完成、基线及 HEAD 一致、范围完整、无漏审或未解决阻断。合格证据可复用。来源不明或证据缺失、冲突时标记未验证，不得自动代评。普通审查可用同厂商独立会话，但不能抵作强制终检。
+
+#### T4 授权边界
+
+- **逐单批准**。默认交由有权限的维护者处理。`strict-separation` 只认白名单非作者的 `APPROVED` Review，不得代评。`anti-mistake` 下普通宿主仅可在用户对该 PR 明确授权后代发当前口令，不得沿用上次授权。
+- **受限预授权**。只有获授权的 Role Hub 入口可自动代评，须已为该项目的 `t4_guard_pending` 显式配置 `execution_mode: auto_on_arch_pass`，并通过异厂商终检与其他必要 CI。核实同仓、非草稿、允许的目标分支、完整变更路径和可评论的待审批状态。暂停、受保护路径、授权策略自身变更或证据不足均不得自动执行。评论发出后等待门禁结果，超时交人工，禁止重复代评。
+- **受控合并**。禁止对 T4 挂载 GitHub `--auto`。待 `autopilot/t4-guard` 明确成功、所有必要检查通过且可合并后，默认由人确认合并。只有 `manual_merge_ready` 获得独立授权时，Role Hub 才可用 `--match-head-commit` 即时合并。每次动作前重核目标分支、基础提交和 HEAD，发生变化则旧证据失效。发版仍须人工批准。
+
+#### 触发时机
+
+- 凡当前会话新建 PR，或向已有 PR 分支追加推送提交后（无论低风险已挂 `gh pr merge --auto`，还是 T4 或 `merge: human` 等待放行），**必须立即开启 PR CI 观测闭环**，禁止开完 PR 甩手结束。
 
 ### 3.2 观测机制与多宿主映射
 
@@ -60,7 +71,7 @@
 
 - **观测查询**：
   ```bash
-  gh-ro pr view <PR#> --json state,mergeStateStatus,mergeable,autoMergeRequest,reviewDecision,headRefOid,headRefName,baseRefName,statusCheckRollup
+  gh-ro pr view <PR#> --json state,mergeStateStatus,mergeable,autoMergeRequest,reviewDecision,headRefOid,headRefName,baseRefName,baseRefOid,labels,statusCheckRollup
   ```
 - **失败日志拉取**：
   ```bash
@@ -79,7 +90,7 @@
 ### 3.4 状态机分流与卡顿自愈
 
 1. **运行中 / 暂态（`IN_PROGRESS` / `QUEUED` / `PENDING` / 刚推送后的短暂 `UNKNOWN`、`HAS_HOOKS`）**
-   - 静默等待下一次定时触发，不刷屏打扰；若长期无 check 触发或持续 `UNKNOWN` 僵持，主动排查原因。
+   - T4 明确待审时优先按下方 `BLOCKED` 分流。其他暂态静默等待下一次定时触发，不刷屏打扰；若长期无 check 触发或持续 `UNKNOWN` 僵持，主动排查原因。
 2. **已合入（`MERGED`）**
    - 立刻取消当前宿主定时器或监听（AGY 用 `manage_task` kill；Claude Code 用 `CronDelete` 或结束 `Monitor`）；
    - 将本地主目录切回 `main` 执行 `git pull --ff-only`，并按 worktree 规范清理已合分支与 linked worktree（`git worktree remove` + `git worktree prune`）；
@@ -90,7 +101,7 @@
    - **`BEHIND`（基线领先，出现 Update branch 按钮）**：先拉取远端核对 `origin/<baseRefName>` 新提交及 `origin/<headRefName>` 是否存在他方新增提交；无冲突且不引入 T4 或语义破坏时，及时执行 `gh pr update-branch <PR#>`（或本地合入基线、跑通全检后普通 `git push`）并重新挂上定时器；若同分支出现未知他方提交且与当前改动语义重叠，立即刹车向用户说明差异，严禁强推覆盖。
    - **`DIRTY` / `CONFLICTING`（合并冲突）**：停止当前定时器，拉取基线核对冲突范围；若仅为非 T4 的明确冲突，在当前分支做最小化解决并跑通全量检查与必要复核后普通推送、重挂定时器；若涉及 T4、核心语义分歧或需改既有断言，立即刹车汇报。
    - **低风险未自动合入（非 T4、`merge: auto`、CI 全绿、`mergeStateStatus == CLEAN` 但 `autoMergeRequest == null`）**：直接执行 `gh pr merge <PR#> --squash --delete-branch` 完成合并并收尾；若尚有检查运行中但遗漏 `--auto`，补挂 `gh pr merge <PR#> --auto --squash --delete-branch`。
-   - **`BLOCKED`（规则 / 审批 / 门禁 / Draft 阻塞）**：核查 `reviewDecision`、`autopilot/t4-guard`、Draft 状态与必需检查；若为 T4 PR 且 `autopilot/t4-guard` 处于 `ACTION_REQUIRED` / `PENDING` 等待人工放行（其余必需检查已绿），取消定时器，先从 `gh-ro pr view <PR#> --json baseRefName,headRefOid` 读取准确值，再交付严格格式 `/t4-approve <baseRefName>:<headRefOid[:12]>`（或直接原样引用 `t4-guard` 状态描述 / Check Run 标题中的口令），严禁使用源分支名 `headRefName` 或 7 位短 SHA；若为非 T4 的 `merge: human` 且 CI 全绿，取消定时器并汇报“CI 已全绿，等待人工放行合并”；若为其他 Ruleset、权限或审批卡点，立即精准指出原因并交由用户处理，不空等耗尽轮次。
+   - **`BLOCKED`**。先核查 `reviewDecision`、`autopilot/t4-guard`、Draft 及必需检查。仅当其他必需检查已绿且门禁明确要求授权（`[t4-approval-required]`，旧版 `ACTION_REQUIRED` 须核实待审原因）时，按第 3.1 节分流。需人工处理时取消定时器，严格模式提示指定 Review，允许评论时用 `gh-ro pr view <PR#> --json baseRefName,headRefOid` 核对并交付 `/t4-approve <baseRefName>:<headRefOid[:12]>`，严禁使用源分支名 `headRefName` 或 7 位短 SHA。非 T4 的 `merge: human` 全绿后停止观测并提示人工合并。其他阻塞明确说明原因，不把未知状态、检查失败或普通 `PENDING` 当作批准请求。
 5. **失败或异常中断（`FAILURE` / `CANCELLED` / `TIMED_OUT` / `STARTUP_FAILURE` / `STALE` / 日志含 `abandoned`）**
    - 立刻停止当前定时器，拉取失败日志定位真实根因，按三类处置：
      1. **基础设施 / Runner 偶发中断**（被取消、`abandoned`、网络抖动，非代码缺陷）：保留日志证据，最多执行 1 次 `gh run rerun <run_id> --failed` 并重挂定时器；重跑仍失败则停下汇报。
