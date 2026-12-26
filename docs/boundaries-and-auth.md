@@ -4,6 +4,8 @@
 
 ## 现行轻量流口径（WORKFLOW-LITE，2026-12-09 生效）
 
+T4 默认由维护者逐单批准，禁止挂载 GitHub `--auto`。Role Hub 的受限预授权仅适用于明确获准的项目、动作和执行入口，不授予三宿主会话自动代评、合并或发版权。停点、异厂商证据和分项授权见[维护操作参考第 3 节](../plugins/autopilot/references/maintainer-ops.md)。
+
 - **低风险 PR 原生自动合并**：主干 Ruleset 仅要求 `CI required`（含必须 PR 合并）。凡已通过本机全量测试与槽位 3 独立只读红线终检（0 阻断）、不改 `.github/` / 权限 / 密钥 / 非纯升版发布配置或 hub T4 配置文件（仅严格递增 SemVer 的 4 个插件清单与 `package.json` 顶层 `version` 升版 `version-bump-only` 豁免为 T2，且 `RELEASING*.md` 降为 T0）、且无需人工 UI 感官验收的常规 PR，开完 PR 后直接执行 `gh pr merge <PR#> --auto --squash --delete-branch`（CI 已绿则直接 `--squash --delete-branch`），不要求 `autopilot/verified` 必需检查。
 - **PR 后非阻塞 CI 闭环观测与自愈**：严禁使用 `sleep` / `gh pr checks --watch` 等阻塞式 shell 轮询；具备会话内原生非阻塞观测工具的宿主（Antigravity `schedule`、Claude Code `CronCreate` / `Monitor`）在新建 PR 或追加推送后（含 `--auto` 与 T4）须立即开启有限次定时观测，及时处理 `BEHIND`（Update branch）/ `DIRTY` / `BLOCKED` 等流程卡顿，按日志根因处置失败（Runner 偶发中断最多重跑 1 次；非 T4 代码缺陷经全检同分支修复重推；触及 T4、改断言、根因不明、他方冲突或达 **2 轮熔断** 立即刹车汇报），合入后自动同步主目录 `main` 并清理已合分支/worktree；Codex CLI 等无会话内定时工具宿主须向用户明示无法自动盯 CI，禁止静默假装已托管。细则见 [plugins/autopilot/references/maintainer-ops.md](../plugins/autopilot/references/maintainer-ops.md)。
 - **单人确定性发版**：插件发版通过 `plugins/autopilot/scripts/cli.py solo-release`（通用驱动为 `pipeline/drivers/plugin_driver.py`，兼容旧 `.github/autopr/interface.yml` 5+1 入口）执行，经主干升版 PR 合入后本地执行全检、推 `v*` tag（由 `release-tag.yml` 建 Release）、三宿主安装验证与记录落盘。

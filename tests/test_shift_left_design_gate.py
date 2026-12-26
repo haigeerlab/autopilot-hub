@@ -517,6 +517,29 @@ class ShiftLeftDesignGateTest(unittest.TestCase):
         ):
             self.assertIn(token, ops_text)
 
+    def test_t4_stop_must_reach_the_independent_executor(self):
+        ops = OPS_MD.read_text(encoding="utf-8")
+        self.assertRegex(ops, r"停点.*ignore_labels.*hold.*回读.*无法确认.*停止")
+
+    def test_t4_authority_is_scoped_to_the_executor_and_action(self):
+        rules = RULES_MD.read_text(encoding="utf-8")
+        ops = OPS_MD.read_text(encoding="utf-8")
+        self.assertNotIn("T4 停在人工确认", rules)
+        self.assertRegex(rules, r"T4.*默认人工逐单.*停点优先.*严禁挂载 `auto-merge`")
+        self.assertIn("低风险且 `merge: auto`", rules)
+        self.assertRegex(ops, r"strict-separation.*白名单非作者.*APPROVED.*不得代评")
+        self.assertRegex(ops, r"t4_guard_pending.*auto_on_arch_pass.*异厂商终检")
+        self.assertRegex(ops, r"manual_merge_ready.*独立授权.*--match-head-commit.*发版.*人工")
+
+    def test_final_review_requires_verified_author_and_full_report(self):
+        rules = RULES_MD.read_text(encoding="utf-8")
+        ops = OPS_MD.read_text(encoding="utf-8")
+        self.assertNotIn("--author-host <当前宿主>", rules)
+        self.assertIn("delegate:review --author-host <主开发宿主>", rules)
+        self.assertRegex(rules, r"里程碑.*MS-Final.*治理.*T4 自动代评.*强制异厂商")
+        self.assertRegex(ops, r"report_path.*reviewer\.same_vendor.*false")
+        self.assertRegex(ops, r"未验证.*不得自动代评")
+
 
 if __name__ == "__main__":
     unittest.main()
