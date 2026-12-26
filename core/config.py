@@ -575,7 +575,13 @@ def resolve_status(
     if not base.is_dir():
         raise ConfigError(f"仓库目录不存在：{base}")
 
-    constraints_file = _detect_constraints_file(base)
+    status = {
+        "ok": True,
+        "command": "status",
+        "enabled": False,
+        "legacyCompat": False,
+        "constraintsFile": _detect_constraints_file(base),
+    }
     agent_data, agent_valid = load_local_agent_config(base)
     mod_map = agent_data.get("moduleTakeover") if agent_valid else None
     has_module_takeover = isinstance(mod_map, dict) and len(mod_map) > 0
@@ -586,30 +592,19 @@ def resolve_status(
         tk = _human_takeover()
         forge_hint = "gitlab" if (base / GOVERNANCE_FILES["gitlab"]).is_file() else "github"
         tk.update(enabled=False, source="governance-invalid", forge=forge_hint, error=str(exc))
-        return {
+        return status | {
             "ok": False,
-            "command": "status",
-            "enabled": False,
-            "legacyCompat": False,
-            "constraintsFile": constraints_file,
             "takeover": tk,
             "error": str(exc),
             "summary": f"autopilot status: invalid ({exc})",
         }
 
     if gov is not None:
+        status.update(forge=gov["forge"], template=gov["template"], profile=gov["profile"])
         if gov.get("enabled") is False:
             tk = _human_takeover()
             tk.update(enabled=False, source="governance-disabled", forge=gov["forge"])
-            return {
-                "ok": True,
-                "command": "status",
-                "enabled": False,
-                "legacyCompat": False,
-                "constraintsFile": constraints_file,
-                "forge": gov["forge"],
-                "template": gov["template"],
-                "profile": gov["profile"],
+            return status | {
                 "takeover": tk,
                 "summary": "autopilot status: disabled (enabled: false)",
             }
@@ -621,34 +616,39 @@ def resolve_status(
             tk = effective_takeover(
                 base, module=module, repo_slug=repo_slug, hub_limits_path=hub_limits_path
             )
-        return {
-            "ok": True,
-            "command": "status",
+        summary = (
+            f"autopilot status: active ({gov['forge']}/{gov['profile']}/{gov['template']}), "
+            f"effective={tk['design']}/{tk['merge']}/{tk['release']}"
+        )
+        changes = "，".join(
+            f"{key} {declared}→{tk[key]}" for key, declared in gov["takeover"].items()
+            if declared != tk[key]
+        )
+        if changes:
+            reason = {
+                "module-unspecified-conservative": "已配置 moduleTakeover 但未指定 --module，保守采用 human",
+                "min(default, governance)": ".agent/config.json 未设置 takeover，默认 human，与治理声明逐项取严",
+                "min(takeover, governance)": "本地 takeover 与治理声明逐项取严",
+                "min(moduleTakeover, governance)": "本地 moduleTakeover 与治理声明逐项取严",
+                "min(default (config invalid), governance)": ".agent/config.json 无效，回退到 human",
+                "min(default (takeover invalid), governance)": "本地 takeover 无效，回退到 human",
+                "min(default (moduleTakeover invalid), governance)": "本地 moduleTakeover 无效，回退到 human",
+                "min(takeover (moduleTakeover invalid), governance)": "moduleTakeover 无效，改用本地 takeover 与治理声明取严",
+            }.get(tk["source"], tk["source"])
+            summary += f"\n{changes}（{reason}）"
+        return status | {
             "enabled": True,
-            "legacyCompat": False,
-            "constraintsFile": constraints_file,
-            "forge": gov["forge"],
-            "template": gov["template"],
-            "profile": gov["profile"],
             "t4_policy": gov["t4_policy"],
             "release": gov["release"],
             "takeover": tk,
-            "summary": (
-                f"autopilot status: active ({gov['forge']}/{gov['profile']}/{gov['template']}), "
-                f"effective={tk['design']}/{tk['merge']}/{tk['release']}"
-            ),
+            "summary": summary,
         }
 
     has_legacy = any((base / rel).is_file() for rel in (*LEGACY_RISK_FILES, LEGACY_INTERFACE_FILE))
     if not has_legacy:
         tk = _human_takeover()
         tk.update(enabled=False, source="unconfigured", forge="github")
-        return {
-            "ok": True,
-            "command": "status",
-            "enabled": False,
-            "legacyCompat": False,
-            "constraintsFile": constraints_file,
+        return status | {
             "takeover": tk,
             "summary": "autopilot status: unconfigured",
         }
@@ -661,12 +661,8 @@ def resolve_status(
             base, module=module, repo_slug=repo_slug, hub_limits_path=hub_limits_path
         )
         tk["enabled"] = False
-    return {
-        "ok": True,
-        "command": "status",
-        "enabled": False,
+    return status | {
         "legacyCompat": True,
-        "constraintsFile": constraints_file,
         "takeover": tk,
         "summary": (
             f"autopilot status: legacy-compat, "

@@ -363,6 +363,48 @@ class AutopilotConfigV2Test(unittest.TestCase):
             self.assertEqual(eff_empty["source"], "min(default, governance)")
             self.assertEqual((eff_empty["design"], eff_empty["merge"], eff_empty["release"]), ("human", "human", "human"))
 
+    def test_status_explains_only_changed_takeover_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = VALID_GITHUB_YML.replace("release: auto-confirm", "release: human")
+            self._write(tmp, ".github/autopilot.yml", gov)
+            prefix = "autopilot status: active (github/lite/plugin), effective="
+            unchanged = prefix + "reviewer/auto/human"
+            self.assertEqual(resolve_status(tmp)["summary"], unchanged)
+            self._write(tmp, ".agent/config.json", '{"takeover": "merge"}')
+            self.assertEqual(resolve_status(tmp)["summary"], unchanged)
+
+            self._write(tmp, ".agent/config.json", '{"workflow": "lite"}')
+            status = resolve_status(tmp)
+            self.assertEqual(status["takeover"], effective_takeover(tmp))
+            self.assertEqual(status["takeover"]["source"], "min(default, governance)")
+            first, _, detail = status["summary"].partition("\n")
+            self.assertEqual(first, prefix + "human/human/human")
+            self.assertIn("design reviewer→human", detail)
+            self.assertIn("merge auto→human", detail)
+            self.assertNotIn("release", detail)
+            self.assertIn(".agent/config.json 未设置 takeover", detail)
+            self.assertIn("默认 human", detail)
+
+    def test_status_distinguishes_local_takeover_sources(self):
+        cases = [
+            ('{"takeover": "merge"}', None, "本地 takeover", "release auto-confirm→human"),
+            ('{"moduleTakeover": {"m": "design"}}', None, "未指定 --module", "design reviewer→human"),
+            ('{"moduleTakeover": {"m": "design"}}', "m", "本地 moduleTakeover", "merge auto→human"),
+            ("{bad", None, ".agent/config.json 无效", "merge auto→human"),
+            ('{"takeover": "bad"}', None, "takeover 无效", "merge auto→human"),
+            ('{"takeover": "merge", "moduleTakeover": {"m": "bad"}}', "m",
+             "moduleTakeover 无效", "release auto-confirm→human"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(tmp, ".github/autopilot.yml", VALID_GITHUB_YML)
+            for config, module, reason, change in cases:
+                with self.subTest(config=config, module=module):
+                    self._write(tmp, ".agent/config.json", config)
+                    detail = resolve_status(tmp, module)["summary"].partition("\n")[2]
+                    self.assertIn(reason, detail)
+                    self.assertIn(change, detail)
+                    self.assertNotIn("未设置 takeover", detail)
+
     def test_forge_local_governance_and_fail_closed_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             local_yml = VALID_GITHUB_YML.replace("forge: github", "forge: local").replace("merge: auto", "merge: human")
