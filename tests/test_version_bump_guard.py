@@ -108,7 +108,65 @@ class VersionBumpGuardTest(unittest.TestCase):
                     self.assertEqual(guard_res["reason"], "non-t4")
 
             # Missing/changed mode or backslash path must fail closed.
-            from risk.pyproject_bump import verify_pyproject_mode_unchanged, verify_pyproject_version_bump
+            from risk.pyproject_bump import (
+                _scan_toml_prefix_section,
+                verify_pyproject_mode_unchanged,
+                verify_pyproject_version_bump,
+            )
+
+            # Escaped quote handling inside _scan_toml_prefix_section (also covers py3.9/3.10 fallback path).
+            self.assertEqual(_scan_toml_prefix_section(["[project]", 'desc = "a\\"b"']), "[project]")
+            self.assertEqual(_scan_toml_prefix_section(["[project]", 'desc = "a\\"[x"']), "[project]")
+            self.assertEqual(_scan_toml_prefix_section(["[project]", 'desc = "a\\"]x"']), "[project]")
+            self.assertEqual(
+                _scan_toml_prefix_section(["[project]", 'desc = "a\\"[\\""', "[tool.ruff]"]),
+                "__other__",
+            )
+            self.assertIsNone(_scan_toml_prefix_section(["[project]", 'desc = "a\\"']))
+            self.assertEqual(_scan_toml_prefix_section(["[project]", 'desc = "ok\\\\"']), "[project]")
+            self.assertEqual(
+                _scan_toml_prefix_section(["[project]", 'desc = "escaped \\"[tool.ruff]\\""']),
+                "[project]",
+            )
+            esc_old = "[project]\n" + 'desc = "a\\"[\\""\n' + 'version = "0.1.8"\n'
+            esc_new = esc_old.replace('version = "0.1.8"', 'version = "0.1.9"')
+            esc_patch = _make_patch(esc_old, esc_new)
+            self.assertEqual(
+                classify(
+                    [{"filename": "pyproject.toml", "status": "modified", "additions": 1, "deletions": 1, "patch": esc_patch}],
+                    templates,
+                )["tier"],
+                "T2",
+            )
+            esc_bad_old = "[project]\n" + 'desc = "a\\""\n' + "[tool.ruff]\n" + 'version = "0.1.8"\n'
+            esc_bad_new = esc_bad_old.replace('version = "0.1.8"', 'version = "0.1.9"')
+            esc_bad_patch = _make_patch(esc_bad_old, esc_bad_new)
+            self.assertEqual(
+                classify(
+                    [{"filename": "pyproject.toml", "status": "modified", "additions": 1, "deletions": 1, "patch": esc_bad_patch}],
+                    templates,
+                )["tier"],
+                "T4",
+            )
+
+            # When base_root is provided, unreadable/missing/oversized/non-UTF-8 base files must fail closed (never fallback to patch-only).
+            empty_base = Path(tmp) / "empty_base"
+            empty_base.mkdir(exist_ok=True)
+            self.assertIsNone(
+                verify_pyproject_version_bump("pyproject.toml", poetry_patch, str(empty_base), mode_unchanged=True)
+            )
+            bad_utf8_base = Path(tmp) / "bad_utf8_base"
+            bad_utf8_base.mkdir(exist_ok=True)
+            (bad_utf8_base / "pyproject.toml").write_bytes(b"\xff\xfe[tool.poetry]\n")
+            self.assertIsNone(
+                verify_pyproject_version_bump("pyproject.toml", poetry_patch, str(bad_utf8_base), mode_unchanged=True)
+            )
+            oversized_base = Path(tmp) / "oversized_base"
+            oversized_base.mkdir(exist_ok=True)
+            (oversized_base / "pyproject.toml").write_text(poetry_old + "#" + ("x" * (260 * 1024)), encoding="utf-8")
+            self.assertIsNone(
+                verify_pyproject_version_bump("pyproject.toml", poetry_patch, str(oversized_base), mode_unchanged=True)
+            )
 
             (Path(base) / "pyproject.toml").write_text(project_old, encoding="utf-8")
             self.assertEqual(

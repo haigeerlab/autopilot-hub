@@ -59,8 +59,11 @@ def _scan_toml_prefix_section(lines):
         in_sq = in_dq = esc = False
         for ch in text:
             if in_dq:
-                esc = (not esc) if ch == "\\" else False
-                if ch == '"' and not esc:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
                     in_dq = False
             elif in_sq:
                 if ch == "'":
@@ -188,9 +191,9 @@ def verify_pyproject_version_bump(path, patch, base_root, *, mode_unchanged=None
     if not parsed:
         return None
     old_start, old_lines, target_offset, add_line = parsed
-    base_text = _read_safe_base_file(base_root, path)
-    if base_text is not None:
-        if any(ch in base_text for ch in BAD_NEWLINES):
+    if base_root is not None:
+        base_text = _read_safe_base_file(base_root, path)
+        if base_text is None or any(ch in base_text for ch in BAD_NEWLINES):
             return None
         base_lines = base_text.split("\n")
         start_idx = old_start - 1
