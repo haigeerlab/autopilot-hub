@@ -1,1 +1,1 @@
-{"schema": "autopilot.standard-target/v1", "hub_target": "5b55e477ebcf72f3a444e767429a5ef0a8886193", "since": "2026-12-26", "note": "plugin-standard H1 target baseline (version-bump-only pyproject.toml/package.json + RELEASING T0); change only with a hub PR"}
+{"schema": "autopilot.standard-target/v1", "hub_target": "731c595f846d1b2dccd2e1fc82c8c677c8fd93ee", "since": "2026-12-27", "note": "plugin-standard H1 target baseline (Autopilot v0.2.4); change only with a hub PR"}
