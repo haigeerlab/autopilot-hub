@@ -14,7 +14,7 @@
 | `Fail-Closed` | 配置损坏、缺失、分页截断、权限校验失败或快照漂移时，默认阻断或退回 `human` 人工审批，绝不静默放行 |
 | `WORKFLOW-LITE` | 现行默认轻量合并流：低风险 PR 经本机全检与槽位 3 终检后挂载原生 `gh pr merge --auto --squash --delete-branch`，T4 由 `t4-guard` 硬拦截人工放行 |
 | `t4-guard` | 远端防自放权 CI 门禁（`rules/t4_guard.py` + `.github/workflows/t4-guard.yml`），严格读取 `base_sha` 配置并向 PR `head_sha` 发布 `autopilot/t4-guard` Commit Status |
-| `version-bump-only` | `risk/tiers.py` 豁免规则：插件清单或 `package.json` 顶层仅严格递增合法 SemVer `version` 字段时，风险档由 T4 降为 T2 |
+| `version-bump-only` | `risk/tiers.py` 豁免规则：插件清单、`package.json` 顶层或 `pyproject.toml`（`[project]` / `[tool.poetry]` 段，基于可信基线完整 TOML 校验或首行起点补丁）仅严格递增合法 SemVer `version` 字段时，风险档由 T4 降为 T2 |
 | `Hub SHA 钉刺` | 调用方 workflow 引用 `haigeerlab/autopilot-hub/.github/workflows/<name>.yml@<40-hex>` 及 `hub_ref` 时固定的 40 位提交 SHA，单一目标源为 `standard-target.json` |
 | `solo-release` | 单人确定性插件发版流程（`pipeline/drivers/plugin_driver.py`），Core 独占 `tag`、`publish_wait`、`record` 阶段 |
 | 槽位 0–4 | AI Engineering Harness 松耦合五槽位：0 摸底（`kb`）、1 定目标（`autopilot` / `spec-guard`）、2 全速干、3 红线终检（`delegate`）、4 验收与沉淀 |

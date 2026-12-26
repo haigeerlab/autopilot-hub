@@ -22,6 +22,7 @@ if __package__ in (None, ""):
 
 from checkup import yamlsub
 from core.config import ConfigError, GOVERNANCE_FILES, load_governance, risk_config_from_governance
+from risk.pyproject_bump import is_pyproject_toml, verify_pyproject_mode_unchanged
 from risk.tiers import classify, load_templates, read_repo_config_at
 
 WRITE_ROLES = frozenset({"write", "maintain", "admin"})
@@ -316,7 +317,7 @@ def evaluate_t4_guard(
             "snapshot": _snapshot_meta(snapshot, None),
         }
     else:
-        result = classify(eval_files, tpl, config=risk_cfg, verified=())
+        result = classify(eval_files, tpl, config=risk_cfg, verified=(), base_root=snapshot.get("base_checkout"))
         if result["tier"] != "T4":
             final_res = {
                 "ok": True,
@@ -426,41 +427,29 @@ def _fetch_github_snapshot(repo: str, pr_number: int, base_checkout: str) -> dic
     comments_raw = _gh_api_json(f"repos/{repo}/issues/{pr_number}/comments?per_page=100", paginate=True)
     timeline_raw = _gh_api_json(f"repos/{repo}/issues/{pr_number}/timeline?per_page=100", paginate=True)
 
-    files = [
-        {
-            "filename": f.get("filename", ""),
-            "previous_filename": f.get("previous_filename"),
-            "status": f.get("status", ""),
-            "additions": f.get("additions", 0),
-            "deletions": f.get("deletions", 0),
-            "patch": f.get("patch"),
-        }
-        for f in (files_raw or [])
-    ]
-    reviews = [
-        {
-            "id": r.get("id"),
-            "user": (r.get("user") or {}).get("login", ""),
-            "state": r.get("state", ""),
-            "commit_id": r.get("commit_id", ""),
-            "submitted_at": r.get("submitted_at", ""),
-        }
-        for r in (reviews_raw or [])
-    ]
-    comments = [
-        {
-            "id": c.get("id"),
-            "user": (c.get("user") or {}).get("login", ""),
-            "body": c.get("body", ""),
-            "created_at": c.get("created_at", ""),
-            "updated_at": c.get("updated_at", ""),
-        }
-        for c in (comments_raw or [])
-    ]
-    timeline = [
-        {"event": ev.get("event", ""), "created_at": ev.get("created_at", "")}
-        for ev in (timeline_raw or [])
-    ]
+    files = [{"filename": f.get("filename", ""), "previous_filename": f.get("previous_filename"),
+              "status": f.get("status", ""), "additions": f.get("additions", 0),
+              "deletions": f.get("deletions", 0), "patch": f.get("patch")} for f in (files_raw or [])]
+    base_sha, head_sha = (pr.get("base") or {}).get("sha", ""), (pr.get("head") or {}).get("sha", "")
+    if any(is_pyproject_toml(f["filename"]) and f["status"] == "modified" for f in files) and base_sha and head_sha:
+        try:
+            bt = _gh_api_json(f"repos/{repo}/git/trees/{base_sha}?recursive=1")
+            ht = _gh_api_json(f"repos/{repo}/git/trees/{head_sha}?recursive=1")
+            for f in files:
+                if is_pyproject_toml(f["filename"]) and f["status"] == "modified":
+                    f["mode_unchanged"] = verify_pyproject_mode_unchanged(bt, ht, f["filename"])
+        except Exception:
+            for f in files:
+                if is_pyproject_toml(f["filename"]) and f["status"] == "modified":
+                    f["mode_unchanged"] = False
+    reviews = [{"id": r.get("id"), "user": (r.get("user") or {}).get("login", ""),
+                "state": r.get("state", ""), "commit_id": r.get("commit_id", ""),
+                "submitted_at": r.get("submitted_at", "")} for r in (reviews_raw or [])]
+    comments = [{"id": c.get("id"), "user": (c.get("user") or {}).get("login", ""),
+                 "body": c.get("body", ""), "created_at": c.get("created_at", ""),
+                 "updated_at": c.get("updated_at", "")} for c in (comments_raw or [])]
+    timeline = [{"event": ev.get("event", ""), "created_at": ev.get("created_at", "")}
+                for ev in (timeline_raw or [])]
 
     users = {r["user"] for r in reviews if r["user"]} | {c["user"] for c in comments if c["user"]}
     permissions: dict[str, str] = {}
